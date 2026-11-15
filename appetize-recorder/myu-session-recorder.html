@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>みゅーちゃん セッション録画</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif;background:#111321;color:#f2efff}body{max-width:1100px;margin:auto;padding:24px}h1{font-size:1.7rem}small,.muted{color:#c1bad7}main{display:grid;grid-template-columns:minmax(300px,460px) 1fr;gap:24px}.panel{background:#1d2033;border:1px solid #39334d;border-radius:18px;padding:20px}iframe{width:100%;height:730px;border:0;border-radius:12px;background:#111321}button,a.save{border:0;border-radius:10px;padding:13px 16px;font:inherit;font-weight:600;background:#d6bcff;color:#211338;cursor:pointer;display:inline-block;margin:4px 2px}button:disabled{opacity:.38;cursor:default}.danger{background:#ffb8ca}#status{padding:14px;background:#30263f;border-radius:10px;white-space:pre-wrap}#clock{font-variant-numeric:tabular-nums;font-size:1.5rem}video{width:100%;margin-top:12px}a{color:#dfc4ff}li{margin:10px 0}pre{white-space:pre-wrap;font-size:.8rem;max-height:160px;overflow:auto}#muxVideo{position:fixed;left:-10000px;width:320px;height:640px}button:focus-visible,a:focus-visible{outline:3px solid #fff}@media(max-width:760px){main{grid-template-columns:1fr}body{padding:12px}iframe{height:690px}}
+</style>
+</head>
+<body>
+<h1>みゅーちゃん セッション録画</h1>
+<p class="muted">Pixel 7 · Android 13.0 · publicKeyのみ / APIトークン不要</p>
+<main>
+<section class="panel"><iframe id="device" title="みゅーちゃん Android端末" allow="autoplay; clipboard-write" scrolling="no"></iframe></section>
+<section class="panel">
+<div id="clock">セッション未開始</div>
+<p id="status" role="status" aria-live="polite">SDKを読み込み中…</p>
+<button id="start" disabled>① セッション開始</button>
+<button id="record" disabled>② 録画開始</button>
+<button id="stop" class="danger" disabled>③ 録画停止 → MP4保存</button>
+<p><button id="home" disabled>ホームへ</button><button id="end" disabled>セッション終了</button></p>
+<a id="save" class="save" hidden>MP4を再ダウンロード</a>
+<video id="preview" controls playsinline hidden></video>
+<p>録画は映像のみ（音声・端末の外枠は含みません）。録画開始後、次のキーフレームを待って収録します。通信状況によって映像の長さにずれが出る場合があります。</p>
+<ol>
+<li>セッションを開始し、録画開始を押します。</li>
+<li>端末画面で通知の <strong>Allow / 許可</strong> → オーバーレイ許可画面で対象アプリを許可 → 戻る → <strong>常駐開始</strong> を手動操作します。</li>
+<li>「ホームへ」を押し、常駐表示を確認したら録画停止で保存します。</li>
+</ol>
+<p class="muted">許可操作の一括自動化は未実装です。アプリの画面・要素名を確認できていないため、手動で進めてください。「ホームへ」はSDKの keypress('HOME') を使います。利用権限によってSDK操作が拒否される場合は端末画面内で操作してください。</p>
+<p class="muted">無料枠の3分制限を想定し、開始から約165秒で録画を自動保存します（セッション自体の延長はしません）。切断・セッション終了時にも収録済み映像を保存します。タブを閉じる前に必ず保存してください。自動ダウンロードがブロックされた場合は再ダウンロードを押してください。</p>
+<details><summary>動作条件・参照元</summary>
+<p>インターネット接続とH.264 / Media Source Extensions対応ブラウザーが必要です。デスクトップ版Chrome / Edgeを推奨。HTMLを直接開けない環境では、このファイルをローカルHTTPサーバーで配信してください。Appetize側の公開・埋め込み権限、利用枠、端末の提供状況に従います。</p>
+<p>公式サンプルと同様に session.on('video') → JMuxer → MP4を使用。recordオプションは操作履歴用で動画録画とは異なるため使用しません。onData対応のJMuxer 2.1.4に固定しています。</p>
+<p><a href="https://github.com/appetizeio/appetize-samples/tree/main/save_video_recording_experience" target="_blank" rel="noreferrer">公式録画サンプル</a> · <a href="https://docs.appetize.io/javascript-sdk/api-reference/session" target="_blank" rel="noreferrer">Session API</a> · <a href="https://docs.appetize.io/javascript-sdk/automation/device-commands" target="_blank" rel="noreferrer">操作API</a></p>
+</details><details><summary>ログ</summary><pre id="log"></pre></details>
+</section>
+</main><video id="muxVideo" muted playsinline aria-hidden="true"></video>
+<script src="https://js.appetize.io/embed.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jmuxer@2.1.4/dist/jmuxer.min.js"></script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+let client,session,starting=false,recording=false,finishing=false,mux=null,chunks=[],url=null;
+let sps=null,pps=null,waiting=false,pending=null,startedAt=0,autoSaved=false,frameCount=0;
+const say=t=>{$('status').textContent=t;log(t)};
+function log(t){$('log').textContent=(new Date().toLocaleTimeString()+' '+t+'\n'+$('log').textContent).slice(0,5000)}
+function error(e){say('エラー: '+(e?.message||String(e)))}
+function controls(){ $('start').disabled=!client||!!session||starting||finishing; $('record').disabled=!session||recording||finishing||autoSaved; $('stop').disabled=!recording||finishing; $('home').disabled=!session; $('end').disabled=!session||finishing; }
+function nals(bytes){const starts=[];for(let i=0;i+3<bytes.length;i++){if(bytes[i]===0&&bytes[i+1]===0){let n=bytes[i+2]===1?3:bytes[i+2]===0&&bytes[i+3]===1?4:0;if(n){starts.push([i,n]);i+=n-1}}}return starts.map((v,i)=>({type:bytes[v[0]+v[1]]&31,data:bytes.slice(v[0],starts[i+1]?.[0]??bytes.length)}));}
+function concat(parts){let out=new Uint8Array(parts.reduce((n,p)=>n+p.length,0)),i=0;for(const p of parts){out.set(p,i);i+=p.length}return out}
+function feedPending(now){if(pending){mux.feed({video:pending.bytes,duration:Math.max(1,Math.round(now-pending.time))});pending=null}}
+function onVideo(data){try{
+ if(!/h264|avc/i.test(data.codec)){if(recording){finish(false);say('H.264以外の映像です。このブラウザーでは録画できません。')}return;}
+ const bytes=new Uint8Array(data.buffer),units=nals(bytes);for(const n of units){if(n.type===7)sps=n.data;if(n.type===8)pps=n.data;}
+ if(!recording)return;
+ let packet=bytes;
+ if(waiting){if(!units.some(n=>n.type===5)||!sps||!pps)return;waiting=false;packet=concat([sps,pps,bytes]);say('● 録画中');}
+ const now=performance.now();feedPending(now);pending={bytes:packet.slice(),time:now};frameCount++;
+ if(chunks.reduce((n,c)=>n+c.byteLength,0)>150*1024*1024){finish(true);say('メモリー保護のため録画を保存しました。');}
+}catch(e){recording=false;try{mux?.destroy()}catch{}mux=null;controls();error(e)}}
+function beginRecording(){try{
+ chunks=[];pending=null;frameCount=0;waiting=true;
+ mux=new JMuxer({node:'muxVideo',mode:'video',flushingTime:0,clearBuffer:true,fps:30,onData:data=>chunks.push(data.slice()),onError:e=>log('Muxer: '+(e?.message||JSON.stringify(e)))});
+ recording=true;controls();say('録画準備中：次のキーフレームを待っています…');
+}catch(e){error(e)}}
+function download(){if(url)$('save').click()}
+function finish(downloadNow=true){if(!recording||finishing)return;finishing=true;recording=false;controls();
+ try{feedPending(performance.now());mux?.destroy();mux=null;
+ if(!chunks.length||!frameCount)throw Error('映像データがありません。キーフレーム受信後に停止してください。');
+ const blob=new Blob(chunks,{type:'video/mp4'});if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(blob);
+ $('save').href=url;$('save').download='myu-'+new Date().toISOString().replace(/[:.]/g,'-')+'.mp4';$('save').hidden=false;
+ $('preview').src=url;$('preview').hidden=false;say('保存準備完了 ('+(blob.size/1024/1024).toFixed(2)+' MB)。プレビューと再ダウンロードを利用できます。');if(downloadNow)download();
+ }catch(e){error(e)}finally{chunks=[];pending=null;finishing=false;controls()}}
+function attach(s){if(session===s)return;session=s;sps=pps=null;startedAt=performance.now();autoSaved=false;
+ s.on('video',onVideo);s.on('error',error);s.on('end',()=>{if(session!==s)return;finish(true);session=null;controls();log('セッション終了');if(!$('save').hidden)say('セッション終了。保存済み動画を確認できます。');else say('セッションが終了しました。');});
+ s.on('inactivityWarning',d=>log('無操作による終了まで '+d.secondsRemaining+'秒'));controls();say('セッション開始。録画開始を押してください。');}
+$('start').onclick=async()=>{starting=true;controls();say('端末を起動中…');try{attach(await client.startSession())}catch(e){error(e)}finally{starting=false;controls()}};
+$('record').onclick=beginRecording;$('stop').onclick=()=>finish(true);
+$('home').onclick=async()=>{try{await session.keypress('HOME')}catch(e){error(e)}};
+$('end').onclick=async()=>{finish(true);try{await session?.end()}catch(e){error(e)}};
+setInterval(()=>{if(!session)return;const seconds=Math.floor((performance.now()-startedAt)/1000);$('clock').textContent='経過 '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')+' / 上限目安 3:00';if(seconds>=165&&!autoSaved){autoSaved=true;if(recording)finish(true);controls();log('165秒経過。新しい録画は次のセッションで開始してください。');}},250);
+window.addEventListener('beforeunload',e=>{if(recording){e.preventDefault();e.returnValue=''}});
+(async()=>{try{
+ if(!window.appetize||!window.JMuxer)throw Error('CDNのSDKを読み込めません。ネットワークを確認し再読み込みしてください。');
+ if(!window.MediaSource||!MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"'))throw Error('H.264 / MSE対応のChromeまたはEdgeで開いてください。');
+ client=await window.appetize.getClient('#device',{publicKey:'b_lvxfm2jcxd5rkfzgysmwpz54z4',device:'pixel7',osVersion:'13.0',scale:'auto',centered:'both',codec:'h264'});
+ client.on('session',attach);controls();say('準備完了。セッション開始を押してください。');
+}catch(e){error(e)}})();
+</script>
+</body></html>

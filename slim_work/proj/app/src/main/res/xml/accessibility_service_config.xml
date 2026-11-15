@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  v2.4 機能1（定型メッセージ自動送信）用の AccessibilityService 設定。
+  権限は必要最小限に絞る:
+  - canRetrieveWindowContent: 入力欄と送信ボタンを探すために必須
+  - accessibilityFlags は viewId 参照のみ（送信ボタンの特定根拠の1つとして使う）
+  - ジェスチャ実行（canPerformGestures）は使わないので宣言しない
+  - 対象パッケージは静的には固定せず、サービス側で serviceInfo.packageNames を
+    設定の「通知元アプリ」に動的に絞る（コード側でもウィンドウのパッケージ一致を必須化）
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="100"
+    android:settingsActivity="jp.hiromu.myuchan.mascot.MainActivity" />

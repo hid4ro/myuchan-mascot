@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 簡易の吹き出し型アイコン（ランチャー／通知スモールアイコン兼用） -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M3,4 L21,4 L21,15 L12,15 L7,20 L7,15 L3,15 Z" />
+</vector>

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- v2.4: ユーザー補助設定の一覧・有効化画面に表示されるサービスの説明 -->
+    <string name="accessibility_service_description">定型メッセージを選んだとき、通知元アプリを開いて入力欄に文を入れ、送信ボタンを押すまでを自動で行います。動作するのは通知元アプリの画面だけで、入力欄や送信ボタンが見つからない場合は何も押さずに中止します。</string>
+</resources>

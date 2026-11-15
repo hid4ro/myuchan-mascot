@@ -1,0 +1,39 @@
+{
+  "file": "mascot_idle_tailsway_remake_transparent.webp",
+  "bytes": 8830258,
+  "n_frames": 238,
+  "frame0_bbox": [
+    184,
+    22,
+    609,
+    686
+  ],
+  "canonical_frame0_bbox": [
+    184,
+    22,
+    616,
+    699
+  ],
+  "rgb_mean_f0": [
+    177.7,
+    158.9,
+    190.2
+  ],
+  "rgb_mean_mid": [
+    176.9,
+    158.7,
+    194.3
+  ],
+  "min_margins_LT RB": [
+    166,
+    20,
+    30,
+    0
+  ],
+  "scale": 0.9805699481865285,
+  "offset": [
+    157.5246113989637,
+    11.213730569948186
+  ],
+  "preview_bytes": 3059190
+}

@@ -1,0 +1,485 @@
+{
+  "stats_new": [
+    {
+      "file": "frame_0001.png",
+      "opaque_ratio": 0.199697265625
+    },
+    {
+      "file": "frame_0002.png",
+      "opaque_ratio": 0.19977647569444446
+    },
+    {
+      "file": "frame_0003.png",
+      "opaque_ratio": 0.19971788194444445
+    },
+    {
+      "file": "frame_0004.png",
+      "opaque_ratio": 0.19981228298611112
+    },
+    {
+      "file": "frame_0005.png",
+      "opaque_ratio": 0.19984266493055555
+    },
+    {
+      "file": "frame_0006.png",
+      "opaque_ratio": 0.2000054253472222
+    },
+    {
+      "file": "frame_0007.png",
+      "opaque_ratio": 0.2036404079861111
+    },
+    {
+      "file": "frame_0008.png",
+      "opaque_ratio": 0.2130034722222222
+    },
+    {
+      "file": "frame_0009.png",
+      "opaque_ratio": 0.22076497395833333
+    },
+    {
+      "file": "frame_0010.png",
+      "opaque_ratio": 0.22675455729166666
+    },
+    {
+      "file": "frame_0011.png",
+      "opaque_ratio": 0.22621202256944445
+    },
+    {
+      "file": "frame_0012.png",
+      "opaque_ratio": 0.226484375
+    },
+    {
+      "file": "frame_0013.png",
+      "opaque_ratio": 0.22997178819444444
+    },
+    {
+      "file": "frame_0014.png",
+      "opaque_ratio": 0.22943901909722222
+    },
+    {
+      "file": "frame_0015.png",
+      "opaque_ratio": 0.22819552951388888
+    },
+    {
+      "file": "frame_0016.png",
+      "opaque_ratio": 0.223935546875
+    },
+    {
+      "file": "frame_0017.png",
+      "opaque_ratio": 0.2088237847222222
+    },
+    {
+      "file": "frame_0018.png",
+      "opaque_ratio": 0.19748806423611112
+    },
+    {
+      "file": "frame_0019.png",
+      "opaque_ratio": 0.2011176215277778
+    },
+    {
+      "file": "frame_0020.png",
+      "opaque_ratio": 0.20415364583333334
+    },
+    {
+      "file": "frame_0021.png",
+      "opaque_ratio": 0.2082497829861111
+    },
+    {
+      "file": "frame_0022.png",
+      "opaque_ratio": 0.21411675347222223
+    },
+    {
+      "file": "frame_0023.png",
+      "opaque_ratio": 0.22383138020833335
+    },
+    {
+      "file": "frame_0024.png",
+      "opaque_ratio": 0.22900499131944443
+    },
+    {
+      "file": "frame_0025.png",
+      "opaque_ratio": 0.22654405381944445
+    },
+    {
+      "file": "frame_0026.png",
+      "opaque_ratio": 0.2260199652777778
+    },
+    {
+      "file": "frame_0027.png",
+      "opaque_ratio": 0.22312391493055556
+    },
+    {
+      "file": "frame_0028.png",
+      "opaque_ratio": 0.22971245659722223
+    },
+    {
+      "file": "frame_0029.png",
+      "opaque_ratio": 0.22260308159722222
+    },
+    {
+      "file": "frame_0030.png",
+      "opaque_ratio": 0.21626085069444445
+    },
+    {
+      "file": "frame_0031.png",
+      "opaque_ratio": 0.20266276041666667
+    },
+    {
+      "file": "frame_0032.png",
+      "opaque_ratio": 0.20219509548611111
+    },
+    {
+      "file": "frame_0033.png",
+      "opaque_ratio": 0.20141710069444443
+    },
+    {
+      "file": "frame_0034.png",
+      "opaque_ratio": 0.20954861111111112
+    },
+    {
+      "file": "frame_0035.png",
+      "opaque_ratio": 0.21580512152777778
+    },
+    {
+      "file": "frame_0036.png",
+      "opaque_ratio": 0.22545789930555554
+    },
+    {
+      "file": "frame_0037.png",
+      "opaque_ratio": 0.22947265625
+    },
+    {
+      "file": "frame_0038.png",
+      "opaque_ratio": 0.22678602430555556
+    },
+    {
+      "file": "frame_0039.png",
+      "opaque_ratio": 0.2259841579861111
+    },
+    {
+      "file": "frame_0040.png",
+      "opaque_ratio": 0.22413953993055555
+    },
+    {
+      "file": "frame_0041.png",
+      "opaque_ratio": 0.23020290798611112
+    },
+    {
+      "file": "frame_0042.png",
+      "opaque_ratio": 0.22186631944444443
+    },
+    {
+      "file": "frame_0043.png",
+      "opaque_ratio": 0.21699435763888889
+    },
+    {
+      "file": "frame_0044.png",
+      "opaque_ratio": 0.20287109375
+    },
+    {
+      "file": "frame_0045.png",
+      "opaque_ratio": 0.20194661458333332
+    },
+    {
+      "file": "frame_0046.png",
+      "opaque_ratio": 0.20166124131944443
+    },
+    {
+      "file": "frame_0047.png",
+      "opaque_ratio": 0.2100759548611111
+    },
+    {
+      "file": "frame_0048.png",
+      "opaque_ratio": 0.21578016493055555
+    },
+    {
+      "file": "frame_0049.png",
+      "opaque_ratio": 0.22549262152777777
+    },
+    {
+      "file": "frame_0050.png",
+      "opaque_ratio": 0.22936197916666667
+    },
+    {
+      "file": "frame_0051.png",
+      "opaque_ratio": 0.22676323784722222
+    },
+    {
+      "file": "frame_0052.png",
+      "opaque_ratio": 0.22578559027777778
+    },
+    {
+      "file": "frame_0053.png",
+      "opaque_ratio": 0.22485243055555557
+    },
+    {
+      "file": "frame_0054.png",
+      "opaque_ratio": 0.23013780381944443
+    },
+    {
+      "file": "frame_0055.png",
+      "opaque_ratio": 0.22124348958333334
+    },
+    {
+      "file": "frame_0056.png",
+      "opaque_ratio": 0.21658745659722223
+    },
+    {
+      "file": "frame_0057.png",
+      "opaque_ratio": 0.20305555555555554
+    },
+    {
+      "file": "frame_0058.png",
+      "opaque_ratio": 0.20185980902777778
+    },
+    {
+      "file": "frame_0059.png",
+      "opaque_ratio": 0.20172200520833333
+    },
+    {
+      "file": "frame_0060.png",
+      "opaque_ratio": 0.21004014756944445
+    },
+    {
+      "file": "frame_0061.png",
+      "opaque_ratio": 0.21607421875
+    },
+    {
+      "file": "frame_0062.png",
+      "opaque_ratio": 0.22582899305555557
+    },
+    {
+      "file": "frame_0063.png",
+      "opaque_ratio": 0.2293359375
+    },
+    {
+      "file": "frame_0064.png",
+      "opaque_ratio": 0.22685112847222222
+    },
+    {
+      "file": "frame_0065.png",
+      "opaque_ratio": 0.22623806423611112
+    },
+    {
+      "file": "frame_0066.png",
+      "opaque_ratio": 0.224052734375
+    },
+    {
+      "file": "frame_0067.png",
+      "opaque_ratio": 0.22948459201388888
+    },
+    {
+      "file": "frame_0068.png",
+      "opaque_ratio": 0.22168836805555556
+    },
+    {
+      "file": "frame_0069.png",
+      "opaque_ratio": 0.21675347222222222
+    },
+    {
+      "file": "frame_0070.png",
+      "opaque_ratio": 0.202734375
+    },
+    {
+      "file": "frame_0071.png",
+      "opaque_ratio": 0.20207682291666668
+    },
+    {
+      "file": "frame_0072.png",
+      "opaque_ratio": 0.20173177083333332
+    },
+    {
+      "file": "frame_0073.png",
+      "opaque_ratio": 0.211103515625
+    },
+    {
+      "file": "frame_0074.png",
+      "opaque_ratio": 0.21567057291666666
+    },
+    {
+      "file": "frame_0075.png",
+      "opaque_ratio": 0.22538411458333332
+    },
+    {
+      "file": "frame_0076.png",
+      "opaque_ratio": 0.22931206597222223
+    },
+    {
+      "file": "frame_0077.png",
+      "opaque_ratio": 0.22678602430555556
+    },
+    {
+      "file": "frame_0078.png",
+      "opaque_ratio": 0.225693359375
+    },
+    {
+      "file": "frame_0079.png",
+      "opaque_ratio": 0.22426866319444444
+    },
+    {
+      "file": "frame_0080.png",
+      "opaque_ratio": 0.23074544270833333
+    },
+    {
+      "file": "frame_0081.png",
+      "opaque_ratio": 0.22135091145833333
+    },
+    {
+      "file": "frame_0082.png",
+      "opaque_ratio": 0.21629340277777778
+    },
+    {
+      "file": "frame_0083.png",
+      "opaque_ratio": 0.202275390625
+    },
+    {
+      "file": "frame_0084.png",
+      "opaque_ratio": 0.201904296875
+    },
+    {
+      "file": "frame_0085.png",
+      "opaque_ratio": 0.20147135416666667
+    },
+    {
+      "file": "frame_0086.png",
+      "opaque_ratio": 0.2095290798611111
+    },
+    {
+      "file": "frame_0087.png",
+      "opaque_ratio": 0.215380859375
+    },
+    {
+      "file": "frame_0088.png",
+      "opaque_ratio": 0.22484375
+    },
+    {
+      "file": "frame_0089.png",
+      "opaque_ratio": 0.22941948784722221
+    },
+    {
+      "file": "frame_0090.png",
+      "opaque_ratio": 0.226572265625
+    },
+    {
+      "file": "frame_0091.png",
+      "opaque_ratio": 0.22599717881944445
+    },
+    {
+      "file": "frame_0092.png",
+      "opaque_ratio": 0.22392252604166665
+    },
+    {
+      "file": "frame_0093.png",
+      "opaque_ratio": 0.23054036458333332
+    },
+    {
+      "file": "frame_0094.png",
+      "opaque_ratio": 0.221611328125
+    },
+    {
+      "file": "frame_0095.png",
+      "opaque_ratio": 0.21693359375
+    },
+    {
+      "file": "frame_0096.png",
+      "opaque_ratio": 0.2029123263888889
+    },
+    {
+      "file": "frame_0097.png",
+      "opaque_ratio": 0.20235026041666668
+    },
+    {
+      "file": "frame_0098.png",
+      "opaque_ratio": 0.20181532118055556
+    },
+    {
+      "file": "frame_0099.png",
+      "opaque_ratio": 0.21004991319444444
+    },
+    {
+      "file": "frame_0100.png",
+      "opaque_ratio": 0.21599609375
+    },
+    {
+      "file": "frame_0101.png",
+      "opaque_ratio": 0.22527452256944444
+    },
+    {
+      "file": "frame_0102.png",
+      "opaque_ratio": 0.22992078993055556
+    },
+    {
+      "file": "frame_0103.png",
+      "opaque_ratio": 0.2266482204861111
+    },
+    {
+      "file": "frame_0104.png",
+      "opaque_ratio": 0.22631510416666667
+    },
+    {
+      "file": "frame_0105.png",
+      "opaque_ratio": 0.2244780815972222
+    },
+    {
+      "file": "frame_0106.png",
+      "opaque_ratio": 0.23024305555555555
+    },
+    {
+      "file": "frame_0107.png",
+      "opaque_ratio": 0.22191514756944444
+    },
+    {
+      "file": "frame_0108.png",
+      "opaque_ratio": 0.216748046875
+    },
+    {
+      "file": "frame_0109.png",
+      "opaque_ratio": 0.20295464409722222
+    },
+    {
+      "file": "frame_0110.png",
+      "opaque_ratio": 0.201826171875
+    },
+    {
+      "file": "frame_0111.png",
+      "opaque_ratio": 0.201572265625
+    },
+    {
+      "file": "frame_0112.png",
+      "opaque_ratio": 0.21012586805555555
+    },
+    {
+      "file": "frame_0113.png",
+      "opaque_ratio": 0.21562717013888888
+    },
+    {
+      "file": "frame_0114.png",
+      "opaque_ratio": 0.225029296875
+    },
+    {
+      "file": "frame_0115.png",
+      "opaque_ratio": 0.2294379340277778
+    },
+    {
+      "file": "frame_0116.png",
+      "opaque_ratio": 0.22690321180555556
+    },
+    {
+      "file": "frame_0117.png",
+      "opaque_ratio": 0.22688259548611112
+    },
+    {
+      "file": "frame_0118.png",
+      "opaque_ratio": 0.2250390625
+    },
+    {
+      "file": "frame_0119.png",
+      "opaque_ratio": 0.23035047743055556
+    },
+    {
+      "file": "frame_0120.png",
+      "opaque_ratio": 0.22250651041666666
+    }
+  ],
+  "failures": []
+}

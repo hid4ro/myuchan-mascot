@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="jp.hiromu.myuchan.mascot">
+
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- v2.1: 対象アプリが前面にある間だけマスコットを隠すための使用状況アクセス。
+         特殊アクセス（設定画面から手動許可）。未許可の場合は当該機能だけが無効になる。 -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@drawable/mascot_still"
+        android:label="みゅーちゃん常駐"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.Light">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- v2.2: 定型メッセージのコピー中継用。完全透明で一瞬フォーカスを得て
+             クリップボードへ書き込み、対象アプリを開いて即終了する。 -->
+        <activity
+            android:name=".CopyRelayActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- v3.5.1: 定型文パネルの自由入力専用画面。オーバーレイ窓の IME が
+             実機で不安定だったため、入力は通常の Activity（ダイアログテーマ）
+             で行い、キーボードを確実に表示する。 -->
+        <activity
+            android:name=".FreeInputActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:windowSoftInputMode="stateVisible|adjustResize"
+            android:theme="@android:style/Theme.Material.Light.Dialog" />
+
+        <service
+            android:name=".MascotService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="ホーム画面にマスコットを常駐表示し、指定アプリの通知を吹き出しで表示するため" />
+        </service>
+
+        <service
+            android:name=".SpeechListener"
+            android:exported="true"
+            android:label="みゅーちゃん常駐 通知リスナー"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- v2.4 機能1: 定型メッセージの自動送信用ユーザー補助サービス。
+             有効化はユーザーが OS のユーザー補助設定で手動で行う（アプリからは有効化できない）。
+             サイドロードアプリでは「制限付き設定を許可」の解除が前提になる場合がある。 -->
+        <service
+            android:name=".AutoSendService"
+            android:exported="true"
+            android:label="みゅーちゃん常駐 自動送信"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+    </application>
+
+</manifest>

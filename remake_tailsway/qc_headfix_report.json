@@ -1,0 +1,189 @@
+[
+ {
+  "frame": "frame_0020.png",
+  "bbox": [
+   400,
+   168,
+   418,
+   185
+  ],
+  "seed_px": 170,
+  "grown_px": 295
+ },
+ {
+  "frame": "frame_0029.png",
+  "bbox": [
+   379,
+   234,
+   384,
+   248
+  ],
+  "seed_px": 68,
+  "grown_px": 148
+ },
+ {
+  "frame": "frame_0036.png",
+  "bbox": [
+   365,
+   153,
+   395,
+   181
+  ],
+  "seed_px": 360,
+  "grown_px": 538
+ },
+ {
+  "frame": "frame_0045.png",
+  "bbox": [
+   413,
+   168,
+   427,
+   182
+  ],
+  "seed_px": 103,
+  "grown_px": 178
+ },
+ {
+  "frame": "frame_0045.png",
+  "bbox": [
+   391,
+   251,
+   398,
+   263
+  ],
+  "seed_px": 74,
+  "grown_px": 163
+ },
+ {
+  "frame": "frame_0046.png",
+  "bbox": [
+   387,
+   249,
+   394,
+   262
+  ],
+  "seed_px": 64,
+  "grown_px": 122
+ },
+ {
+  "frame": "frame_0056.png",
+  "bbox": [
+   390,
+   252,
+   396,
+   264
+  ],
+  "seed_px": 63,
+  "grown_px": 120
+ },
+ {
+  "frame": "frame_0057.png",
+  "bbox": [
+   392,
+   252,
+   398,
+   267
+  ],
+  "seed_px": 89,
+  "grown_px": 186
+ },
+ {
+  "frame": "frame_0058.png",
+  "bbox": [
+   414,
+   169,
+   426,
+   182
+  ],
+  "seed_px": 91,
+  "grown_px": 165
+ },
+ {
+  "frame": "frame_0059.png",
+  "bbox": [
+   389,
+   251,
+   394,
+   264
+  ],
+  "seed_px": 86,
+  "grown_px": 167
+ },
+ {
+  "frame": "frame_0060.png",
+  "bbox": [
+   398,
+   162,
+   411,
+   174
+  ],
+  "seed_px": 74,
+  "grown_px": 151
+ },
+ {
+  "frame": "frame_0061.png",
+  "bbox": [
+   382,
+   152,
+   403,
+   175
+  ],
+  "seed_px": 224,
+  "grown_px": 336
+ },
+ {
+  "frame": "frame_0062.png",
+  "bbox": [
+   364,
+   146,
+   395,
+   181
+  ],
+  "seed_px": 463,
+  "grown_px": 644
+ },
+ {
+  "frame": "frame_0071.png",
+  "bbox": [
+   416,
+   168,
+   424,
+   179
+  ],
+  "seed_px": 89,
+  "grown_px": 184
+ },
+ {
+  "frame": "frame_0101.png",
+  "bbox": [
+   373,
+   251,
+   378,
+   259
+  ],
+  "seed_px": 44,
+  "grown_px": 85
+ },
+ {
+  "frame": "frame_0104.png",
+  "bbox": [
+   358,
+   220,
+   362,
+   227
+  ],
+  "seed_px": 31,
+  "grown_px": 77
+ },
+ {
+  "frame": "frame_0119.png",
+  "bbox": [
+   370,
+   224,
+   374,
+   230
+  ],
+  "seed_px": 36,
+  "grown_px": 90
+ }
+]
