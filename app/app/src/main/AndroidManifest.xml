@@ -39,6 +39,24 @@
                 android:value="ホーム画面にマスコットを常駐表示し、指定アプリの通知を吹き出しで表示するため" />
         </service>
 
+        <!-- v3.7.0: 画面コンテンツ自動回避（仕様書 §53）。他アプリの操作要素
+             （ボタン・入力欄）の矩形だけを検出し、小窓（吹き出し・ステータス）
+             の配置計算へ渡す。テキスト内容は収集・保存しない。有効化は
+             ユーザーがユーザー補助設定で明示的に行う必要があり、アプリ内
+             設定（初期値 OFF）が ON の間だけ走査する。 -->
+        <service
+            android:name=".ScreenAvoidanceService"
+            android:exported="true"
+            android:label="みゅーちゃん常駐 画面回避"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/screen_avoidance_service" />
+        </service>
+
         <service
             android:name=".SpeechListener"
             android:exported="true"

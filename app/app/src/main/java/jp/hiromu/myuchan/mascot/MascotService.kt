@@ -4,6 +4,7 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.AppOpsManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -19,6 +20,8 @@ import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.graphics.Point
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.drawable.Animatable2
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.BitmapDrawable
@@ -30,13 +33,16 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.text.TextUtils
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
@@ -44,6 +50,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.roundToInt
 
 /**
  * みゅーちゃん常駐サービス（v2.5）。
@@ -417,6 +424,13 @@ class MascotService : Service() {
     private var currentLayerIdx: Int = 0
     /** 現在表示中の素材（drawable リソースID。0=未表示）。 */
     private var currentAssetRes: Int = 0
+    /** v3.5.7: 重ねクロスフェードの最中に下へ敷かれている旧素材
+     *  （drawable リソースID。フェード中でない間は 0）。小窓のアンカー
+     *  （mascotVisualBoundsOnScreen）は、フェード中は新旧素材の描画矩形の
+     *  和集合を使うため、crossfadeToDrawable が開始時に旧 currentAssetRes を
+     *  ここへ移し、completeStateFade / pinCurrentAnimLayer が畳むときに
+     *  0 へ戻す。 */
+    private var fadingOutAssetRes: Int = 0
     /** 現在のプールのキー（"IDLE"/"WORKING"/"MESSAGE"/"BROWSER"/"CAT:<resId>"）。 */
     private var animPoolKey: String = ""
     /** 現在のプールの素材リスト（drawable リソースID）。 */
@@ -462,6 +476,13 @@ class MascotService : Service() {
     private var releaseDrawableCache: android.graphics.drawable.Drawable? = null
     /** v3.5.2: 離し素材の先行デコード中か（多重起動防止）。 */
     private var releaseDecodeInFlight = false
+    /** v3.5.5: 離しモーション再生の世代番号（playReleaseFromStart のたびに進める）。
+     *  非同期デコードの完了が、後から始まった再生に割り込むのを防ぐ。 */
+    private var releasePlayId = 0
+    /** v3.5.5: 離しモーションの終了処理を一度だけ行うための記録（対象インスタンス）。
+     *  終了コールバックと見張りタイマーの二重発火から RELEASE 復帰が
+     *  二度走るのを防ぐ。再生のたびに playReleaseFromStart が解除する。 */
+    private var releaseEndHandledFor: android.graphics.drawable.Drawable? = null
     /** 現在の表示素材が AnimatedImageDrawable として再生できているか。
      *  true の場合は素材が自走するのでプログラム呼吸は止める。false（API 26〜27 等）
      *  は静止画＋プログラムモーションのフォールバック。 */
@@ -488,10 +509,19 @@ class MascotService : Service() {
      * マスコットの画面上の左上座標（px）。Prefs の保存位置と対応する論理座標で、
      * v2.6.2 ではウィンドウの実座標（overlayParams.x/y）と常に一致する
      * （本体窓は表示枠のみのサイズで、窓内オフセットを持たない）。
-     * -1 は未初期化（showOverlay で Prefs から読み込む）。
+     * v3.5.5: 初期化済みかどうかは座標の符号ではなく positionInitialized で
+     * 管理する。旧実装は -1 を未初期化の印に流用していたため、ドラッグや
+     * ピンチ焦点補正で座標が一時的に負になると「未初期化」と誤認され、
+     * clamp・移動・保存がすべて黙って止まり、ジェスチャをまたいで
+     * 二度と動かなくなる不具合があった（2026-11-15 実機報告の最有力原因。
+     * gesture_review_20261115.md と Codex 読解の合意事項）。座標の代入は
+     * 必ずクランプ済みの値だけに限る。
      */
     private var logicalX = -1
     private var logicalY = -1
+    /** v3.5.5: 論理座標が有効な位置を保持しているか（showOverlay で Prefs から
+     *  読み込めた場合と、moveOverlayTo で配置した場合に true になる）。 */
+    private var positionInitialized = false
     /** マスコット表示枠の寸法（px）。layoutMascot がサイズ設定に合わせて更新する。 */
     private var baseWidthPx = 0
     private var baseHeightPx = 0
@@ -506,8 +536,9 @@ class MascotService : Service() {
     /**
      * v3.2: 吹き出しの横方向の揃え方向。RIGHT は右端揃え（吹き出し右端＝
      * マスコット右端、従来方式）、LEFT は左端揃え（吹き出し左端＝マスコット
-     * 左端、右へ伸ばす）。layoutBubbleForShow が表示のたびに決め、
-     * positionBubbleWindow の x 計算と出現アニメーションの pivotX が従う。
+     * 左端、右へ伸ばす）。v3.5.7: layoutAuxiliaryWindows がレイアウトの
+     * たびに描画矩形基準で決め直し、x 計算と出現アニメーションの
+     * pivotX が従う。
      */
     private var bubbleHAlign = BubbleHAlign.RIGHT
 
@@ -520,6 +551,14 @@ class MascotService : Service() {
     private var bubbleParams: WindowManager.LayoutParams? = null
     /** v2.6.2: 吹き出しビューが吹き出し窓として WindowManager に追加済みかどうか。 */
     private var bubbleAttached = false
+    /** v3.5.7: 直近の layoutAuxiliaryWindows で、吹き出しの配置先が確保
+     *  できず「保留」になったか。保留中は吹き出し窓を付けず、
+     *  showSpeechBubble は追加を見送る（自動消去タイマーは従来どおり
+     *  進み、状態はタイマー側で片付く）。本体が動いて配置先が確保
+     *  できるようになれば、次のレイアウトで自動的に付け直す。 */
+    private var bubbleHeldByLayout = false
+    /** v3.5.7: 吹き出しの fit-aware 測定で最後に確定した本文の行数。 */
+    private var bubbleLines = 0
 
     // --- v3.0: 吹き出し連動のアニメーション状態 ---
     /** 吹き出しが表示中（アニメーション状態の対象）かどうか。吹き出しが消えたら
@@ -543,6 +582,9 @@ class MascotService : Service() {
     private var browserTextAttached: Boolean = false
     private var browserTextWidthPx: Int = 0
     private var browserTextHeightPx: Int = 0
+    /** v3.5.7: 直近の layoutAuxiliaryWindows で、ブラウザ文小窓の配置先が
+     *  確保できず「保留」になったか（吹き出し側の bubbleHeldByLayout と対）。 */
+    private var browserHeldByLayout = false
 
     // --- v2.4: 対象アプリの「作業中」状態の保持（機能2の自動消去後も消えないよう
     // アプリ側で持つ）。v2.4.2 で文面の保持はやめ、状態の有無だけを持つ形にした。
@@ -562,6 +604,13 @@ class MascotService : Service() {
      *  RELEASE は離した直後のワンショット再生中。 */
     private enum class DragPhase { NONE, DRAGGING, RELEASE }
 
+    /** v3.5.5: 判定ビュー（MascotTouchView）のジェスチャ排他状態。
+     *  enum は inner class の内側に宣言できないためサービス側に置く。
+     *  各状態の意味は MascotTouchView の state フィールドの説明を参照。 */
+    private enum class GestureState {
+        IDLE, TOUCHING, DRAGGING, RESIZE_ARMED, RESIZING, PINCHING, SETTLING
+    }
+
     private var dragPhase = DragPhase.NONE
     /** v3.5.1: ゆらゆら揺れの位相（ラジアン）。掴まれている間だけ進む。 */
     private var dragSwayPhaseRad = 0f
@@ -580,6 +629,33 @@ class MascotService : Service() {
         override fun run() = tickDragTilt()
     }
 
+    // --- v3.5.9: 隅フリック ---
+    /** 直近のドラッグ終了（ACTION_UP）時のリリース速度（px/s、画面座標で
+     *  右・下が正）。判定ビューの onDragReleaseVelocity が onDragEnd の直前に
+     *  セットし、onDragFinished が消費してクリアする。他の経路（キャンセル・
+     *  ピンチ移行等）ではセットされないため、通常のドラッグ終了と混ざらない。 */
+    private var lastDragVelocityX = 0f
+    private var lastDragVelocityY = 0f
+    private var lastDragVelocityValid = false
+    /** v3.6.0: 隅フリックのスライド移動アニメーター。進行中のものがあれば
+     *  保持し、掴み直し・退避・破棄のタイミングで取り消す。 */
+    private var cornerSlideAnimator: ValueAnimator? = null
+
+    // --- v3.6.1: 上部滞在時の半透明化（仕様書 §45） ---
+    /** 半透明化のアルファ遷移アニメーター。適用先はキャラ表示スタック
+     *  （mascotStack）の alpha のみで、レイヤー ImageView の alpha 類
+     *  （重ねクロスフェードの合成）や本体窓・コンテナの alpha
+     *  （出現・消滅フェード）には触らない。ViewPropertyAnimator ではなく
+     *  専用の ValueAnimator で駆動するのは、掴み・離しのスケール演出
+     *  （mascotStack.animate()）の cancel で巻き込まれないようにするため。 */
+    private var topFadeAnimator: ValueAnimator? = null
+    /** 直近に updateTopFade が要求した目標アルファ。目標が変わらない
+     *  呼び出し（ドラッグ中の全 MOVE 等）は何もしないための記録。 */
+    private var topFadeTarget = 1f
+    /** ピンチ・スライドリサイズの操作中フラグ（判定ビューのコールバックで
+     *  維持する）。操作中はドラッグと同じく不透明を保つための条件。 */
+    private var pinchOrResizeActive = false
+
     private val handler = Handler(Looper.getMainLooper())
     private var pendingHideBubble: Runnable? = null
     private var speechGeneration = 0
@@ -587,6 +663,52 @@ class MascotService : Service() {
     // --- v2.3: 本体の出現・消滅トランジション（フェード）の世代管理と進行フラグ ---
     private var overlayTransitionGen = 0
     private var overlayFadingOut = false
+
+    // --- v3.6.4: 復帰後の小窓再配置の保証（仕様書 §48） ---
+    /** 再配置要求の世代。要求のたびに進み、古い世代の実行・保険は無効化される。 */
+    private var auxRelayoutGen = 0
+    /** 実行済みの世代（pre-draw と保険の両経路が同じ要求を二重実行しないため）。 */
+    private var auxRelayoutExecutedGen = 0
+    /** レイアウト確定待ちの pre-draw リスナー（解除用に保持する）。 */
+    private var auxRelayoutListener: ViewTreeObserver.OnPreDrawListener? = null
+
+    // --- v3.6.6: 隅フリック到達後の小窓最終再配置（仕様書 §50） ---
+    /** 隅フリック用の再配置世代（復帰経路用の auxRelayoutGen とは独立に
+     *  管理する。新しいスライドの開始・取消し・本体の除去で無効化される）。 */
+    private var cornerAuxRelayoutGen = 0
+    /** 実行済みの世代（同じ要求が二重実行されないため）。 */
+    private var cornerAuxRelayoutExecutedGen = 0
+
+    // --- v3.6.7: 診断ログ（仕様書 §51）。v3.6.8: 可視化は撤去しログのみ残置（§52） ---
+    /** 直近の配置計算で得た検証用矩形（visualRect）。実座標ログ用。 */
+    private var lastVisualRect: Rect? = null
+
+    // --- v3.6.8: 小窓の配置方向の保持（ヒステリシス用、仕様書 §52） ---
+    /** 吹き出しの優先側（半分基準＋ヒステリシスで決める配置方向。
+     *  true = 本体の右側）。null は未決定で、次回表示時に実際の中心で
+     *  初期方向を決める。v3.7.1: 実際に置いた側は actualBubbleOnRight
+     *  に分けて保持する（フォールバックで優先側と食い違うため。§54）。 */
+    private var auxBubbleOnRight: Boolean? = null
+    /** v3.7.1: 直近の配置計算で吹き出しを実際に置いた側（true = 本体の
+     *  右側）。保留になって置けなかった場合は null（§54）。 */
+    private var actualBubbleOnRight: Boolean? = null
+    /** ステータスの現在の配置方向（true = 本体の上）。null は未決定。 */
+    private var auxStatusAbove: Boolean? = null
+
+    // --- v3.7.0: 画面コンテンツ自動回避（仕様書 §53） ---
+    /**
+     * 障害物矩形の変化通知を受けるリスナー。障害物が変わったら、
+     * 小窓が表示対象のときだけ再配置する（小窓が無いときは方向保持の
+     * リセット等が走らないよう、従来経路に任せる）。通知は走査側
+     * スレッドから来るため、必ずメインスレッドへ post する。
+     */
+    private val obstacleListener: () -> Unit = {
+        handler.post {
+            if (bubbleView != null || browserTextView != null) {
+                layoutAuxiliaryWindows("screen-obstacles")
+            }
+        }
+    }
 
     // --- v2.1: 抑制（対象アプリ前面） ---
     @Volatile
@@ -629,6 +751,8 @@ class MascotService : Service() {
         lastPollEventTs = System.currentTimeMillis()
         firstPoll = true
         handler.post(fgPollRunnable)
+        // v3.7.0: 障害物矩形の変化で小窓を再配置する（仕様書 §53）
+        ScreenObstacleRepository.setListener(obstacleListener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -654,7 +778,22 @@ class MascotService : Service() {
                 // 残っている」場合はここへ転送されず、代わりに ACTION_WORKING_ALIVE が来る。
                 // ★v3.0: ブラウザカードも残っていないことが SpeechListener 側で
                 // 確認済みの経路なので、ブラウザ状態もあわせて解除する。
+                // ★v3.6.4: 削除の種別ごとに独立解除する方式へ移行したため、
+                // この一括解除は「削除された通知を分類できなかった場合」の
+                // フォールバック専用になった（SpeechListener 側のコメント参照）。
                 clearWorkingStatus()
+                clearBrowserStatus()
+            }
+            ACTION_WORKING_REMOVED -> {
+                // v3.6.4: ステータス通知が消え、他のステータス通知も残って
+                // いないことを SpeechListener が確認済み。作業中状態だけを
+                // 解除し、ブラウザ状態には触らない（種別ごとの独立解除）。
+                clearWorkingStatus()
+            }
+            ACTION_BROWSER_REMOVED -> {
+                // v3.6.4: ブラウザカードが消え、他のブラウザカードも残って
+                // いないことを SpeechListener が確認済み。ブラウザ状態だけを
+                // 解除する。作業中状態が生きていれば、表示は作業中へ戻る。
                 clearBrowserStatus()
             }
             ACTION_WORKING_ALIVE -> {
@@ -670,6 +809,16 @@ class MascotService : Service() {
                 updateBrowserStatus(intent.getStringExtra(EXTRA_BROWSER_TEXT).orEmpty())
             }
             ACTION_UPDATE_SIZE -> applyMascotSize()
+            ACTION_REFRESH_TOP_FADE -> updateTopFade()
+            ACTION_REFRESH_AVOIDANCE -> {
+                // v3.7.0: 設定画面で「画面のボタン等を避ける」トグルが
+                // 変わった（仕様書 §53）。OFF なら障害物を即座に捨て、
+                // ON/OFF どちらの場合も現在の設定で小窓を再配置する。
+                if (!Prefs.isScreenAvoidanceEnabled(this)) {
+                    ScreenObstacleRepository.clear()
+                }
+                layoutAuxiliaryWindows("avoidance-toggle")
+            }
             ACTION_HIDE -> hideOverlayInternal()
             ACTION_SHOW -> showOverlayInternal()
             ACTION_TOGGLE -> {
@@ -687,6 +836,12 @@ class MascotService : Service() {
     }
 
     override fun onDestroy() {
+        // v3.7.0: 障害物リスナーを解除する（仕様書 §53）
+        ScreenObstacleRepository.setListener(null)
+        // v3.6.0: 隅フリックのスライド移動が残っていたら止める
+        cancelCornerSlide()
+        // v3.6.1: 半透明化の遷移も止める
+        cancelTopFade()
         handler.removeCallbacks(fgPollRunnable)
         pendingHideBubble?.let { handler.removeCallbacks(it) }
         statusTimeout?.let { handler.removeCallbacks(it) }
@@ -821,6 +976,9 @@ class MascotService : Service() {
      * 呼び出し元は「通常通知の到着」「対象通知の消滅（自己消去分は除く。かつ処理中系の
      * 通知が残っていないことを SpeechListener が確認済み）」「タイムアウト」の
      * 3経路のみ（仕様書 v2.4 記録の解除条件を v2.4.2 で維持）。
+     * v3.6.4: 消滅経路は種別ごとの独立解除（ACTION_WORKING_REMOVED）が
+     * 本線になり、一括解除（ACTION_NOTIFICATION_REMOVED）は分類できない
+     * 削除のフォールバックだけが使う。
      * v3.0: 解除はフラグを落とすだけで、実際の表示は refreshAnimState が
      * 優先順位（ブラウザ・吹き出し状態が残っていればそちら）で決める。
      */
@@ -854,6 +1012,8 @@ class MascotService : Service() {
      * v3.0: ブラウザ操作中状態を解除する。呼び出し元は「通常通知の到着」
      * 「対象通知の消滅（ブラウザカードが残っていないことを SpeechListener が
      * 確認済み）」「タイムアウト」の3経路（作業中状態と同じ考え方）。
+     * v3.6.4: 消滅経路は種別ごとの独立解除（ACTION_BROWSER_REMOVED）が
+     * 本線になり、ブラウザだけを落として作業中表示へ戻れるようになった。
      */
     private fun clearBrowserStatus() {
         if (!browserActive && browserTimeout == null) return
@@ -879,6 +1039,8 @@ class MascotService : Service() {
     /** 表示中/抑制中 -> 退避中: オーバーレイを消し、呼び戻し通知を出す。サービスは生存し続ける。 */
     private fun hideOverlayInternal() {
         if (Prefs.isHidden(this)) return
+        // v3.6.0: 退避したら隅フリックのスライド移動は止める
+        cancelCornerSlide()
         pendingHideBubble?.let { handler.removeCallbacks(it) }
         // v2.3: 即時除去ではなく、早めのフェードアウト（160ms）で消す
         removeOverlayViewAnimated()
@@ -897,6 +1059,8 @@ class MascotService : Service() {
         if (!suppressed) {
             if (rootView == null) showOverlay()
             else if (overlayFadingOut) restoreFadingOverlay()
+            // v3.6.4: View が残ったままの復帰でも再配置を予約する
+            else requestAuxRelayoutAfterRestore()
         }
         cancelRecallNotification()
         updateForegroundNotification()
@@ -917,6 +1081,10 @@ class MascotService : Service() {
     private fun removeOverlayView() {
         overlayFadingOut = false
         isOverlayShown = false
+        // v3.6.4: 復帰後の再配置の予約が残っていたら取り消す
+        cancelAuxRelayoutRequest()
+        // v3.6.6: 隅フリック到達後の最終再配置の予約も無効化する（§50）
+        cornerAuxRelayoutGen++
         // v2.2: 本体に張り付く吹き出し・パネルも必ず一緒に片付ける
         // v2.6: 判定ビューは本体窓の子ビューなので、rootView の除去で一緒に消える。
         // v2.6.2: 吹き出しは別窓に戻ったため、removeBubbleView が吹き出し窓の
@@ -929,8 +1097,15 @@ class MascotService : Service() {
         stateFadeFallback = null
         stateFadeInProgress = false
         stateFadeTargetLayer = -1
+        // v3.6.1: 半透明化の状態も畳む（次回表示は不透明・目標リセットで始まる）
+        cancelTopFade()
         removeBubbleView()
         removeBrowserTextWindow()
+        // v3.6.8: 配置方向の保持も解く（次回表示は初回表示として決める）
+        auxBubbleOnRight = null
+        auxStatusAbove = null
+        // v3.7.1: 実際に置いた側の記録も解く（§54）
+        actualBubbleOnRight = null
         // v3.0: 保留中のデコード結果を無効化してから素材を止める
         animGen++
         stopMascotDrawables()
@@ -943,7 +1118,9 @@ class MascotService : Service() {
             it.animate().cancel()
             try {
                 windowManager?.removeView(it)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                // v3.6.4: 本体窓の除去失敗も記録する（§48）
+                Log.w("MascotService", "removeView failed in removeOverlayView", e)
             }
         }
         rootView = null
@@ -1024,9 +1201,231 @@ class MascotService : Service() {
         // v2.5.1 の pinMascotLayerStates の後継処理）。復帰時はフェードしない。
         pinCurrentAnimLayer()
         syncBrowserTextWindow()
+        // v3.6.4: 即時同期は残しつつ、レイアウト確定後にも再配置する
+        // （復帰直後は座標・寸法・インセットがまだ最終値でない可能性があるため）
+        requestAuxRelayoutAfterRestore()
         startBreathing()
         // v2.6: 判定ビューはコンテナの子として残っているため、無効化を解除するだけ
         touchView?.isEnabled = true
+    }
+
+    /**
+     * v3.6.4: 復帰後に小窓（吹き出し・ステータス）の再配置を予約する
+     * （仕様書 §48。Codex先生の設計レビュー第2弾・第3弾の推奨構成）。
+     *
+     * 【背景】v3.6.3 でも、本人の実機では「Muse を開いて閉じた後」に
+     * ステータス小窓が本体へ被る事象が残った。切り分けの結論は、排除
+     * 矩形そのものではなく「復帰時に再配置が呼ばれる保証がない」こと:
+     * unsuppressOverlay には再配置を一切呼ばない復帰経路があり、
+     * restoreFadingOverlay の即時同期も、復帰直後の座標・寸法・
+     * インセットが最終値になる前の計算だった可能性がある。
+     *
+     * 【方式】二段構えにする。本関数は「要求」だけを行い、実際の
+     * 再配置は本体 View のレイアウト確定後（次の pre-draw）に実行する。
+     * - 世代カウンタ（auxRelayoutGen）で要求を管理し、新しい要求が
+     *   来たら古い要求の実行・保険はすべて無効化される。
+     * - pre-draw リスナーは1回だけ使って自ら解除する。再配置の実行
+     *   （runAuxRelayout）が layoutAuxiliaryWindows を呼ぶため、
+     *   リスナーを残したままだと再入する。実行済み世代の記録でも
+     *   二重実行を防ぐ。
+     * - pre-draw が飛ばない環境向けに、遅延実行の保険も同じ世代で
+     *   予約する（出現トランジションのフォールバックと同じ考え方）。
+     * 小窓が何も出ていない状態で実行されても layoutAuxiliaryWindows
+     * 側が即座に返るため無害。
+     */
+    private fun requestAuxRelayoutAfterRestore() {
+        val view = rootView ?: return
+        val gen = ++auxRelayoutGen
+        cancelAuxRelayoutListener()
+        if (!view.isAttachedToWindow) {
+            // 生成直後で未接続なら、接続後のキューで世代を照合して実行する
+            view.post {
+                if (gen == auxRelayoutGen && rootView === view) runAuxRelayout(gen)
+            }
+            return
+        }
+        val listener = object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                runAuxRelayout(gen)
+                return true
+            }
+        }
+        auxRelayoutListener = listener
+        try {
+            view.viewTreeObserver.addOnPreDrawListener(listener)
+        } catch (e: Exception) {
+            Log.w("AuxLayout", "failed to add pre-draw listener for aux relayout", e)
+            auxRelayoutListener = null
+            view.post {
+                if (gen == auxRelayoutGen && rootView === view) runAuxRelayout(gen)
+            }
+            return
+        }
+        // 保険: pre-draw が配送されない環境でも、確定後に再配置する
+        handler.postDelayed({
+            if (gen == auxRelayoutGen && rootView === view) runAuxRelayout(gen)
+        }, AUX_RELAYOUT_FALLBACK_MS)
+    }
+
+    /** 予約済みの pre-draw リスナーがあれば解除する。 */
+    private fun cancelAuxRelayoutListener() {
+        val listener = auxRelayoutListener ?: return
+        auxRelayoutListener = null
+        try {
+            rootView?.viewTreeObserver?.removeOnPreDrawListener(listener)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 予約を取り消す（本体の除去・破棄時。古い世代の保険も無効化される）。 */
+    private fun cancelAuxRelayoutRequest() {
+        auxRelayoutGen++
+        cancelAuxRelayoutListener()
+    }
+
+    /**
+     * 再配置の実行本体。世代が古い／実行済みの場合は何もしない。
+     * 先にリスナーを解除してから配置するため、配置中の描画要求で
+     * 再入することはない。実行後に実座標の検証ログを出す。
+     */
+    private fun runAuxRelayout(gen: Int) {
+        if (gen != auxRelayoutGen) return
+        if (auxRelayoutExecutedGen == gen) return
+        auxRelayoutExecutedGen = gen
+        cancelAuxRelayoutListener()
+        if (rootView == null) return
+        layoutAuxiliaryWindows("restore")
+        verifyAuxLayoutOnScreen()
+    }
+
+    /**
+     * v3.6.6: 隅フリックのスライド到達後に、小窓の最終再配置を予約する
+     * （仕様書 §50。Codex先生のレビュー処方）。
+     *
+     * 【背景】スライド中は毎フレーム applyWindowGeometry 経由で小窓も
+     * 再配置されるが、到達フレームの小窓計算は本体窓のレイアウト確定
+     * 前に行われるため、到達後にブラウザステータス小窓が本体へ重なった
+     * まま残る事象が実機で確認された（2026-11-17）。到達確定
+     * （moveOverlayTo）の直後に、次の描画タイミング（postOnAnimation）
+     * で1回だけ再配置し直し、本体確定後の座標で小窓位置を保証する。
+     *
+     * 【方式】復帰経路用の requestAuxRelayoutAfterRestore とは世代
+     * （cornerAuxRelayoutGen）を分けた独立の仕組みにする（あちらは
+     * 復帰専用の pre-draw＋保険の二段構え、こちらはスライド到達専用の
+     * 単発実行）。実行時点で、本体 View の同一性・接続状態・抑制中で
+     * ないこと・非表示設定でないことを確認し、どれか欠ければ何も
+     * しない。世代は新しいスライドの開始（cancelCornerSlide）と
+     * 本体の除去（removeOverlayView）でも進み、古い予約は無効化される。
+     * 小窓が何も出ていない状態で実行されても layoutAuxiliaryWindows
+     * 側が即座に返るため無害。
+     */
+    private fun scheduleCornerAuxRelayout() {
+        val view = rootView ?: return
+        val gen = ++cornerAuxRelayoutGen
+        view.postOnAnimation {
+            if (gen != cornerAuxRelayoutGen) return@postOnAnimation
+            if (cornerAuxRelayoutExecutedGen == gen) return@postOnAnimation
+            cornerAuxRelayoutExecutedGen = gen
+            if (rootView !== view) return@postOnAnimation
+            if (!view.isAttachedToWindow) return@postOnAnimation
+            if (suppressed) return@postOnAnimation
+            if (Prefs.isHidden(this@MascotService)) return@postOnAnimation
+            layoutAuxiliaryWindows("corner")
+            logCornerAuxRelayoutResult()
+        }
+    }
+
+    /**
+     * v3.6.6: スライド到達後の最終再配置の結果を1回だけ記録する
+     * （仕様書 §50）。採用された小窓矩形（各窓の LayoutParams から
+     * 復元）と計算上の検証用矩形（visualRect。layoutAuxiliaryWindows
+     * と同じ作り方）との交差有無を、論理座標とあわせて出す。
+     * 毎フレームではなく、最終再配置の実行時に限る。
+     */
+    private fun logCornerAuxRelayoutResult() {
+        val visual = auxVisualBoundsOnScreen()
+        val m = dp(AUX_VISUAL_MARGIN_DP)
+        val visualRect = Rect(
+            Math.floor(visual.left.toDouble()).toInt() - m,
+            Math.floor(visual.top.toDouble()).toInt() - m,
+            Math.ceil(visual.right.toDouble()).toInt() + m,
+            Math.ceil(visual.bottom.toDouble()).toInt() + m
+        )
+        fun rectOf(attached: Boolean, p: WindowManager.LayoutParams?): Rect? {
+            if (!attached || p == null) return null
+            return Rect(p.x, p.y, p.x + p.width, p.y + p.height)
+        }
+        val statusRect = rectOf(browserTextAttached, browserTextParams)
+        val bubbleRect = rectOf(bubbleAttached, bubbleParams)
+        val statusHit = statusRect != null && Rect.intersects(statusRect, visualRect)
+        val bubbleHit = bubbleRect != null && Rect.intersects(bubbleRect, visualRect)
+        Log.d(
+            "AuxLayout",
+            "corner relayout: logical=($logicalX,$logicalY) visualRect=$visualRect" +
+                " status=$statusRect" + (if (statusHit) " INTERSECTS" else "") +
+                " bubble=$bubbleRect" + (if (bubbleHit) " INTERSECTS" else "")
+        )
+    }
+
+    /**
+     * v3.6.4: 再配置後の実座標検証（仕様書 §48）。計算上の配置と実画面の
+     * 表示が一致しているかをログで切り分けられるようにする。
+     * - 本体窓の実位置（getLocationOnScreen）と計算上の左上
+     *   （mascotScreenX/Y）の差
+     * - 計算上の排除矩形（検証用 visualRect）と、表示中の小窓の実矩形
+     *   （実位置＋実寸）の交差の有無
+     * 「計算上は非交差・実画面では交差」なら座標変換・変形・ウィンドウ
+     * 反映の問題と確定できる。交差を検出した場合は警告レベル、それ以外
+     * はデバッグレベルの1行だけを出す（通常運用の邪魔にならない形）。
+     * 呼び出しは復帰後の再配置（runAuxRelayout）時に限る。
+     */
+    private fun verifyAuxLayoutOnScreen() {
+        val view = rootView ?: return
+        if (!view.isAttachedToWindow) return
+        val loc = IntArray(2)
+        try {
+            view.getLocationOnScreen(loc)
+        } catch (e: Exception) {
+            Log.w("AuxLayout", "verify: getLocationOnScreen failed for root view", e)
+            return
+        }
+        val calcX = mascotScreenX()
+        val calcY = mascotScreenY()
+        // 計算上の検証用矩形（layoutAuxiliaryWindows と同じ作り方）
+        val visual = auxVisualBoundsOnScreen()
+        val m = dp(AUX_VISUAL_MARGIN_DP)
+        val visualRect = Rect(
+            Math.floor(visual.left.toDouble()).toInt() - m,
+            Math.floor(visual.top.toDouble()).toInt() - m,
+            Math.ceil(visual.right.toDouble()).toInt() + m,
+            Math.ceil(visual.bottom.toDouble()).toInt() + m
+        )
+        val sb = StringBuilder()
+        sb.append("verify: root actual=(").append(loc[0]).append(',').append(loc[1])
+            .append(") calc=(").append(calcX).append(',').append(calcY)
+            .append(") visualRect=").append(visualRect)
+        var intersects = false
+        fun checkWindow(name: String, window: View?, attached: Boolean) {
+            if (window == null || !attached || !window.isAttachedToWindow) return
+            val wloc = IntArray(2)
+            try {
+                window.getLocationOnScreen(wloc)
+            } catch (_: Exception) {
+                return
+            }
+            val r = Rect(wloc[0], wloc[1], wloc[0] + window.width, wloc[1] + window.height)
+            val hit = Rect.intersects(r, visualRect)
+            if (hit) intersects = true
+            sb.append(' ').append(name).append('=').append(r)
+                .append(if (hit) " INTERSECTS" else " ok")
+        }
+        checkWindow("status", browserTextView, browserTextAttached)
+        checkWindow("bubble", bubbleView, bubbleAttached)
+        if (intersects) {
+            Log.w("AuxLayout", sb.toString())
+        } else {
+            Log.d("AuxLayout", sb.toString())
+        }
     }
 
     /**
@@ -1154,8 +1553,16 @@ class MascotService : Service() {
             updateForegroundNotification()
             return
         }
-        if (rootView == null) showOverlay()
-        else if (overlayFadingOut) restoreFadingOverlay() // v2.3: 消滅フェード中なら取り消して復帰
+        if (rootView == null) {
+            showOverlay() // v3.6.4: 生成経路では showOverlay 内で再配置を予約する
+        } else if (overlayFadingOut) {
+            restoreFadingOverlay() // v2.3: 消滅フェード中なら取り消して復帰
+        } else {
+            // v3.6.4: View が残ったままの復帰経路。従来はここで何もせず、
+            // 小窓の再配置が呼ばれないままになる穴があった（仕様書 §48）。
+            // レイアウト確定後の再配置を予約して3分岐すべてをカバーする。
+            requestAuxRelayoutAfterRestore()
+        }
         cancelRecallNotification()
         updateForegroundNotification()
     }
@@ -1332,6 +1739,9 @@ class MascotService : Service() {
         // （applyWindowGeometry）。Prefs の保存位置も論理座標で、従来と互換。
         logicalX = Prefs.posX(this)
         logicalY = Prefs.posY(this)
+        // v3.5.5: 保存位置が読めた場合だけ初期化済みとする（未保存なら -1 の
+        // ままにし、直後の container.post でホームコーナーへ配置して確定する）
+        positionInitialized = logicalX >= 0 && logicalY >= 0
         baseWidthPx = dp(Prefs.effectiveSizeDp(this))
         baseHeightPx = mascotHeightPx(baseWidthPx)
         bubblePlacement = BubblePlacement.NONE
@@ -1408,6 +1818,8 @@ class MascotService : Service() {
             isOverlayShown = true
         } catch (e: Exception) {
             // オーバーレイ権限がない場合は何もしない（設定画面から許可してもらう）
+            // v3.6.4: 失敗の事実だけは記録する（挙動は従来どおり）
+            Log.w("MascotService", "addView failed in showOverlay", e)
             rootView = null
             animWrap = null
             mascotStack = null
@@ -1449,6 +1861,9 @@ class MascotService : Service() {
             } else {
                 clampOverlayPosition()
             }
+            // v3.6.4: 初期座標が確定したこの時点で、レイアウト確定後の
+            // 小窓再配置を予約する（新規生成経路のカバー。仕様書 §48）
+            requestAuxRelayoutAfterRestore()
             // v2.3: フェードイン（＋わずかなスケールアップ）。呼吸は完了後に合流する
             playAppearTransition(container)
         }
@@ -1477,10 +1892,10 @@ class MascotService : Service() {
 
     /** マスコットの画面上の左上（別窓の吹き出し・定型文パネルの配置計算用）。 */
     private fun mascotScreenX(): Int =
-        if (logicalX >= 0) logicalX else (overlayParams?.x ?: 0)
+        if (positionInitialized) logicalX else (overlayParams?.x ?: 0)
 
     private fun mascotScreenY(): Int =
-        if (logicalY >= 0) logicalY else (overlayParams?.y ?: 0)
+        if (positionInitialized) logicalY else (overlayParams?.y ?: 0)
 
     /**
      * v2.6.3: 論理座標を、本体窓の実際の画面上位置と突き合わせて修復する。
@@ -1505,7 +1920,7 @@ class MascotService : Service() {
      */
     private fun reconcileLogicalPositionWithWindow() {
         val view = rootView ?: return
-        if (logicalX < 0 || logicalY < 0) return
+        if (!positionInitialized) return
         if (!view.isAttachedToWindow) return
         val loc = IntArray(2)
         try {
@@ -1545,9 +1960,15 @@ class MascotService : Service() {
     /**
      * 論理座標と表示枠寸法から、ウィンドウの実座標・実寸と窓内ビューの配置
      * （wrap のマージン、判定ビューの位置）を再計算して反映する。
-     * v2.6.2: 実寸は表示枠のみ（リザーブなし）。あわせて、表示中の吹き出し窓が
-     * 本体の移動・サイズ変更に追随するよう positionBubbleWindow を呼ぶ
-     * （吹き出し窓側のジオメトリ変更であり、本体窓には触らない）。
+     * v2.6.2: 実寸は表示枠のみ（リザーブなし）。あわせて、表示中の吹き出し窓・
+     * ブラウザ文小窓が本体の移動・サイズ変更に追随するよう
+     * layoutAuxiliaryWindows を呼ぶ（小窓側のジオメトリ変更であり、
+     * 本体窓には触らない）。
+     * v3.6.6: 反映順序を変更（仕様書 §50）。先に本体窓を確定させてから
+     * 判定ビュー・小窓を配置する（従来は小窓の再配置が本体窓の反映より
+     * 前だったため、確定前の本体座標を前提に小窓位置が決まる余地が
+     * あった）。本体窓の反映に失敗した場合は、小窓だけ先行して動かさ
+     * ないよう、その時点で打ち切る。
      */
     private fun applyWindowGeometry() {
         val params = overlayParams ?: return
@@ -1557,8 +1978,10 @@ class MascotService : Service() {
         val extraTop = extraTopPx()
         params.width = frameW + extraLeft
         params.height = frameH + extraTop + extraBottomPx()
-        if (logicalX >= 0) params.x = logicalX - extraLeft
-        if (logicalY >= 0) params.y = logicalY - extraTop
+        if (positionInitialized) {
+            params.x = logicalX - extraLeft
+            params.y = logicalY - extraTop
+        }
         // マスコット（wrap）を窓内の正しい位置へ置く（v2.6.2 ではオフセット 0）
         animWrap?.let { wrap ->
             val lp = (wrap.layoutParams as? FrameLayout.LayoutParams)
@@ -1569,63 +1992,947 @@ class MascotService : Service() {
             lp.topMargin = extraTop
             wrap.layoutParams = lp
         }
-        positionBubbleWindow()
-        positionBrowserTextWindow()
-        layoutGestureView()
+        // v3.6.6: 先に本体窓を確定させる（§50。順序の意図は冒頭の
+        // コメント参照）。失敗したら小窓側は触らずに打ち切る
         val view = rootView ?: return
         try {
             windowManager?.updateViewLayout(view, params)
+        } catch (e: Exception) {
+            // v3.5.5: 例外を握りつぶすと「動かない」不具合の切り分けができない
+            // ため、少なくともログへ残す（サービス継続のため throw はしない）
+            Log.w("MascotService", "updateViewLayout failed in applyWindowGeometry", e)
+            return
+        }
+        layoutGestureView()
+        layoutAuxiliaryWindows("geometry")
+        // v3.6.1: 位置・サイズが変わったら半透明化の条件も変わる
+        updateTopFade()
+    }
+
+    // ---------- v3.5.7: 小窓レイアウトの一元化 ----------
+    //
+    // 実機報告2件（2026-11-16）: ①キャラを大きくするとブラウザ文の
+    // 小窓がキャラから離れて出る、②吹き出し・小窓・本体が重なって本文が
+    // 読めない。設計は Codex の読解相談（layout_consult_codex_20261116.md）
+    // に従う。
+    //
+    //
+    // - アンカーは「表示枠全体」ではなく、キャラの実描画矩形
+    // （mascotVisualBoundsOnScreen: 素材ごとの全フレーム不透明外接矩形の
+    // 和集合 × FIT_CENTER 変換。クロスフェード中は新旧素材の和集合）。
+    // 旧実装は透明余白を含む表示枠を基準にしていたため、拡大時に余白の
+    // 絶対量が増えて小窓が離れて見えた（問題①の原因）。
+    // - 配置判断は layoutAuxiliaryWindows へ一元化した（旧
+    // positionBubbleWindow / positionBrowserTextWindow は独立に上下を
+    // 選んでいたため、下端では両方が「上」、上端では両方が「下」を選んで
+    // 重なった。問題③の原因）。優先順位は、上下分離（吹き出し上・
+    // ステータス下）→ 上下分離の反転 → 同側積層（キャラに近い順に
+    // ステータス→吹き出し、間隔8dp）→ 左右配置 → 吹き出し保留。
+    // 最終矩形は安全領域（システムバー・カットアウトを除いた領域
+    // ＋8dp）への包含と、両小窓の非交差を検証してから反映する。
+    // - 吹き出しは fit-aware 測定: 候補位置に収まる行数を BUBBLE_MAX_LINES
+    // （3）→2→1 と減らして再測定し、高さで切って文字を欠けさせることは
+    // しない（入りきらない分は省略記号で切り、全文はチャット側で読める）。
+    // - 本体窓のジオメトリには一切触らない（v2.6.2 の到達点を維持）。
+    // 3ウィンドウ構成と、ステータスの FLAG_NOT_TOUCHABLE も維持する。
+    //
+    // メモは「小窓のアンカーは描画矩形、
+    // 衝突判定は本体窓の矩形と分け、両立できない場合は本体窓との非重複を
+    // 優先」とする。本実装では、小窓は描画矩形の外側に置くためキャラの
+    // 絵そのものとは決して重ならず、本体窓の「透明余白」の範囲とは重なり
+    // 得る（それが拡大時に離れないための要である）。本体窓矩形との非重複
+    // まで厳密に優先すると、小窓は表示枠の端まで押し戻されて問題①が
+    // 再発するため、非重複の検証対象は「描画矩形」と「両小窓同士」とした
+    // （仕様書 §41 にも明記）。
+    //
+    // v3.6.2: 天井滞在時にステータス小窓が本体へ被る実害（本人の訂正
+    // 報告、仕様書 §46）を受け、描画矩形との非交差を「候補の作り方に
+    // よる間接保証」から「明示検証＋救済配置」へ格上げした。全候補を
+    // 外側へ丸めた描画矩形（visualRect）と照合し、交差する位置は採用
+    // しない。通常候補が全滅した場合は statusRescueRect が横ずらし・
+    // 反対側・画面端への退避・段階走査で非交差位置を必ず探し、最終
+    // 検証でも本体へ被る小窓は保留にして非重複を保証する。
+    //
+    // v3.6.3: それでも実機で小窓の右端が本体へ約30〜40px 被る事象が
+    // 再発した（仕様書 §47）。アンカー／排除矩形を「表示中の1素材」
+    // から「現プール全素材＋表示中素材の和集合」
+    // （auxVisualBoundsOnScreen）へ替え、プール内ローテーションで
+    // 矩形が縮まないようにした。あわせて検証用矩形（visualRect）を
+    // AUX_VISUAL_MARGIN_DP（4dp）だけ外側へ広げ、閾値未満の縁
+    // ピクセルや丸め誤差を吸収する。候補の作り方・優先順位・救済
+    // 配置・最終検証の構造は v3.6.2 のまま。
+    //
+    // v3.6.8: 本人が実機の挙動を見て原因の見立てと配置ルールの設計を
+    // 提示した（仕様書 §52）。見立ては「本体だけ上限のしきい値が低く
+    // （本体は画面の一番上まで行けない）、小窓だけが一番上まで行けて
+    // しまう。その基準の不一致が重なりの元」。対策として、候補探索
+    // （上下分離・反転・同側積層・左右配置・救済スキャン）を廃止し、
+    // 本体の表示矩形の中心と安全領域の中心との比較だけで決まる
+    // 半分基準ルールへ作り替えた。吹き出しは横（中心が左半分なら
+    // 本体の右、右半分なら左。縦は中心合わせ＋安全領域クランプ）、
+    // ステータスは縦（中心が上半分なら本体の下、下半分なら上。横は
+    // 本体に揃えてクランプ）。配置は「表示矩形＋gap」で決め、最終
+    // 検証（安全領域への包含・表示矩形との非交差・小窓同士の非交差）
+    // は安全網として残す。ルールどおりの位置で収まらなければ、その
+    // 小窓は従来どおり保留にし、無理な位置へは出さない。吹き出しと
+    // ステータスが交差する場合は吹き出しを保留にする。本体の移動
+    // 範囲（上限のしきい値等）自体は変更していない。
+    // あわせて Codex先生の第6弾レビュー（codex_review_halfrule_
+    // 20261117.md）の推奨を反映した。①反対側フォールバック: 半分
+    // 基準は優先方向の決定に使い、優先側に置けない時は同じ軸の中で
+    // だけ反対側を1回試し、それでも無理なら保留（旧探索・救済
+    // スキャンは復活させない）。②ヒステリシス: 安全領域の中心±24dp
+    // の不感帯＋現在の配置方向の保持（bubbleSideOnRight /
+    // statusGoesAbove、状態は auxBubbleOnRight / auxStatusAbove）。
+    // 初回表示時は実際の中心で初期方向を決める。③方向判定の基準は
+    // 画面中心ではなく安全領域の中心。④移動中の軽量追随:
+    // isAuxMoving()（ドラッグ中 or 隅スライド実行中）の間は軽量
+    // 配置（方向保持・再測定省略。ただし非交差チェックは省略
+    // しない）にし、スライド終了後の最終再配置（世代カウンタ付き）
+    // は従来どおり残す。同時表示の衝突時の「吹き出し保留」は現行
+    // どおり（先生の優先順位変更案は挙動変更のため今回は見送り）。
+
+    /**
+    * キャラの実描画矩形（画面座標）。素材ごとの不透明外接矩形（正規化
+    * 座標、companion の VISUAL_BOUNDS）に、レイヤー ImageView の
+    * FIT_CENTER 変換（表示枠内での倍率とセンタリング余白）を適用して
+    * 求める。素材はすべて統一キャンバス（780x779）で、表示枠も同
+    * アスペクトのため変換はほぼ恒等だが、式としては一般形で計算する。
+    * クロスフェード中は新旧2素材の和集合。素材が未確定（res=0）や
+    * 表に無い場合は表示枠全体へフォールバックする。
+    */
+    private fun mascotVisualBoundsOnScreen(): RectF {
+        val frameX = mascotScreenX().toFloat()
+        val frameY = mascotScreenY().toFloat()
+        val frameW = overlayWidthPx()
+        val frameH = overlayHeightPx()
+        val scale = minOf(frameW / 780f, frameH / 779f)
+        val drawnW = 780f * scale
+        val drawnH = 779f * scale
+        val offX = frameX + (frameW - drawnW) / 2f
+        val offY = frameY + (frameH - drawnH) / 2f
+        var result: RectF? = null
+        fun include(resId: Int) {
+            val b = VISUAL_BOUNDS[resId] ?: return
+            val r = RectF(
+            offX + b[0] * drawnW, offY + b[1] * drawnH,
+            offX + b[2] * drawnW, offY + b[3] * drawnH
+        )
+            val cur = result
+            if (cur == null) {
+                result = r
+            } else {
+                cur.union(r)
+            }
+        }
+        include(currentAssetRes)
+        if (stateFadeInProgress) include(fadingOutAssetRes)
+        return result ?: RectF(frameX, frameY, frameX + frameW, frameY + frameH)
+    }
+
+    /**
+    * v3.6.3: 小窓レイアウト（layoutAuxiliaryWindows）専用のアンカー／
+    * 排除矩形（画面座標）。現在のプール（animPool）の全素材と表示中の
+    * 素材（currentAssetRes。プール切替直後のデコード待ちや離し素材の
+    * ワンショット中はプール外の素材が表示されるため）、クロスフェード
+    * 中は旧素材（fadingOutAssetRes）の、不透明外接矩形の和集合を返す。
+    *
+    * 【契機】v3.6.2 で全候補に描画矩形との非交差検証を入れたが、本人の
+    * 実機（v3.6.2 インストール済み）でステータス小窓の右端が本体に
+    * 約30〜40px 被る事象が再発した。切り分けの結果、VISUAL_BOUNDS の
+    * 実測値は同梱素材と完全一致し（alpha>10 の全フレーム和集合を再計算
+    * して照合済み）、配置候補・最終検証・座標変換にも交差を許す経路は
+    * 無かった。残る構造的な弱点は、排除矩形が「その瞬間に表示中の
+    * 1素材」の外接矩形に依存する点だった。プール内では素材ごとに
+    * 外接矩形が大きく異なり（ブラウザプールでは左端 0.082〜0.224、
+    * 下端 0.899〜0.981）、報告された被り量（30〜40px）はこの素材間の
+    * spread と一致する。ローテーションのたびの再アンカー（フェード
+    * 開始・終了時の再レイアウト）に保証が依存する作りをやめ、排除
+    * 矩形をプール全体で不変にすることで、どの素材が表示されても・
+    * 再レイアウトのタイミングによらず、小窓が本体へ被らないことを
+    * 構造として保証する。候補の作り方・優先順位は従来どおりで、
+    * アンカー矩形の定義だけを差し替える。
+    * プールが空／表に無い場合は mascotVisualBoundsOnScreen へ
+    * フォールバックする。
+    */
+    private fun auxVisualBoundsOnScreen(): RectF {
+        val frameX = mascotScreenX().toFloat()
+        val frameY = mascotScreenY().toFloat()
+        val frameW = overlayWidthPx()
+        val frameH = overlayHeightPx()
+        val scale = minOf(frameW / 780f, frameH / 779f)
+        val drawnW = 780f * scale
+        val drawnH = 779f * scale
+        val offX = frameX + (frameW - drawnW) / 2f
+        val offY = frameY + (frameH - drawnH) / 2f
+        var result: RectF? = null
+        fun include(resId: Int) {
+            if (resId == 0) return
+            val b = VISUAL_BOUNDS[resId] ?: return
+            val r = RectF(
+            offX + b[0] * drawnW, offY + b[1] * drawnH,
+            offX + b[2] * drawnW, offY + b[3] * drawnH
+        )
+            val cur = result
+            if (cur == null) {
+                result = r
+            } else {
+                cur.union(r)
+            }
+        }
+        for (resId in animPool) include(resId)
+        include(currentAssetRes)
+        if (stateFadeInProgress) include(fadingOutAssetRes)
+        return result ?: mascotVisualBoundsOnScreen()
+    }
+
+    /**
+    * 小窓を置ける安全領域（画面座標）。実画面からシステムバー・
+    * カットアウトのインセットを除き、さらに AUX_SAFE_MARGIN_DP の
+    * 余白を取る。インセットは本体窓の rootWindowInsets から読む
+    * （取れない場合はステータスバー高さだけを上端の控えとする）。
+    */
+    private fun safeAreaRect(): Rect {
+        val size = realScreenSize()
+        var insetLeft = 0
+        var insetTop = 0
+        var insetRight = 0
+        var insetBottom = 0
+        val insets = try {
+            rootView?.rootWindowInsets
         } catch (_: Exception) {
+            null
+        }
+        if (insets != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val ins = insets.getInsets(
+                android.view.WindowInsets.Type.systemBars() or
+                android.view.WindowInsets.Type.displayCutout()
+            )
+                insetLeft = ins.left
+                insetTop = ins.top
+                insetRight = ins.right
+                insetBottom = ins.bottom
+            } else {
+                @Suppress("DEPRECATION")
+                insetLeft = insets.systemWindowInsetLeft
+                @Suppress("DEPRECATION")
+                insetTop = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
+                insetRight = insets.systemWindowInsetRight
+                @Suppress("DEPRECATION")
+                insetBottom = insets.systemWindowInsetBottom
+            }
+        }
+        if (insetTop == 0) {
+            val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
+            if (resId > 0) insetTop = resources.getDimensionPixelSize(resId)
+        }
+        val m = dp(AUX_SAFE_MARGIN_DP)
+        val left = (insetLeft + m).coerceIn(0, size.x)
+        val top = (insetTop + m).coerceIn(0, size.y)
+        val right = (size.x - insetRight - m).coerceAtLeast(left)
+        val bottom = (size.y - insetBottom - m).coerceAtLeast(top)
+        return Rect(left, top, right, bottom)
+    }
+
+    /**
+     * v3.6.8: 本体が移動中か（ドラッグ中、または隅スライドの
+     * アニメーション実行中）。移動中は layoutAuxiliaryWindows を
+     * 軽量経路にし、配置方向も保持する（Codex先生の第6弾レビュー、
+     * 仕様書 §52）。スライド終了後の最終再配置（世代カウンタ付き、
+     * scheduleCornerAuxRelayout）は従来どおり。
+     */
+    private fun isAuxMoving(): Boolean =
+        dragPhase == DragPhase.DRAGGING || cornerSlideAnimator != null
+
+    /**
+     * v3.6.8: 吹き出しを出す側の判定（半分基準ルール＋ヒステリシス、
+     * 仕様書 §52）。判定の基準は画面中心ではなく安全領域の中心。
+     * 本体の表示矩形の中心が左半分にあれば true（吹き出しは本体の
+     * 右側に出る）。中央に AUX_HYSTERESIS_DP（24dp）の不感帯を設け、
+     * 現在の配置方向（auxBubbleOnRight）を保持する。反対側の
+     * しきい値（中心±24dp）を越えたら切り替える。未決定（初回表示時）
+     * は実際の中心で初期方向を決める。移動中は方向を保持する。
+     * 判定を独立した関数に切り出しているのは、将来の純粋関数分離
+     * （AuxPlacementCalculator 化）への布石でもある。
+     */
+    private fun bubbleSideOnRight(visual: RectF, safe: Rect): Boolean {
+        val centerX = safe.exactCenterX()
+        val current = auxBubbleOnRight
+        if (current != null && isAuxMoving()) return current
+        val deadband = dp(AUX_HYSTERESIS_DP).toFloat()
+        val decided = when {
+            current == null -> visual.centerX() <= centerX
+            // 右側に出している間は、中心＋不感帯を越えるまでは右側を保持
+            current -> visual.centerX() <= centerX + deadband
+            // 左側に出している間は、中心−不感帯を下回ったら右側へ切替
+            else -> visual.centerX() < centerX - deadband
+        }
+        auxBubbleOnRight = decided
+        return decided
+    }
+
+    /**
+     * v3.6.8: ステータスを本体の上に出すかの判定（半分基準ルール＋
+     * ヒステリシス、仕様書 §52）。判定の基準は安全領域の中心。
+     * 本体の表示矩形の中心が下半分にあれば true（ステータスは本体の
+     * 上に出る）。不感帯と方向保持の考え方は吹き出し側と同様。
+     */
+    private fun statusGoesAbove(visual: RectF, safe: Rect): Boolean {
+        val centerY = (safe.top + safe.bottom) / 2f
+        val current = auxStatusAbove
+        if (current != null && isAuxMoving()) return current
+        val deadband = dp(AUX_HYSTERESIS_DP).toFloat()
+        val decided = when {
+            current == null -> visual.centerY() > centerY
+            // 上に出している間は、中心−不感帯を下回るまでは上を保持
+            current -> visual.centerY() >= centerY - deadband
+            // 下に出している間は、中心＋不感帯を越えたら上へ切替
+            else -> visual.centerY() > centerY + deadband
+        }
+        auxStatusAbove = decided
+        return decided
+    }
+
+    /**
+    * 吹き出しとブラウザ文小窓の配置を一括で決めて反映する。
+    * 呼び出し元: applyWindowGeometry（本体の移動・サイズ変更）、
+    * showSpeechBubble（表示直前）、syncBrowserTextWindow（文面・状態の
+    * 変化）、クロスフェードの開始・終了（アンカー矩形の変化）。
+    * 移動中（isAuxMoving(): ドラッグ中は毎 MOVE、隅スライド中は毎
+    * フレーム呼ばれる）は、実測を省いた軽量経路にする（寸法・行数は
+    * 直近の確定値を再利用し、配置方向は保持する。v3.6.8: 配置ルールは
+    * 半分基準の決定的な計算＋反対側フォールバックのみのため、軽量
+    * 経路でも非交差チェックは省略せず、位置は同じ規則で計算し直す）。
+    * 配置できなかった小窓は「保留」として窓を付けず、フラグ
+    * （bubbleHeldByLayout / browserHeldByLayout）に残す。本体が動いて
+    * 配置先が確保できるようになれば、次の呼び出しで自動的に付け直す。
+    */
+    private fun layoutAuxiliaryWindows(reason: String = "unspecified") {
+        if (rootView == null) return
+        val wantBubble = bubbleView != null && bubbleText?.text?.isNotBlank() == true
+        val wantStatus = browserTextView != null &&
+        browserTextView?.text?.isNotBlank() == true
+        if (!wantBubble && !wantStatus) {
+            // v3.6.8: 小窓が無い状態では配置方向の保持を解き、次回の
+            // 表示を「初回表示」として実際の中心で決め直す（§52）
+            auxBubbleOnRight = null
+            auxStatusAbove = null
+            // v3.7.1: 実際に置いた側の記録も解く（§54）
+            actualBubbleOnRight = null
+            return
+        }
+        // v3.6.8: 移動中（ドラッグ・隅スライド）は軽量経路にする
+        // （再測定を省き、方向は保持。非交差チェックは省略しない）
+        val full = !isAuxMoving()
+        val gap = dp(BUBBLE_GAP_DP)
+        val safe = safeAreaRect()
+        // v3.6.3: アンカー／排除矩形は、表示中1素材の外接矩形ではなく
+        // 現プール全素材＋表示中素材の和集合（auxVisualBoundsOnScreen）
+        // を使う。プール内ローテーションで素材が替わっても矩形が
+        // 縮まないため、再アンカーのタイミングに依存せず非重複を
+        // 保証できる（§47）。
+        val visual = auxVisualBoundsOnScreen()
+        // v3.6.2: 描画矩形を外側へ丸めた整数矩形。小窓候補の「本体と
+        // 絶対に重ならない」検証は、すべてこの矩形に対して行う。従来は
+        // 候補の作り方（上下・左右に gap を空けて置く）から間接的に
+        // 保証していたが、天井滞在時にステータス小窓が本体へ被る実害が
+        // 報告されたため、明示的な検証＋救済配置へ格上げした（§46）。
+        // v3.6.3: 検証用矩形は四辺を AUX_VISUAL_MARGIN_DP だけ外側へ
+        // 広げる（alpha 閾値未満の縁ピクセルや丸め誤差の吸収。候補の
+        // 生成側は従来どおり visual ＋ gap（6dp）で置くため、margin
+        // （4dp）より gap が大きい限り第一候補の配置は変わらない）。
+        val visualMargin = dp(AUX_VISUAL_MARGIN_DP)
+        val visualRect = Rect(
+            Math.floor(visual.left.toDouble()).toInt() - visualMargin,
+            Math.floor(visual.top.toDouble()).toInt() - visualMargin,
+            Math.ceil(visual.right.toDouble()).toInt() + visualMargin,
+            Math.ceil(visual.bottom.toDouble()).toInt() + visualMargin
+        )
+        // v3.6.7: 診断（§51）。検証用矩形を実座標ログ用に保持し、
+        // VISUAL_BOUNDS が無く include() で黙って無視される素材を洗い出す
+        // （v3.6.8: 可視化は撤去し、ログのみ残置。§52）
+        lastVisualRect = Rect(visualRect)
+        // v3.7.0: 画面コンテンツ自動回避の障害物（仕様書 §53、
+        // Codex先生の第7弾レビューの処方）。ScreenAvoidanceService が
+        // 抽出した他アプリの操作要素（ボタン・入力欄）の矩形を、
+        // 本体の表示矩形と同じ「排除矩形」として配置計算へ加える。
+        // 設定 ON かつユーザー補助サービス接続中のときだけ有効で、
+        // それ以外は空リストになり、配置計算は v3.6.8 と完全に同じ
+        // になる（既存挙動の維持）。本体は v3.7.0 では動かさず、
+        // 逃がすのは吹き出しとステータス小窓だけ。
+        val obstacles: List<Rect> =
+            if (Prefs.isScreenAvoidanceEnabled(this) &&
+                ScreenObstacleRepository.isActive()
+            ) {
+                ScreenObstacleRepository.snapshot().map { it.rect }
+            } else {
+                emptyList()
+            }
+        val missingVisualBounds = ArrayList<Int>()
+        fun noteMissingVisualBounds(resId: Int) {
+            if (resId != 0 && !VISUAL_BOUNDS.containsKey(resId) &&
+                !missingVisualBounds.contains(resId)
+            ) {
+                missingVisualBounds.add(resId)
+            }
+        }
+        for (resId in animPool) noteMissingVisualBounds(resId)
+        noteMissingVisualBounds(currentAssetRes)
+        if (stateFadeInProgress) noteMissingVisualBounds(fadingOutAssetRes)
+
+        // --- v3.6.8: 半分基準ルールの判定（仕様書 §52） ---
+        // 本体の表示矩形の中心と、安全領域の中心との比較だけで決める。
+        // 吹き出しは横に出す: 中心が左半分にあれば本体の右側、右半分に
+        // あれば左側。ステータスは縦に出す: 中心が上半分にあれば本体の
+        // 下、下半分にあれば上。本体の移動範囲（上限のしきい値等）自体
+        // は変更せず、変えるのは小窓の配置決定だけ。判定は独立関数
+        // （bubbleSideOnRight / statusGoesAbove）に切り出してある。
+        val bubbleOnRight = bubbleSideOnRight(visual, safe)
+        val statusAbove = statusGoesAbove(visual, safe)
+
+        // --- ブラウザ文小窓の寸法（full のときだけ実測し直す） ---
+        if (wantStatus && full) measureBrowserText()
+        val statusReady = wantStatus && browserTextWidthPx > 0 && browserTextHeightPx > 0
+        val statusW = browserTextWidthPx
+        val statusH = browserTextHeightPx
+
+        // --- v3.7.1: 吹き出しの最低幅（仕様書 §54、Codex先生の第8弾
+        // レビューの処方） ---
+        // 従来は優先側・反対側とも、空き幅がほぼ無くても coerceAtLeast(1)
+        // で測定して採用していたため、本体と同じ側の画面端に幅数pxの
+        // 帯状の吹き出しが出て読めない実害があった（左右対称に発生）。
+        // 候補側の空き幅が BUBBLE_MIN_READABLE_WIDTH_DP 未満なら、その
+        // 側は候補にしない。両側とも不足なら吹き出しは保留にする。
+        val minBubbleW = dp(BUBBLE_MIN_READABLE_WIDTH_DP)
+
+        /** v3.7.1: 指定した側の空き幅px（左右で共通化した計算。§54）。 */
+        fun availableBubbleWidth(onRight: Boolean): Int =
+            if (onRight) {
+                (safe.right - visual.right - gap).toInt()
+            } else {
+                (visual.left - gap - safe.left).toInt()
+            }.coerceAtLeast(0)
+
+        val prefAvailW = availableBubbleWidth(bubbleOnRight)
+        val oppAvailW = availableBubbleWidth(!bubbleOnRight)
+
+        // --- 吹き出しの寸法（行数ごとの実測。full のときだけ測る） ---
+        val bubbleSizes = HashMap<Int, Pair<Int, Int>>()
+        var bubbleCapW = 0
+        if (wantBubble && full && prefAvailW >= minBubbleW) {
+            // v3.6.8: 横幅は、吹き出しを出す側（半分基準で決定済み）の
+            // 空き幅に合わせて従来の測定で決める（§52）
+            // v3.7.1: 優先側の空き幅が最低幅未満のときは測定自体を
+            // 行わず、配置決定側で反対側だけを試す（§54）
+            bubbleCapW = minOf(dp(BUBBLE_MAX_WIDTH_DP), prefAvailW)
+            // 出現アニメーションの横基点はキャラ側の端に合わせる
+            // （本体の右側に出すなら吹き出しの左端、左側に出すなら右端）
+            bubbleHAlign = if (bubbleOnRight) {
+                BubbleHAlign.LEFT
+            } else {
+                BubbleHAlign.RIGHT
+            }
+            for (lines in 1..BUBBLE_MAX_LINES) {
+                bubbleSizes[lines] = measureBubbleWithLines(bubbleCapW, lines)
+            }
+        } else if (wantBubble && bubbleWidthPx > 0 && bubbleHeightPx > 0 && bubbleLines > 0) {
+            // 軽量経路（ドラッグ中）: 直近の確定寸法だけを使う
+            bubbleSizes[bubbleLines] = bubbleWidthPx to bubbleHeightPx
+        }
+        // v3.7.1: full 経路では優先側が最低幅未満で未測定でも、反対側の
+        // 測定・試行のために配置決定へ進む（§54）
+        val bubbleReady = wantBubble && (full || bubbleSizes.isNotEmpty())
+
+        fun Rect.withinSafe(): Boolean =
+        left >= safe.left && top >= safe.top &&
+        right <= safe.right && bottom <= safe.bottom
+
+        /** v3.6.2: 本体の描画矩形（visualRect）と交差しないこと。 */
+        fun Rect.avoidsVisual(): Boolean = !Rect.intersects(this, visualRect)
+
+        /** v3.7.0: 他アプリの操作要素（障害物）と交差しないこと（§53）。 */
+        fun Rect.avoidsObstacles(): Boolean =
+            obstacles.none { Rect.intersects(this, it) }
+
+        /**
+         * v3.6.8: 吹き出しの配置（半分基準ルール、仕様書 §52）。
+         * 本体の横に出す。出す側（onRight）と寸法表（sizes）は引数で
+         * 受け、優先側で置けない場合に反対側を1回だけ試すフォール
+         * バックを呼び出し側で組めるようにしている。横幅はその側の
+         * 空き幅に合わせた測定（sizes）から、安全領域の高さに収まる
+         * 最大の行数を選ぶ。縦位置は本体の中心に合わせ、安全領域内に
+         * 収まるようクランプする。行数を最小にしても高さが収まら
+         * ない、または幅が空き幅を超えて安全領域に収まらない場合は
+         * null を返し、その側では吹き出しを出さない。
+         */
+        fun bubbleSideRect(onRight: Boolean, sizes: Map<Int, Pair<Int, Int>>): Pair<Rect, Int>? {
+            // 行数の候補は大きい順（full 経路では全行数が、軽量経路では
+            // 直近の確定行数だけが sizes に入っている）
+            for (lines in sizes.keys.sortedDescending()) {
+                val (w, h) = sizes[lines] ?: continue
+                if (w <= 0 || h <= 0 || h > safe.height()) continue
+                val x = if (onRight) {
+                    (visual.right + gap).toInt()
+                } else {
+                    (visual.left - gap - w).toInt()
+                }
+                val y = (visual.centerY() - h / 2f).toInt()
+                    .coerceIn(safe.top, (safe.bottom - h).coerceAtLeast(safe.top))
+                val r = Rect(x, y, x + w, y + h)
+                if (r.withinSafe() && r.avoidsVisual() && r.avoidsObstacles()) {
+                    return r to lines
+                }
+            }
+            return null
+        }
+
+        /**
+         * v3.6.8: ステータスの配置（半分基準ルール、仕様書 §52）。
+         * 本体の縦に出す。上下（above）は引数で受け、優先側で置けない
+         * 場合に反対側を1回だけ試すフォールバックを呼び出し側で組める
+         * ようにしている。横位置は本体に揃え（左半分なら左端揃え、
+         * 右半分なら右端揃え。v3.6.1 の考え方を維持する）、安全領域
+         * 内にクランプする。安全領域への包含と本体との非交差は、
+         * 呼び出し側と後段の最終検証（安全網）で担保する。
+         */
+        fun statusRuleRect(above: Boolean): Rect? {
+            if (!statusReady) return null
+            val maxX = (safe.right - statusW).toFloat().coerceAtLeast(safe.left.toFloat())
+            val rawX = if (visual.centerX() <= safe.exactCenterX()) {
+                visual.left
+            } else {
+                visual.right - statusW
+            }
+            val x = rawX.coerceIn(safe.left.toFloat(), maxX)
+            val y = if (above) {
+                visual.top - gap - statusH
+            } else {
+                visual.bottom + gap
+            }
+            return Rect(x.toInt(), y.toInt(), (x + statusW).toInt(), (y + statusH).toInt())
+        }
+
+        var chosenBubble: Rect? = null
+        var chosenBubbleLines = 0
+        var chosenBubbleCapW = bubbleCapW
+        var chosenStatus: Rect? = null
+
+        // --- v3.6.8: 配置の決定（半分基準ルール＋反対側フォールバック） ---
+        // 吹き出しとステータスは、それぞれ独立にルールどおりの位置を
+        // 計算する。半分基準は「優先方向」の決定に使い、優先側に置け
+        // ない（検証NG）時は、同じ軸の中（吹き出しは横、ステータスは
+        // 縦）でだけ反対側を1回試す。それでも無理なら保留にする
+        // （Codex先生の第6弾レビュー、仕様書 §52）。最終検証（安全
+        // 領域への包含・本体の表示矩形との非交差）は後段の安全網でも
+        // 担保する。
+        if (statusReady) {
+            var s = statusRuleRect(statusAbove)
+            if (s == null || !s.withinSafe() || !s.avoidsVisual() ||
+                !s.avoidsObstacles()
+            ) {
+                val alt = statusRuleRect(!statusAbove)
+                s = if (alt != null && alt.withinSafe() && alt.avoidsVisual() &&
+                    alt.avoidsObstacles()
+                ) {
+                    alt
+                } else {
+                    null
+                }
+            }
+            chosenStatus = s
+        }
+        // v3.7.1: 吹き出し配置の診断情報（仕様書 §54）。優先側の採否
+        // 理由と実際に置いた側を AuxLayout ログへ残し、将来の切り分け
+        // （方向判定の問題か、幅測定の問題か）に使う
+        var bubbleDiag = ""
+        var bubblePlacedOnRight: Boolean? = null
+        if (bubbleReady) {
+            var usedCapW = bubbleCapW
+            var side: Pair<Rect, Int>? = null
+            var oppSizes: Map<Int, Pair<Int, Int>>? = null
+            var fallbackResult = "notTried"
+            val prefResult: String
+            if (prefAvailW < minBubbleW) {
+                // v3.7.1: 優先側の空き幅が最低幅未満なら、その側は
+                // 候補にしない（帯状表示の禁止。§54）
+                prefResult = "tooNarrow"
+            } else if (bubbleSizes.isEmpty()) {
+                prefResult = "notMeasured"
+            } else {
+                side = bubbleSideRect(bubbleOnRight, bubbleSizes)
+                prefResult = if (side != null) "accepted" else "noFit"
+                if (side != null) bubblePlacedOnRight = bubbleOnRight
+            }
+            if (side == null) {
+                // 優先側に置けないため、反対側を1回だけ試す
+                if (oppAvailW < minBubbleW) {
+                    // v3.7.1: 反対側も最低幅未満なら試さない（§54）
+                    fallbackResult = "tooNarrow"
+                } else if (full) {
+                    // 反対側の空き幅で測り直す
+                    val oppCapW = minOf(dp(BUBBLE_MAX_WIDTH_DP), oppAvailW)
+                    val measured = HashMap<Int, Pair<Int, Int>>()
+                    for (lines in 1..BUBBLE_MAX_LINES) {
+                        measured[lines] = measureBubbleWithLines(oppCapW, lines)
+                    }
+                    oppSizes = measured
+                    side = bubbleSideRect(!bubbleOnRight, measured)
+                    if (side != null) usedCapW = oppCapW
+                    fallbackResult = if (side != null) "accepted" else "noFit"
+                } else {
+                    // 軽量経路: 確定寸法のまま反対側を試す
+                    side = bubbleSideRect(!bubbleOnRight, bubbleSizes)
+                    fallbackResult = if (side != null) "accepted" else "noFit"
+                }
+                if (side != null) {
+                    bubblePlacedOnRight = !bubbleOnRight
+                    // 出現アニメーションの横基点は、実際に置いた側の
+                    // キャラ側の端に合わせる
+                    bubbleHAlign = if (bubbleOnRight) {
+                        BubbleHAlign.RIGHT
+                    } else {
+                        BubbleHAlign.LEFT
+                    }
+                }
+            }
+            if (side != null) {
+                chosenBubble = side.first
+                chosenBubbleLines = side.second
+                chosenBubbleCapW = usedCapW
+            }
+            if (full) {
+                fun fmtSizes(sizes: Map<Int, Pair<Int, Int>>): String =
+                    sizes.entries.sortedBy { it.key }.joinToString(
+                        prefix = "{", postfix = "}"
+                    ) { "${it.key}:${it.value.first}x${it.value.second}" }
+                bubbleDiag = "bubbleDiag preferredSide=" +
+                    (if (bubbleOnRight) "RIGHT" else "LEFT") +
+                    " prefAvailW=$prefAvailW oppAvailW=$oppAvailW" +
+                    " minW=$minBubbleW" +
+                    " prefSizes=${fmtSizes(bubbleSizes)}" +
+                    " prefResult=$prefResult" +
+                    " fallbackResult=$fallbackResult" +
+                    (oppSizes?.let { " oppSizes=${fmtSizes(it)}" } ?: "") +
+                    " chosenSide=" +
+                    (bubblePlacedOnRight?.let {
+                        if (it) "RIGHT" else "LEFT"
+                    } ?: "none") +
+                    " chosenRect=${side?.first}"
+            }
+        }
+        // 吹き出しとステータスが互いに交差する場合は、従来どおり
+        // 吹き出しを保留にして非交差を保証する
+        val decidedBubble = chosenBubble
+        val decidedStatus = chosenStatus
+        if (decidedBubble != null && decidedStatus != null &&
+            Rect.intersects(decidedBubble, decidedStatus)
+        ) {
+            chosenBubble = null
+            chosenBubbleLines = 0
+        }
+
+        // --- 反映（最終検証: 安全領域への包含、両小窓の非交差、
+        //     v3.6.2: 本体の描画矩形との非交差） ---
+        val verifyBubble = chosenBubble
+        val verifyStatus = chosenStatus
+        if (verifyStatus != null &&
+        (!verifyStatus.withinSafe() || !verifyStatus.avoidsVisual() ||
+        !verifyStatus.avoidsObstacles())
+    ) {
+            // v3.6.2: ステータス小窓が安全領域を出る／本体へ被る場合は
+            // ステータス側を保留にして、本体との非重複を必ず守る
+            // v3.7.0: 他アプリの操作要素へ被る場合も同様に保留する（§53）
+            chosenStatus = null
+        }
+        if (verifyBubble != null &&
+        (!verifyBubble.avoidsVisual() || !verifyBubble.avoidsObstacles())
+    ) {
+            // v3.6.2: 吹き出しも本体へは被らせない
+            // v3.7.0: 他アプリの操作要素へも被らせない（§53）
+            chosenBubble = null
+        }
+        val keptBubble = chosenBubble
+        val keptStatus = chosenStatus
+        if (keptBubble != null && keptStatus != null &&
+        (!keptBubble.withinSafe() || !keptStatus.withinSafe() ||
+        Rect.intersects(keptBubble, keptStatus))
+    ) {
+            // 想定外の重なりが出たら、吹き出しを保留にして非重複を保証
+            // する（設計メモの「収まらない場合は保留」）
+            chosenBubble = null
+        }
+        // v3.7.1: 実際に置いた側を保持する（優先側 auxBubbleOnRight と
+        // 分けて持つ。安全網で保留になった場合は null。§54）
+        actualBubbleOnRight = if (chosenBubble != null) bubblePlacedOnRight else null
+        if (wantBubble) {
+            val b = chosenBubble
+            if (b != null) {
+                bubbleHeldByLayout = false
+                bubbleWidthPx = b.width()
+                bubbleHeightPx = b.height()
+                bubbleLines = chosenBubbleLines
+                bubblePlacement = if (b.centerY().toFloat() <= visual.centerY()) {
+                    BubblePlacement.ABOVE
+                } else {
+                    BubblePlacement.BELOW
+                }
+                if (full && chosenBubbleCapW > 0) {
+                    // 本文の maxLines を確定行数へ揃える（窓寸法と実レイアウト
+                    // がずれないように、確定した幅キャップ・行数で測り直す）
+                    measureBubbleWithLines(chosenBubbleCapW, chosenBubbleLines)
+                }
+                bubbleParams?.let { p ->
+                    p.width = b.width()
+                    p.height = b.height()
+                    p.x = b.left
+                    p.y = b.top
+                    if (bubbleAttached) {
+                        try {
+                            windowManager?.updateViewLayout(bubbleView, p)
+                        } catch (e: Exception) {
+                            // v3.6.4: 反映の失敗を記録する（握りつぶすと
+                            // 「計算は正しいのに画面が違う」ケースを
+                            // 切り分けられないため。仕様書 §48）
+                            // v3.6.6: 失敗時に渡したパラメータも残す（§50）
+                            Log.e(
+                                "AuxLayout",
+                                "Bubble window update failed: x=${p.x}, y=${p.y}, w=${p.width}, h=${p.height}",
+                                e
+                            )
+                        }
+                    }
+                }
+                // 保留が解けて表示期間中（消去タイマーが生きている）なら
+                // 付け直す。表示直前の追加は showSpeechBubble 側が行う
+                if (!bubbleAttached && bubbleParams != null && pendingHideBubble != null) {
+                    try {
+                        windowManager?.addView(bubbleView, bubbleParams)
+                        bubbleAttached = true
+                        bubbleView?.alpha = 1f
+                    } catch (e: Exception) {
+                        Log.w("AuxLayout", "failed to add bubble window", e)
+                    }
+                }
+            } else {
+                bubbleHeldByLayout = true
+                if (bubbleAttached) {
+                    try {
+                        windowManager?.removeView(bubbleView)
+                    } catch (e: Exception) {
+                        Log.w("AuxLayout", "failed to remove bubble window", e)
+                    }
+                    bubbleAttached = false
+                }
+            }
+        }
+        if (wantStatus) {
+            val s = chosenStatus
+            if (s != null) {
+                browserHeldByLayout = false
+                browserTextWidthPx = s.width()
+                browserTextHeightPx = s.height()
+                if (browserTextParams == null) ensureBrowserTextParams()
+                browserTextParams?.let { p ->
+                    p.width = s.width()
+                    p.height = s.height()
+                    p.x = s.left
+                    p.y = s.top
+                    if (browserTextAttached) {
+                        try {
+                            windowManager?.updateViewLayout(browserTextView, p)
+                        } catch (e: Exception) {
+                            // v3.6.4: 反映の失敗を記録する（§48）
+                            // v3.6.6: 失敗時に渡したパラメータも残す（§50）
+                            Log.e(
+                                "AuxLayout",
+                                "Browser window update failed: x=${p.x}, y=${p.y}, w=${p.width}, h=${p.height}",
+                                e
+                            )
+                        }
+                    }
+                }
+                if (!browserTextAttached && browserTextParams != null) {
+                    try {
+                        windowManager?.addView(browserTextView, browserTextParams)
+                        browserTextAttached = true
+                    } catch (e: Exception) {
+                        Log.w("AuxLayout", "failed to add browser status window", e)
+                    }
+                }
+            } else {
+                browserHeldByLayout = true
+                if (browserTextAttached) {
+                    try {
+                        windowManager?.removeView(browserTextView)
+                    } catch (e: Exception) {
+                        Log.w("AuxLayout", "failed to remove browser status window", e)
+                    }
+                    browserTextAttached = false
+                }
+            }
+        }
+        // v3.6.7: 診断ログ（§51）。計算座標のログと、配置反映後の
+        // 実座標の採取を予約する。移動中（毎 MOVE・毎フレーム呼ばれる
+        // 経路）はログで溢れないよう省く。v3.6.8: 排除矩形の可視化は
+        // 撤去し、ログのみ残置した（§52）。
+        if (full) {
+            logAuxLayoutCalc(
+                reason, visualRect, chosenStatus, chosenBubble,
+                missingVisualBounds, bubbleDiag, visual, safe, bubbleOnRight
+            )
+            val view = rootView
+            if (view != null) {
+                view.post {
+                    if (rootView === view) logAuxLayoutActual(reason)
+                }
+            }
+        }
+        // v3.6.1: 小窓の付け外し（吹き出し・ステータス表示の有無）は
+        // 半透明化の条件に含まれるため、レイアウトのたびに再評価する
+        updateTopFade()
+    }
+
+    // ---------- v3.6.7: 診断ログ（仕様書 §51）。v3.6.8: ログのみ残置（§52） ----------
+    //
+    // v3.6.6 でも小窓と本体の重なりが解消しなかった件について、Codex
+    // 先生の第5弾診断（codex_review_overlap5_20261117.md）に基づく
+    // 切り分けのため、計算座標と実画面座標を分離して記録するログを
+    // 入れた（いずれも Log.d、タグ AuxLayout）。v3.6.7 ではあわせて
+    // 排除矩形（visualRect）の可視化オーバーレイも入れていたが、
+    // v3.6.8（通常版）では可視化を撤去し、ログのみを残している。
+    //
+    // 【コード照合の結果（v3.6.7）】本体窓（overlayParams）・ブラウザ文
+    // 小窓（browserTextParams）・吹き出し窓（bubbleParams）は、いずれも
+    // FLAG_LAYOUT_IN_SCREEN を持ち、Gravity は TOP|START、座標の原点は
+    // 実画面左上で一致していることを確認した。不一致は小窓側の
+    // FLAG_NOT_TOUCHABLE の有無のみ（座標系とは無関係）。よって座標系の
+    // 統一修正は入れていない。
+
+    /** リソース ID をログ用の表示名（エントリ名）へ変換する。 */
+    private fun auxResName(resId: Int): String {
+        if (resId == 0) return "none"
+        return try {
+            resources.getResourceEntryName(resId)
+        } catch (_: Exception) {
+            resId.toString()
         }
     }
 
     /**
-     * v2.6.2: 吹き出し窓の位置・寸法を、現在の本体位置と吹き出し実寸から
-     * 再計算して反映する。配置は「本体の右端に右端を揃え、本体の上に置く。
-     * 上に置けない（画面上端からはみ出す）場合は本体の下」の規則で都度判定し、
-     * 吹き出し窓は本体窓と重ならない。本体窓のジオメトリには一切触らない。
-     * 吹き出し窓が未表示の間は、パラメータの用意だけをして updateViewLayout は
-     * 呼ばない（showSpeechBubble の追加前計算用）。
-     * v2.6.3: 最終座標は現在の画面内へ必ずクランプする（仕様書 §28）。
-     * v3.2: 横方向は layoutBubbleForShow が決めた揃え方向（bubbleHAlign）に
-     * 従う（右端揃え／左端揃え）。上下配置の規則は従来どおり（仕様書 §31）。
+     * 配置計算のログ（計算座標系）。採用矩形と visualRect の交差有無、
+     * 各窓の LayoutParams、現在のプール・素材、VISUAL_BOUNDS が無い
+     * 素材の一覧を1行で出す。呼び出しは layoutAuxiliaryWindows の末尾
+     * （ドラッグ中を除く）。
      */
-    private fun positionBubbleWindow() {
-        val params = bubbleParams ?: return
-        if (bubbleWidthPx <= 0 || bubbleHeightPx <= 0) return
-        val frameW = overlayWidthPx()
-        val frameH = overlayHeightPx()
-        bubblePlacement = if (mascotScreenY() - (bubbleHeightPx + dp(BUBBLE_GAP_DP)) >= 0) {
-            BubblePlacement.ABOVE
-        } else {
-            BubblePlacement.BELOW
+    private fun logAuxLayoutCalc(
+        reason: String,
+        visualRect: Rect,
+        chosenStatus: Rect?,
+        chosenBubble: Rect?,
+        missingVisualBounds: List<Int>,
+        bubbleDiag: String = "",
+        visual: RectF? = null,
+        safe: Rect? = null,
+        bubbleOnRight: Boolean? = null
+    ) {
+        fun fmtParams(p: WindowManager.LayoutParams?): String {
+            if (p == null) return "null"
+            return "(x=${p.x},y=${p.y},w=${p.width},h=${p.height}," +
+                "flags=0x${Integer.toHexString(p.flags)},gravity=${p.gravity})"
         }
-        params.width = bubbleWidthPx
-        params.height = bubbleHeightPx
-        // v3.2: 横位置は揃え方向に従う。RIGHT は右端揃え（吹き出し右端＝
-        // マスコット右端）、LEFT は左端揃え（吹き出し左端＝マスコット左端）。
-        // 本体の移動に追随して本関数が呼ばれ直しても、方向は表示時に
-        // layoutBubbleForShow が決めたものを維持する。
-        // v2.6.3: 最終結果は必ず現在の画面内へクランプする。通常時は計算値が
-        // そのまま範囲内であり挙動は変わらない。回転等で基準座標と実画面が
-        // ずれた異常時でも、吹き出しが画面外や本体から離れた位置へ単独で
-        // 出ることを防ぐための安全網（仕様書 §28）。
-        params.x = (if (bubbleHAlign == BubbleHAlign.LEFT) {
-            mascotScreenX()
-        } else {
-            mascotScreenX() + frameW - bubbleWidthPx
-        }).coerceIn(0, (screenWidthPx() - bubbleWidthPx).coerceAtLeast(0))
-        params.y = (if (bubblePlacement == BubblePlacement.ABOVE) {
-            mascotScreenY() - dp(BUBBLE_GAP_DP) - bubbleHeightPx
-        } else {
-            mascotScreenY() + frameH + dp(BUBBLE_GAP_DP)
-        }).coerceIn(0, (screenHeightPx() - bubbleHeightPx).coerceAtLeast(0))
-        if (!bubbleAttached) return
-        val bubble = bubbleView ?: return
+        val overlapStatus = chosenStatus != null && Rect.intersects(chosenStatus, visualRect)
+        val overlapBubble = chosenBubble != null && Rect.intersects(chosenBubble, visualRect)
+        Log.d(
+            "AuxLayout",
+            "layout reason=$reason logical=($logicalX,$logicalY)" +
+                " overlayParams=${fmtParams(overlayParams)}" +
+                " visualRect=$visualRect" +
+                " chosenStatus=$chosenStatus calcOverlapStatus=$overlapStatus" +
+                " chosenBubble=$chosenBubble calcOverlapBubble=$overlapBubble" +
+                " statusParams=${fmtParams(browserTextParams)}" +
+                " bubbleParams=${fmtParams(bubbleParams)}" +
+                " animPool=$animPoolKey" +
+                " currentAssetRes=${auxResName(currentAssetRes)}($currentAssetRes)" +
+                " missingVisualBounds=" +
+                missingVisualBounds.joinToString(prefix = "[", postfix = "]") {
+                    "${auxResName(it)}($it)"
+                } +
+                // v3.7.1: 吹き出し配置の診断情報（§54）
+                if (bubbleDiag.isEmpty()) "" else " $bubbleDiag"
+        )
+        // v3.7.1: 側判定への入力そのもの（浮動小数点の和集合矩形 visual・
+        // 安全領域 safe・両者の中心・決定値）を別行で残す。「決まった側と
+        // 逆に出ている」疑いの切り分け用（§54）
+        if (visual != null && safe != null && bubbleOnRight != null) {
+            Log.d(
+                "AuxLayout",
+                "sides reason=$reason visual=$visual safe=$safe" +
+                    " visualCenterX=${visual.centerX()}" +
+                    " safeCenterX=${safe.exactCenterX()}" +
+                    " bubbleOnRight=$bubbleOnRight" +
+                    " chosenBubble=$chosenBubble"
+            )
+        }
+    }
+
+    /**
+     * 実画面座標のログ。配置が反映されたタイミング（layoutAuxiliary
+     * Windows から post された後）に、本体窓と各小窓の実位置
+     * （getLocationOnScreen）・実寸・スケールを、計算側の値（論理座標・
+     * LayoutParams）と並べて出す。小窓が1つも付いていない場合は出さない。
+     */
+    private fun logAuxLayoutActual(reason: String) {
+        val root = rootView ?: return
+        if (!root.isAttachedToWindow) return
+        val statusShown = browserTextAttached && browserTextView != null
+        val bubbleShown = bubbleAttached && bubbleView != null
+        if (!statusShown && !bubbleShown) return
+        val loc = IntArray(2)
         try {
-            windowManager?.updateViewLayout(bubble, params)
+            root.getLocationOnScreen(loc)
         } catch (_: Exception) {
+            return
         }
+        val sb = StringBuilder()
+        sb.append("actual reason=").append(reason)
+            .append(" rootActual=(").append(loc[0]).append(',').append(loc[1]).append(')')
+            .append(" rootSize=").append(root.width).append('x').append(root.height)
+            .append(" rootScale=").append(root.scaleX).append('/').append(root.scaleY)
+        animWrap?.let { w ->
+            sb.append(" wrapScale=").append(w.scaleX).append('/').append(w.scaleY)
+                .append(" wrapTrans=").append(w.translationX).append('/').append(w.translationY)
+        }
+        sb.append(" logical=(").append(logicalX).append(',').append(logicalY).append(')')
+            .append(" logicalDelta=(").append(loc[0] - logicalX)
+            .append(',').append(loc[1] - logicalY).append(')')
+        fun appendActual(name: String, view: View?, params: WindowManager.LayoutParams?) {
+            if (view == null || !view.isAttachedToWindow) return
+            val vl = IntArray(2)
+            try {
+                view.getLocationOnScreen(vl)
+            } catch (_: Exception) {
+                return
+            }
+            val r = Rect(vl[0], vl[1], vl[0] + view.width, vl[1] + view.height)
+            sb.append(' ').append(name).append("Actual=").append(r)
+                .append(' ').append(name).append("Size=")
+                .append(view.width).append('x').append(view.height)
+            if (params != null) {
+                val pr = Rect(params.x, params.y, params.x + params.width, params.y + params.height)
+                sb.append(' ').append(name).append("Params=").append(pr)
+                    .append(' ').append(name).append("Delta=(")
+                    .append(r.left - pr.left).append(',').append(r.top - pr.top).append(')')
+            }
+            val vr = lastVisualRect
+            if (vr != null && Rect.intersects(r, vr)) {
+                sb.append(' ').append(name).append(" INTERSECTS-visualRect")
+            }
+        }
+        if (statusShown) appendActual("status", browserTextView, browserTextParams)
+        if (bubbleShown) appendActual("bubble", bubbleView, bubbleParams)
+        Log.d("AuxLayout", sb.toString())
     }
 
     // ---------- v3.0: アニメーションエンジン ----------
@@ -1696,6 +3003,9 @@ class MascotService : Service() {
      *   される前に下位プールへの保留で上書きされ、種別が一度も表示
      *   されなかった（仕様書 §33）。種別から下位プールへの復帰は
      *   保留方式のままで、種別アニメの最低1周再生が保証される。
+     * - v3.5.5: 通常メッセージ（キー "MESSAGE"）への切替も即時に行う
+     *   （2026-11-16 本人方針）。通常メッセージから下位プールへの復帰は
+     *   従来どおり保留方式で、メッセージアニメの最低1周が保証される。
      * 吹き出し自体の表示・非表示やテキスト更新は本関数の対象外で、
      * 従来どおり呼び出し側が即時に行う。
      */
@@ -1713,6 +3023,12 @@ class MascotService : Service() {
             // v3.4: 種別プールへの切替は保留せず即時（ドラッグ中は上の
             // 分岐で保留記録のみになるため、ドラッグは妨げない）。
             key.startsWith("CAT:") -> switchAnimPool(key, pool)
+            // v3.5.5: 通常メッセージ（タグなし）への切替も即時とする
+            // （2026-11-16 本人方針：再生中のループやワンショットの終了を
+            // 待たず、到着した瞬間にフェードで切り替える）。種別プール表示中に
+            // 通常メッセージが来た場合も、吹き出しが新メッセージへ差し替わる
+            // ため即時に追随する。
+            key == POOL_KEY_MESSAGE -> switchAnimPool(key, pool)
             !assetsAnimated -> switchAnimPool(key, pool)
             else -> {
                 pendingPoolKey = key
@@ -1912,7 +3228,10 @@ class MascotService : Service() {
         R.drawable.anim_work_focus, R.drawable.anim_work_patapata,
         R.drawable.anim_work_tailgaze,
         R.drawable.anim_msg_normal1, R.drawable.anim_msg_normal2,
-        R.drawable.anim_msg_normal3, R.drawable.anim_cat_transfer,
+        R.drawable.anim_msg_normal3, R.drawable.anim_msg_normal4,
+        R.drawable.anim_msg_normal5, R.drawable.anim_msg_normal6,
+        R.drawable.anim_msg_normal7, R.drawable.anim_msg_normal8,
+        R.drawable.anim_msg_normal9, R.drawable.anim_cat_transfer,
         R.drawable.anim_cat_trivia, R.drawable.anim_cat_departure,
         R.drawable.anim_cat_news, R.drawable.anim_cat_mail,
         R.drawable.anim_cat_battery, R.drawable.anim_cat_delivery,
@@ -1920,7 +3239,8 @@ class MascotService : Service() {
         R.drawable.anim_cat_visit, R.drawable.anim_cat_visit2,
         R.drawable.anim_cat_spot, R.drawable.anim_cat_browser,
         R.drawable.anim_browser_wait, R.drawable.anim_browser_tap,
-        R.drawable.anim_browser_scroll -> 19_754L
+        R.drawable.anim_browser_scroll, R.drawable.anim_browser_typing,
+        R.drawable.anim_browser_read, R.drawable.anim_browser_swipe -> 19_754L
         else -> 19_800L
     }
 
@@ -1980,7 +3300,13 @@ class MascotService : Service() {
         // 1. 「終わり」素材が終わったら、ドラッグ前の状態
         // （終了時点のフラグで再解決したプール）へ復帰する
         if (dragPhase == DragPhase.RELEASE) {
+            // v3.5.5: 終了処理は再生ごとに一度だけ行う（終了コールバックと
+            // 見張りタイマーの二重発火で復帰が二度走るのを防ぐ）
+            if (releaseEndHandledFor === drawable) return
+            releaseEndHandledFor = drawable
             dragPhase = DragPhase.NONE
+            // v3.6.1: 離しモーションが終わったらアイドル扱いに戻る
+            updateTopFade()
             val (key, pool) = resolveAnimPool()
             pendingPoolKey = null
             pendingPool = emptyList()
@@ -2009,6 +3335,16 @@ class MascotService : Service() {
             }
         }
         // 3. 現在のプール内でローテーション
+        // v3.5.5: ドラッグ中に離し素材が1周した場合の抑止（レビュー §6.2
+        // ケース2）。離し再生中に再び掴んだ状態では、プールが離し素材1本の
+        // ため従来はローテーション分岐が start() で先頭へ巻き戻していた。
+        // 再掴み中は最終フレームを保持し、離した時点で playReleaseFromStart
+        // がフレーム0から再生し直す。
+        if (dragPhase == DragPhase.DRAGGING &&
+            animPoolKey == POOL_KEY_DRAG_RELEASE
+        ) {
+            return
+        }
         val pool = animPool
         if (pool.isEmpty()) return
         // 先読み済みの候補があればそれを使う（ランダム性は先読み時点で
@@ -2113,6 +3449,10 @@ class MascotService : Service() {
         stateFadeFallback?.let { handler.removeCallbacks(it) }
         stateFadeFallback = null
         pinSettledLayer(target)
+        // v3.5.7: フェードが畳まれたので、小窓のアンカー（描画矩形）は
+        // 新素材だけの矩形へ戻す
+        fadingOutAssetRes = 0
+        layoutAuxiliaryWindows("fadeEnd")
         prefetchNext()
     }
 
@@ -2160,10 +3500,15 @@ class MascotService : Service() {
         pinSettledLayer(settledLayerIdx)
         // 3) 新しい素材をもう一方のレイヤーへ載せる（この時点で表示素材として確定）
         incoming.setImageDrawable(drawable)
+        // v3.5.7: フェードの間、小窓のアンカーは新旧素材の描画矩形の
+        // 和集合を使うため、旧素材を退避する（畳むときに 0 へ戻る）
+        fadingOutAssetRes = currentAssetRes
         currentAssetRes = resId
         currentLayerIdx = incomingIdx
         if (!animate) {
+            fadingOutAssetRes = 0
             pinSettledLayer(incomingIdx)
+            layoutAuxiliaryWindows("assetSet")
             prefetchNext()
             return
         }
@@ -2197,6 +3542,9 @@ class MascotService : Service() {
         val fallback = Runnable { completeStateFade(gen) }
         stateFadeFallback = fallback
         handler.postDelayed(fallback, fadeMs + 100L)
+        // v3.5.7: フェード開始で描画矩形が新旧の和集合へ広がるため、
+        // 小窓のアンカーを取り直す
+        layoutAuxiliaryWindows("fadeStart")
     }
 
     /**
@@ -2211,6 +3559,8 @@ class MascotService : Service() {
         stateFadeFallback = null
         stateFadeInProgress = false
         stateFadeTargetLayer = -1
+        // v3.5.7: フェードを畳んだので和集合アンカー用の旧素材も破棄する
+        fadingOutAssetRes = 0
         pinSettledLayer(currentLayerIdx)
     }
 
@@ -2218,10 +3568,11 @@ class MascotService : Service() {
     //
     // ブラウザ操作中だけ、キャラの下に「何をしているか」（通知カードの
     // アクション文）を出す小窓。吹き出し（v2.6.2）と同じく本体窓とは別の
-    // オーバーレイ窓で、本体窓と重ならない位置（本体の直下、置けない場合は
-    // 直上）に限定する。本体窓のジオメトリは一切変更しないため、本体は
+    // オーバーレイ窓。本体窓のジオメトリは一切変更しないため、本体は
     // 小窓の表示・消去で動かない。タッチは透過する（FLAG_NOT_TOUCHABLE）。
     // 通常の「処理中」ステータスではこの小窓は出さない（本人の指定）。
+    // v3.5.7: 配置は layoutAuxiliaryWindows へ一元化し、アンカーは表示枠
+    // ではなくキャラの実描画矩形になった（詳細は同関数のコメント）。
 
     /** 小窓の表示要否と文面を現在の状態に合わせる。 */
     private fun syncBrowserTextWindow() {
@@ -2237,31 +3588,29 @@ class MascotService : Service() {
             view.text = browserActionText
             measureBrowserText()
         }
-        if (browserTextParams == null) {
-            browserTextParams = WindowManager.LayoutParams(
-                1, 1,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    // 本体窓と座標基準（実画面）を一致させる
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-                alpha = 1f
-                windowAnimations = 0
-            }
-            measureBrowserText()
+        ensureBrowserTextParams()
+        // v3.5.7: 配置と付け外しは layoutAuxiliaryWindows へ一元化した
+        // （旧 positionBrowserTextWindow は廃止）
+        layoutAuxiliaryWindows("browserSync")
+    }
+
+    /** 小窓の LayoutParams を用意する（寸法・位置は layoutAuxiliaryWindows が確定する）。 */
+    private fun ensureBrowserTextParams() {
+        if (browserTextParams != null) return
+        browserTextParams = WindowManager.LayoutParams(
+            1, 1,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                // 本体窓と座標基準（実画面）を一致させる
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            alpha = 1f
+            windowAnimations = 0
         }
-        positionBrowserTextWindow()
-        if (!browserTextAttached) {
-            try {
-                windowManager?.addView(view, browserTextParams)
-                browserTextAttached = true
-            } catch (_: Exception) {
-                browserTextParams = null
-            }
-        }
+        measureBrowserText()
     }
 
     private fun ensureBrowserTextView() {
@@ -2283,44 +3632,15 @@ class MascotService : Service() {
     }
 
     /** アクション文の実寸を測る（最大幅は上限つき）。 */
-    private fun measureBrowserText() {
+    private fun measureBrowserText(maxWidthPx: Int = dp(BROWSER_TEXT_MAX_WIDTH_DP)) {
         val view = browserTextView ?: return
         val wSpec = View.MeasureSpec.makeMeasureSpec(
-            dp(BROWSER_TEXT_MAX_WIDTH_DP), View.MeasureSpec.AT_MOST
+            maxWidthPx.coerceAtLeast(1), View.MeasureSpec.AT_MOST
         )
         val hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         view.measure(wSpec, hSpec)
         browserTextWidthPx = view.measuredWidth
         browserTextHeightPx = view.measuredHeight
-    }
-
-    /**
-     * 小窓の位置を本体に追随させる。本体の直下（隙間6dp）を基本とし、
-     * 画面下端に収まらない場合のみ直上に置く。横は本体の中央合わせ。
-     * 本体窓には一切触らない。未表示の間は何もしない。
-     */
-    private fun positionBrowserTextWindow() {
-        val params = browserTextParams ?: return
-        if (browserTextWidthPx <= 0 || browserTextHeightPx <= 0) return
-        params.width = browserTextWidthPx
-        params.height = browserTextHeightPx
-        val frameW = overlayWidthPx()
-        val frameH = overlayHeightPx()
-        val gap = dp(BUBBLE_GAP_DP)
-        params.x = (mascotScreenX() + (frameW - browserTextWidthPx) / 2)
-            .coerceIn(0, (screenWidthPx() - browserTextWidthPx).coerceAtLeast(0))
-        val belowY = mascotScreenY() + frameH + gap
-        params.y = (if (belowY + browserTextHeightPx <= screenHeightPx()) {
-            belowY
-        } else {
-            mascotScreenY() - gap - browserTextHeightPx
-        }).coerceIn(0, (screenHeightPx() - browserTextHeightPx).coerceAtLeast(0))
-        if (!browserTextAttached) return
-        val view = browserTextView ?: return
-        try {
-            windowManager?.updateViewLayout(view, params)
-        } catch (_: Exception) {
-        }
     }
 
     /** アクション文の小窓を取り外し、状態をリセットする。 */
@@ -2329,7 +3649,9 @@ class MascotService : Service() {
             if (browserTextAttached) {
                 try {
                     windowManager?.removeView(it)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    // v3.6.4: 反映の失敗を記録する（§48）
+                    Log.w("AuxLayout", "failed to remove browser status window (removeBrowserTextWindow)", e)
                 }
             }
         }
@@ -2338,6 +3660,9 @@ class MascotService : Service() {
         browserTextView = null
         browserTextWidthPx = 0
         browserTextHeightPx = 0
+        browserHeldByLayout = false
+        // v3.6.1: ステータス小窓が消えたら半透明化の条件が変わる
+        updateTopFade()
     }
 
     // ---------- v2.6: 判定ビュー（表示窓の中の子ビュー） ----------
@@ -2358,7 +3683,7 @@ class MascotService : Service() {
     /** 判定ビューを生成してコンテナの最前面に置く（ジェスチャ判定は従来どおりこのビューが担う）。 */
     private fun setupGestureView(container: FrameLayout) {
         val gesture = MascotTouchView(this).apply {
-            contentDescription = "みゅーちゃん。タップで通知元アプリを開く、ダブルタップでサイズの最小化と復帰、ドラッグで移動、ピンチでサイズ変更、長押しで隠す。"
+            contentDescription = "みゅーちゃん。タップで通知元アプリを開く、ダブルタップでサイズの最小化と復帰、ダブルタップ後に上下へスライドでサイズ変更、ドラッグで移動、ピンチでサイズ変更、長押しで隠す。ドラッグ中に画面の隅へ素早くフリックすると、隅に割り当てた動作をします。"
             currentSizeDp = Prefs.effectiveSizeDp(this@MascotService)
             // 役割（単タップ=対象アプリ、ダブルタップ=サイズの最小化/復帰トグル）。
             // v2.4.1: onTap は View 側でダブルタップ判定窓ぶん遅延して発火する
@@ -2371,17 +3696,48 @@ class MascotService : Service() {
             }
             onDragStart = { onDragStarted() }
             onDrag = { dx, dy -> dragOverlayBy(dx, dy) }
+            // v3.5.9: リリース速度は onDragEnd（onDragFinished）の直前に届く
+            onDragReleaseVelocity = { vx, vy ->
+                lastDragVelocityX = vx
+                lastDragVelocityY = vy
+                lastDragVelocityValid = true
+            }
             onDragEnd = { onDragFinished() }
             onPressDown = { onPressedDown() }
             onPressUp = { onPressedUp() }
             onPinchSize = { newDp, focusX, focusY ->
+                // v3.6.1: ピンチ操作中は不透明を保つ
+                if (!pinchOrResizeActive) {
+                    pinchOrResizeActive = true
+                    updateTopFade()
+                }
                 // 焦点は判定ビュー座標で来るため、窓内座標へ換算して渡す
                 val lp = touchView?.layoutParams as? FrameLayout.LayoutParams
                 val winX = (lp?.leftMargin ?: 0) + focusX
                 val winY = (lp?.topMargin ?: 0) + focusY
                 applyPinchSize(newDp, winX, winY)
             }
-            onPinchEnd = { finishPinchSize() }
+            onPinchEnd = {
+                finishPinchSize()
+                // v3.6.1: 操作が終わったら半透明化の条件へ戻す
+                pinchOrResizeActive = false
+                updateTopFade()
+            }
+            // v3.5.5: ダブルタップ後の縦スライドによるリサイズ
+            onSlideResize = { newDp ->
+                // v3.6.1: スライドリサイズ中は不透明を保つ
+                if (!pinchOrResizeActive) {
+                    pinchOrResizeActive = true
+                    updateTopFade()
+                }
+                applySlideResize(newDp)
+            }
+            onSlideResizeEnd = {
+                finishSlideResize()
+                // v3.6.1: 操作が終わったら半透明化の条件へ戻す
+                pinchOrResizeActive = false
+                updateTopFade()
+            }
         }
         container.addView(
             gesture,
@@ -2406,12 +3762,24 @@ class MascotService : Service() {
         }
         val w = overlayWidthPx()
         val h = overlayHeightPx()
+        val newWidth = ((rect[2] - rect[0]) * w).toInt().coerceAtLeast(1)
+        val newHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
+        val newLeft = extraLeftPx() + (rect[0] * w).toInt()
+        val newTop = extraTopPx() + (rect[1] * h).toInt()
         val lp = (view.layoutParams as? FrameLayout.LayoutParams)
             ?: FrameLayout.LayoutParams(dp(48), dp(48))
-        lp.width = ((rect[2] - rect[0]) * w).toInt().coerceAtLeast(1)
-        lp.height = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
-        lp.leftMargin = extraLeftPx() + (rect[0] * w).toInt()
-        lp.topMargin = extraTopPx() + (rect[1] * h).toInt()
+        // v3.5.5: 矩形が前回と同一なら再設定をスキップする（ドラッグの全 MOVE で
+        // applyWindowGeometry 経由で呼ばれるため、無駄なレイアウトを避ける）
+        if (lp.width == newWidth && lp.height == newHeight &&
+            lp.leftMargin == newLeft && lp.topMargin == newTop &&
+            view.layoutParams != null
+        ) {
+            return
+        }
+        lp.width = newWidth
+        lp.height = newHeight
+        lp.leftMargin = newLeft
+        lp.topMargin = newTop
         view.layoutParams = lp
     }
 
@@ -2481,9 +3849,12 @@ class MascotService : Service() {
      */
     private fun clampOverlayPosition() {
         if (overlayParams == null) return
-        if (logicalX < 0 || logicalY < 0) return // 未初期化時は触らない（初回配置は showOverlay 側）
-        logicalX = logicalX.coerceIn(0, (screenWidthPx() - overlayWidthPx()).coerceAtLeast(0))
-        logicalY = logicalY.coerceIn(0, (screenHeightPx() - overlayHeightPx()).coerceAtLeast(0))
+        if (!positionInitialized) return // 未初期化時は触らない（初回配置は showOverlay 側）
+        // v3.5.5: 目標座標は一時変数で計算し、クランプ済みの値だけを反映する
+        val clampedX = logicalX.coerceIn(0, (screenWidthPx() - overlayWidthPx()).coerceAtLeast(0))
+        val clampedY = logicalY.coerceIn(0, (screenHeightPx() - overlayHeightPx()).coerceAtLeast(0))
+        logicalX = clampedX
+        logicalY = clampedY
         applyWindowGeometry()
     }
 
@@ -2491,15 +3862,22 @@ class MascotService : Service() {
         if (overlayParams == null) return
         logicalX = x
         logicalY = y
+        // v3.5.5: 明示的な配置は座標の確定として扱う
+        positionInitialized = true
         clampOverlayPosition()
         if (save) saveCurrentPosition()
     }
 
     private fun dragOverlayBy(dx: Int, dy: Int) {
         if (overlayParams == null) return
-        if (logicalX < 0 || logicalY < 0) return
-        logicalX += dx
-        logicalY += dy
+        if (!positionInitialized) return
+        // v3.5.5: 加算結果を直接フィールドへ書かず、一時変数→クランプ→反映の
+        // 順にする。旧実装は加算で負になった座標を後段の clamp が「未初期化」
+        // と誤認して全更新を止めていた（最有力の根本原因）。
+        val targetX = logicalX + dx
+        val targetY = logicalY + dy
+        logicalX = targetX
+        logicalY = targetY
         clampOverlayPosition()
         // v3.5.1: ドラッグ中の演出は「ゆらゆら」の揺れだけになったため、
         // 速度の追跡は不要（v3.3〜v3.5 の速度連動の傾きは廃止）。
@@ -2507,7 +3885,7 @@ class MascotService : Service() {
     }
 
     private fun saveCurrentPosition() {
-        if (logicalX < 0 || logicalY < 0) return
+        if (!positionInitialized) return
         Prefs.setPosition(this, logicalX, logicalY)
     }
 
@@ -2547,7 +3925,7 @@ class MascotService : Service() {
      */
     private fun applyPinchSize(dpVal: Int, focusX: Float, focusY: Float) {
         val params = overlayParams
-        if (params != null && logicalX >= 0 && logicalY >= 0) {
+        if (params != null && positionInitialized) {
             val oldW = overlayWidthPx()
             val oldH = overlayHeightPx()
             if (oldW > 0 && oldH > 0) {
@@ -2557,8 +3935,12 @@ class MascotService : Service() {
                 val relY = (focusY - extraTopPx()) / oldH.toFloat()
                 val newW = dp(dpVal)
                 val newH = mascotHeightPx(newW)
-                logicalX = (focusScreenX - extraLeftPx() - relX * newW).toInt()
-                logicalY = (focusScreenY - extraTopPx() - relY * newH).toInt()
+                // v3.5.5: 焦点補正は画面端で負座標を生みうるため、一時変数で
+                // 計算してクランプ済みの値だけを論理座標へ反映する
+                val targetX = (focusScreenX - extraLeftPx() - relX * newW).toInt()
+                val targetY = (focusScreenY - extraTopPx() - relY * newH).toInt()
+                logicalX = targetX.coerceIn(0, (screenWidthPx() - newW).coerceAtLeast(0))
+                logicalY = targetY.coerceIn(0, (screenHeightPx() - newH).coerceAtLeast(0))
             }
         }
         layoutMascot(dpVal)
@@ -2567,6 +3949,47 @@ class MascotService : Service() {
 
     /** ピンチ確定: サイズを保存し、位置も補正して保存する。 */
     private fun finishPinchSize() {
+        val gesture = touchView ?: return
+        Prefs.setMascotSizeDp(this, gesture.currentSizeDp)
+        clampOverlayPosition()
+        saveCurrentPosition()
+        Toast.makeText(this, "サイズ: ${gesture.currentSizeDp}dp", Toast.LENGTH_SHORT).show()
+    }
+
+    /**
+     * v3.5.5: ダブルタップ後の縦スライドによるリサイズ（ライブ反映）。
+     * アンカーは表示枠の下辺中心に固定する（レビュー文書 §5.3: 上へ引くほど
+     * 頭頂が指に追従して伸びる感覚に一致する）。座標は一時変数で計算し、
+     * 画面内へクランプした値だけを論理座標へ反映する（負座標の持ち込み防止）。
+     * サイズ計算そのもの（累積 dy の絶対写像）は判定ビュー側で行う。
+     */
+    private fun applySlideResize(dpVal: Int) {
+        val params = overlayParams
+        if (params != null && positionInitialized) {
+            val oldW = overlayWidthPx()
+            val oldH = overlayHeightPx()
+            if (oldW > 0 && oldH > 0) {
+                val newW = dp(dpVal)
+                val newH = mascotHeightPx(newW)
+                val centerX = logicalX + oldW / 2
+                val bottom = logicalY + oldH
+                val targetX = centerX - newW / 2
+                val targetY = bottom - newH
+                logicalX = targetX.coerceIn(0, (screenWidthPx() - newW).coerceAtLeast(0))
+                logicalY = targetY.coerceIn(0, (screenHeightPx() - newH).coerceAtLeast(0))
+            }
+        }
+        layoutMascot(dpVal)
+        rootView?.post { clampOverlayPosition() }
+    }
+
+    /**
+     * v3.5.5: スライドリサイズ確定。ピンチ確定と同じ扱い（サイズ保存＝
+     * Prefs.setMascotSizeDp 経由で最小化も解除される。位置も保存）。
+     * リサイズ後のリリースでは離しモーションは再生しない（リサイズは
+     * ドラッグを開始していないため、onDragEnd 自体が発火しない）。
+     */
+    private fun finishSlideResize() {
         val gesture = touchView ?: return
         Prefs.setMascotSizeDp(this, gesture.currentSizeDp)
         clampOverlayPosition()
@@ -2680,6 +4103,12 @@ class MascotService : Service() {
         view.animate().cancel()
         view.animate().scaleX(1.06f).scaleY(1.06f).setDuration(150L).start()
         dragPhase = DragPhase.DRAGGING
+        // v3.6.1: 操作中は不透明へ戻す
+        updateTopFade()
+        // v3.5.9: 前回ドラッグのリリース速度が残っていたら捨てる（防御）
+        lastDragVelocityValid = false
+        // v3.6.0: 掴み直したら隅フリックのスライド移動は止める
+        cancelCornerSlide()
         dragSwayPhaseRad = 0f
         pendingPoolKey = null
         pendingPool = emptyList()
@@ -2697,10 +4126,15 @@ class MascotService : Service() {
         releaseDecodeInFlight = true
         requestDecode(DRAG_RELEASE_RES) { drawable ->
             releaseDecodeInFlight = false
-            // 表示中そのものが来た場合は保持しない（showAsset 側の再利用経路と
-            // 二重保持になるのを避ける。滅多に起きない）
-            if (currentAssetRes != DRAG_RELEASE_RES) {
+            // v3.5.5: デコード結果は常に新規インスタンスであり、表示中の
+            // インスタンスとは別物。離し素材の表示中に先読みした場合も
+            // 保持する（旧実装は表示中だと破棄していたため、離し再生中の
+            // 再掴み→再リリースで「フレーム0から再生できる新インスタンス」が
+            // 手元に無い状態になっていた。レビュー §6.2 ケース3）。
+            if (releaseDrawableCache == null) {
                 releaseDrawableCache = drawable
+            } else {
+                (drawable as? AnimatedImageDrawable)?.stop()
             }
         }
     }
@@ -2718,22 +4152,288 @@ class MascotService : Service() {
      */
     private fun onDragFinished() {
         val wasDragging = dragPhase == DragPhase.DRAGGING
+        // v3.5.9: リリース速度はここで消費する（残すと次の通常終了へ混ざる）
+        val releaseVelocity = if (lastDragVelocityValid) {
+            lastDragVelocityX to lastDragVelocityY
+        } else {
+            null
+        }
+        lastDragVelocityValid = false
         onPressedUp()
         pendingPoolKey = null
         pendingPool = emptyList()
         if (wasDragging &&
             DRAG_RELEASE_RES != 0 && assetsAnimated && rootView != null
         ) {
-            dragPhase = DragPhase.RELEASE
-            // v3.5.2: 離した瞬間への切替は即時性優先。フェードも通常の
-            // 状態切替（250ms）より短くし、先行デコード済みの素材を即出す
-            switchAnimPool(POOL_KEY_DRAG_RELEASE, DRAG_RELEASE_POOL, RELEASE_FADE_MS)
+            // v3.5.5: 通常切替経路（switchAnimPool）ではなく専用経路へ。
+            // 通常経路は同一素材だと showAsset の早期リターンで start() しか
+            // 呼ばれず、再生中・再生後の Drawable がフレーム0へ戻らないため、
+            // 「離し再生中に掴んで再び離すと頭から再生されない」不具合が
+            // あった（レビュー §6）。
+            playReleaseFromStart()
         } else {
             dragPhase = DragPhase.NONE
             val (key, pool) = resolveAnimPool()
             switchAnimPool(key, pool)
         }
         saveCurrentPosition()
+        // v3.5.9: 通常のドラッグ終了処理（離しモーション・位置保存）が済んで
+        // から隅フリックを判定する。不発なら何も起きない（通常終了のまま）。
+        if (wasDragging && releaseVelocity != null) {
+            handleCornerFlick(releaseVelocity.first, releaseVelocity.second)
+        }
+        // v3.6.1: ドラッグ終了（離しモーション中は RELEASE のため不透明の
+        // まま。スライドが始まった場合もスライド中は不透明を保つ）
+        updateTopFade()
+    }
+
+    /**
+     * v3.6.0: 隅フリックの判定と発動（本人の意図に基づく作り直し。仕様書 §44）。
+     * v3.5.9 では「隅へフリックすると、その隅に割り当てた動作が発動する」
+     * 方式だったが、本人が実機で確認し「隅フリックとは、フリックした方向の
+     * 隅へマスコットがすぐ移動するジェスチャの意味だった」と明言したため、
+     * 移動式へ変更した（§43 は廃止）。
+     * ドラッグを離した瞬間に、次の全てを満たした場合だけ発動する
+     * （誤発防止が最優先。1つでも欠ければ通常のドラッグ終了として扱う）:
+     * 1. 設定で隅フリックが有効。
+     * 2. リリース速度の大きさが FLICK_MIN_SPEED_DP_PER_SEC（500dp/s）以上。
+     *    速度は直近 VELOCITY_WINDOW_MS（100ms）の移動だけから算出されるため、
+     *    隅まで運んでから指を止めて離した場合は速度が残らず発動しない。
+     * 3. 速度の向きが、いずれかの隅への対角方向から60°以内。行き先の隅は
+     *    速度の符号（左右・上下）で決める。v3.5.9 にあった「実描画矩形の角が
+     *    隅ゾーンに入っていること」という位置条件は廃止し、現在位置によらず
+     *    フリック方向だけで発動するのが本人の意図である。
+     * 発動したら、その隅（ホームコーナーと同じ画面端マージン: 左右8dp・
+     * 上下24dp）へ FLICK_SLIDE_DURATION_MS かけてスライド移動し、到達位置を
+     * 保存する（次回表示位置に反映される）。
+     */
+    private fun handleCornerFlick(vxPxPerSec: Float, vyPxPerSec: Float) {
+        if (!Prefs.isCornerFlickEnabled(this)) return
+        if (rootView == null || Prefs.isHidden(this)) return
+        if (!positionInitialized) return
+        val speed = kotlin.math.hypot(vxPxPerSec, vyPxPerSec)
+        val minSpeedPx = FLICK_MIN_SPEED_DP_PER_SEC * resources.displayMetrics.density
+        if (speed < minSpeedPx) return
+        val toRight = vxPxPerSec >= 0f
+        val toBottom = vyPxPerSec >= 0f
+        val towardCos = (kotlin.math.abs(vxPxPerSec) + kotlin.math.abs(vyPxPerSec)) /
+            (speed * kotlin.math.sqrt(2f))
+        if (towardCos < FLICK_DIRECTION_MIN_COS) return
+        val targetX = if (toRight) {
+            (screenWidthPx() - overlayWidthPx() - dp(8)).coerceAtLeast(0)
+        } else {
+            dp(8)
+        }
+        val targetY = if (toBottom) {
+            (screenHeightPx() - overlayHeightPx() - dp(24)).coerceAtLeast(0)
+        } else {
+            dp(24)
+        }
+        slideMascotToCorner(targetX, targetY)
+    }
+
+    /**
+     * v3.6.0: 隅フリックのスライド移動。現在位置から目標の隅まで
+     * FLICK_SLIDE_DURATION_MS のイージング付きアニメーションで論理座標を
+     * 補間し、到達したら目標位置で確定して保存する。途中で掴み直された
+     * 場合（onDragStarted）や退避・破棄時は cancelCornerSlide で止める
+     * （その場合はその時点の位置が通常のドラッグ終了として扱われる）。
+     */
+    private fun slideMascotToCorner(targetX: Int, targetY: Int) {
+        cancelCornerSlide()
+        val startX = logicalX
+        val startY = logicalY
+        if (startX == targetX && startY == targetY) {
+            saveCurrentPosition()
+            return
+        }
+        val animator = ValueAnimator.ofFloat(0f, 1f)
+        animator.duration = FLICK_SLIDE_DURATION_MS
+        animator.interpolator = DecelerateInterpolator()
+        animator.addUpdateListener { anim ->
+            if (cornerSlideAnimator !== anim) return@addUpdateListener
+            val f = anim.animatedValue as Float
+            logicalX = (startX + (targetX - startX) * f).roundToInt()
+            logicalY = (startY + (targetY - startY) * f).roundToInt()
+            clampOverlayPosition()
+        }
+        animator.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (cornerSlideAnimator !== animation) return
+                cornerSlideAnimator = null
+                moveOverlayTo(targetX, targetY, save = true)
+                // v3.6.6: 到達確定後の座標で小窓を最終再配置する（§50）
+                scheduleCornerAuxRelayout()
+            }
+
+            override fun onAnimationCancel(animation: Animator) {
+                if (cornerSlideAnimator === animation) cornerSlideAnimator = null
+            }
+        })
+        cornerSlideAnimator = animator
+        animator.start()
+        // v3.6.1: スライド中は不透明を保ち、到達後の再評価は到達位置の
+        // 反映（moveOverlayTo → applyWindowGeometry）に任せる
+        updateTopFade()
+    }
+
+    /** v3.6.0: 進行中の隅フリックスライドを取り消す。 */
+    private fun cancelCornerSlide() {
+        // v3.6.6: 到達後の最終再配置の予約が残っていたら無効化する（§50）
+        cornerAuxRelayoutGen++
+        val animator = cornerSlideAnimator
+        cornerSlideAnimator = null
+        animator?.cancel()
+    }
+
+    // ---------- v3.6.1: 上部滞在時の半透明化（仕様書 §45） ----------
+    //
+    // 【契機】本人の実機動画での指摘（2026-11-16）: フリックで画面上部
+    // （天井）へ移動したマスコットが居座ると、ホーム画面のウィジェットや
+    // 文字に被って読みにくい。底は入れ替わりが速いため問題は小さく、
+    // 対策の主眼は上部滞在時。
+    //
+    // 【動作】次の全条件を満たす間だけ、本体（mascotStack の alpha）を
+    // TOP_FADE_ALPHA（0.5）へ遷移させる:
+    // 1. 設定「上部の半透明化」が有効（初期値 ON）。
+    // 2. 本体が表示中で、出現・消滅フェード中でない。
+    // 3. 実描画矩形（mascotVisualBoundsOnScreen）の上端が、実画面の
+    //    高さの TOP_FADE_ZONE_FRACTION（25%）以内にある。
+    // 4. アイドルである: ドラッグ／離しモーション中でない、隅フリックの
+    //    スライド移動中でない、ピンチ／スライドリサイズ中でない、
+    //    吹き出し・ブラウザ文小窓のどちらも表示中でない。
+    // 条件が1つでも外れたら不透明（1.0）へ戻す。遷移は
+    // TOP_FADE_DURATION_MS のイージング付きで、目標が変わらない再呼び
+    // 出しでは何もしない（ドラッグ中の全 MOVE から呼ばれても軽い）。
+    //
+    // 【適用先の選定】alpha を変えるのは mascotStack のみ。レイヤー
+    // ImageView の alpha は重ねクロスフェードの合成（合成 alpha 1.0 の
+    // 維持）に使われており、コンテナ（rootView）の alpha は出現・消滅
+    // フェードの管理下にあるため、どちらにも触らない。スタック全体へ
+    // 一様に掛かるため、クロスフェード中の合成比も変わらない。
+
+    /** 半透明化の目標アルファを現在の状態から決める（1f = 不透明）。 */
+    private fun topFadeTargetAlpha(): Float {
+        if (!Prefs.isTopFadeEnabled(this)) return 1f
+        if (rootView == null || !isOverlayShown || overlayFadingOut) return 1f
+        if (!positionInitialized) return 1f
+        if (dragPhase != DragPhase.NONE) return 1f
+        if (cornerSlideAnimator != null) return 1f
+        if (pinchOrResizeActive) return 1f
+        if (bubbleAttached || browserTextAttached) return 1f
+        val zonePx = realScreenSize().y * TOP_FADE_ZONE_FRACTION
+        return if (mascotVisualBoundsOnScreen().top <= zonePx) TOP_FADE_ALPHA else 1f
+    }
+
+    /**
+     * 半透明化の状態を現在条件へ合わせる。呼び出し元: applyWindowGeometry
+     * （位置・サイズの全変更）、layoutAuxiliaryWindows の末尾（小窓の
+     * 付け外し）、ドラッグ開始・終了、離しモーション終了、スライド移動の
+     * 開始、設定トグルの変更通知（ACTION_REFRESH_TOP_FADE）。
+     */
+    private fun updateTopFade() {
+        val stack = mascotStack ?: return
+        val target = topFadeTargetAlpha()
+        if (target == topFadeTarget) return
+        topFadeTarget = target
+        topFadeAnimator?.cancel()
+        topFadeAnimator = null
+        val from = stack.alpha
+        if (from == target) return
+        val animator = ValueAnimator.ofFloat(from, target)
+        animator.duration = TOP_FADE_DURATION_MS
+        animator.interpolator = DecelerateInterpolator()
+        animator.addUpdateListener { anim ->
+            if (topFadeAnimator !== anim) return@addUpdateListener
+            mascotStack?.alpha = anim.animatedValue as Float
+        }
+        animator.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (topFadeAnimator === animation) topFadeAnimator = null
+            }
+
+            override fun onAnimationCancel(animation: Animator) {
+                if (topFadeAnimator === animation) topFadeAnimator = null
+            }
+        })
+        topFadeAnimator = animator
+        animator.start()
+    }
+
+    /** 半透明化の遷移を取り消し、スタックを不透明へ即時に戻す（片付け用）。 */
+    private fun cancelTopFade() {
+        topFadeAnimator?.cancel()
+        topFadeAnimator = null
+        topFadeTarget = 1f
+        mascotStack?.alpha = 1f
+    }
+
+    /**
+     * v3.5.5: 離しモーションを必ずフレーム0から再生し直す専用経路
+     * （レビュー文書 §6.2 ケース1〜4。Codex 読解の優先順位2）。
+     * プール切替の手続き（世代・プールキー・レイアウト・呼吸）は
+     * switchAnimPool と同等に行うが、表示への反映は「未再生の新しい
+     * Drawable インスタンス」を前提に行う:
+     * 1. プリフェッチ済みのキャッシュがあれば、それを新規インスタンスとして
+     *    90ms クロスフェードで表示する（ケース1: 連続ドラッグ）。
+     * 2. キャッシュが無く、表示中が離し素材そのものなら、表示中インスタンスを
+     *    ピン留めして finishedDrawable を解除し、stop()→start() で明示的に
+     *    フレーム0へ巻き戻す（ケース3: 先読みが間に合わなかった場合）。
+     *    AnimatedImageDrawable.start() は再生中の呼び出しでは巻き戻らない
+     *    ため、必ず stop() を先に呼ぶ。
+     * 3. それ以外（初回ドラッグ等）は背景デコードを要求し、完了時点で
+     *    再生世代と DragPhase がまだ RELEASE の場合にのみ反映する。
+     * 終了監視は見張りタイマー経由で、世代＋インスタンス＋RELEASE の一致を
+     * 一度だけ確認する（onAnimFinished 側で releaseEndHandledFor を使う）。
+     */
+    private fun playReleaseFromStart() {
+        animGen++
+        animPoolKey = POOL_KEY_DRAG_RELEASE
+        animPool = DRAG_RELEASE_POOL
+        dragPhase = DragPhase.RELEASE
+        releasePlayId++
+        releaseEndHandledFor = null
+        // switchAnimPool と同じく、前プールの先読みは破棄する
+        releasePendingDrawable()
+        layoutGestureView()
+        if (animWrap != null) startBreathing()
+        val cached = releaseDrawableCache
+        releaseDrawableCache = null
+        if (cached != null) {
+            // ケース1: 先読み済みの未再生インスタンスへクロスフェード
+            // （crossfadeToDrawable が currentAssetRes の更新・start()・
+            // 見張りタイマーの張り直しまで担う）
+            finishedDrawable = null
+            crossfadeToDrawable(cached, DRAG_RELEASE_RES, true, RELEASE_FADE_MS)
+            return
+        }
+        if (currentAssetRes == DRAG_RELEASE_RES) {
+            // ケース3: 表示中インスタンスの明示リスタート
+            val drawable = layerViews[currentLayerIdx]?.drawable
+            if (drawable != null) {
+                pinCurrentAnimLayer()
+                finishedDrawable = null
+                (drawable as? AnimatedImageDrawable)?.stop()
+                (drawable as? AnimatedImageDrawable)?.start()
+                armAnimWatchdog(drawable, DRAG_RELEASE_RES)
+                return
+            }
+        }
+        // ケース2・4: デコード要求（反映は世代と状態の確認付き。
+        // 見送ったインスタンスは停止して破棄する）
+        val myPlayId = releasePlayId
+        val myGen = animGen
+        requestDecode(DRAG_RELEASE_RES) { drawable ->
+            if (releasePlayId != myPlayId || animGen != myGen ||
+                dragPhase != DragPhase.RELEASE ||
+                animPoolKey != POOL_KEY_DRAG_RELEASE
+            ) {
+                (drawable as? AnimatedImageDrawable)?.stop()
+                return@requestDecode
+            }
+            finishedDrawable = null
+            crossfadeToDrawable(drawable, DRAG_RELEASE_RES, true, RELEASE_FADE_MS)
+        }
     }
 
     /** v3.3: バネ演出の更新ループを起動する（多重起動はしない）。 */
@@ -2875,7 +4575,9 @@ class MascotService : Service() {
             val pad = dp(12)
             // 右上は×ボタンの分だけ余白を広げる
             setPadding(pad, pad, dp(32), pad)
-            // v2.3: 名前（タイトル）行を出さない分、本文の最大行数を 5 → 8 に拡大
+            // v2.3: 名前（タイトル）行を出さない分、本文の最大行数を 5 → 8 に拡大。
+            // v3.5.7: 最大行数は BUBBLE_MAX_LINES（3）に縮小し、実際の行数は
+            // measureBubbleWithLines が配置先に合わせて 3→2→1 と切り替える
             maxLines = BUBBLE_MAX_LINES
             ellipsize = TextUtils.TruncateAt.END
             setOnClickListener {
@@ -2911,58 +4613,28 @@ class MascotService : Service() {
         bubbleText = bodyText
     }
 
-    /** 吹き出しを現在のテキストで measure し、実寸（bubbleWidthPx/HeightPx）を更新する。 */
-    private fun measureBubble(maxWidthPx: Int) {
-        val frame = bubbleView ?: return
+    /**
+     * v3.5.7: 吹き出しを、本文の最大行数を指定して measure し、実寸を返す。
+     * 行数を指定するたびに bubbleText.maxLines を切り替えるため、戻り値の
+     * 寸法は「その行数で表示した場合」の実寸になる（fit-aware 測定の
+     * 基礎。layoutAuxiliaryWindows が候補位置に収まる行数を 3→2→1 と
+     * 探すのに使う）。bubbleWidthPx/HeightPx はここでは更新しない
+     * （確定寸法の反映は layoutAuxiliaryWindows が行う）。
+     */
+    private fun measureBubbleWithLines(maxWidthPx: Int, lines: Int): Pair<Int, Int> {
+        val frame = bubbleView ?: return 0 to 0
+        bubbleText?.maxLines = lines
         val wSpec = View.MeasureSpec.makeMeasureSpec(
             maxWidthPx.coerceAtLeast(1), View.MeasureSpec.AT_MOST
         )
         val hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         frame.measure(wSpec, hSpec)
-        bubbleWidthPx = frame.measuredWidth
-        bubbleHeightPx = frame.measuredHeight
+        return frame.measuredWidth to frame.measuredHeight
     }
 
-    /**
-     * 吹き出しの実寸を確定し、吹き出し窓の位置・寸法へ反映する。
-     * 本体窓のジオメトリには一切触らないため、マスコット本体は画面上で動かない。
-     * v2.6.2: 配置（上/下）の判定と窓パラメータの算出は positionBubbleWindow が担う。
-     * v3.2: 横方向の揃え方向（bubbleHAlign）もここで決める。基本は最大幅で
-     * measure して右端揃え（吹き出し右端＝マスコット右端）を試み、実寸が
-     * 右端揃えの利用可能幅（＝マスコット右端の x 座標）に収まればそのまま
-     * 採用する。収まらない（左端が画面外へはみ出す）場合は左端揃え
-     * （吹き出し左端＝マスコット左端を画面左端でクランプし、右へ伸ばす）を
-     * 検討し、その利用可能幅（画面幅 − 吹き出し左端 x）が右端揃え側より
-     * 大きければ左端揃えを採用して min(最大幅, 左端揃えの利用可能幅) で
-     * 再 measure する。どちらの向きでも最大幅に届かない場合は、より広い
-     * 右端揃え側へ従来どおり縮小して再 measure する（最終フォールバック）。
-     * 従来は左寄りの位置で無条件に縮小していたため、吹き出しが極端に
-     * 細くなっていた（2026-11-15 実機報告、仕様書 §31）。
-     */
-    private fun layoutBubbleForShow() {
-        if (bubbleView == null) return
-        val maxWidthPx = dp(BUBBLE_MAX_WIDTH_DP)
-        measureBubble(maxWidthPx)
-        val frameW = overlayWidthPx()
-        val mascotLeft = mascotScreenX()
-        // 右端揃えの利用可能幅: 吹き出し右端をマスコット右端に置いたとき
-        // 画面左端までに使える幅（＝マスコット右端の x 座標そのもの）
-        val availRightAlign = mascotLeft + frameW
-        bubbleHAlign = BubbleHAlign.RIGHT
-        if (bubbleWidthPx > availRightAlign) {
-            // 右端揃えでは左端が画面外へはみ出す。左端揃えを検討する
-            val leftEdge = mascotLeft.coerceIn(0, screenWidthPx())
-            val availLeftAlign = screenWidthPx() - leftEdge
-            if (availLeftAlign > availRightAlign) {
-                bubbleHAlign = BubbleHAlign.LEFT
-                measureBubble(minOf(maxWidthPx, availLeftAlign))
-            } else {
-                // 広い方（右端揃え）へ縮小する最終フォールバック（従来動作）
-                measureBubble(availRightAlign)
-            }
-        }
-        positionBubbleWindow()
-    }
+    // v3.5.7: 吹き出しの実寸確定と配置は layoutAuxiliaryWindows へ一元化
+    // した（旧 measureBubble / layoutBubbleForShow は廃止）。本体窓の
+    // ジオメトリには一切触らないため、マスコット本体は画面上で動かない。
 
     /**
      * 吹き出し窓を取り外し、吹き出し関連の状態を全てリセットする。
@@ -2989,6 +4661,8 @@ class MascotService : Service() {
         bubbleWidthPx = 0
         bubbleHeightPx = 0
         bubbleHAlign = BubbleHAlign.RIGHT
+        bubbleHeldByLayout = false
+        bubbleLines = 0
         // v3.0: 吹き出し連動のアニメーション状態を解除し、下位状態へ復帰させる。
         // 本体ごと片付けている最中（退避・抑制・停止で isOverlayShown=false の
         // 経路）では状態の再解決はしない（表示自体が無いため）。
@@ -2997,6 +4671,8 @@ class MascotService : Service() {
             bubbleCategoryRes = null
             if (isOverlayShown) refreshAnimState()
         }
+        // v3.6.1: 吹き出しが消えたら半透明化の条件が変わる
+        updateTopFade()
     }
 
     /** 吹き出しだけを消す（フェードアウト後にビュー除去）。本体は一切動かさない。 */
@@ -3049,8 +4725,8 @@ class MascotService : Service() {
             bubbleText?.text = text
             if (bubbleParams == null) {
                 // v2.6.2: 吹き出し専用ウィンドウのパラメータを用意する。
-                // 寸法・位置は layoutBubbleForShow → positionBubbleWindow が
-                // 実寸に合わせて確定する（ここでは仮値）。
+                // 寸法・位置は layoutAuxiliaryWindows が実寸に合わせて
+                // 確定する（ここでは仮値）。
                 bubbleParams = WindowManager.LayoutParams(
                     1, 1,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -3066,9 +4742,11 @@ class MascotService : Service() {
                     windowAnimations = 0
                 }
             }
-            // 実寸を測って吹き出し窓の位置・寸法を確定する（本体窓には一切触らない）
-            layoutBubbleForShow()
-            if (!bubbleAttached) {
+            // 実寸を測って吹き出し窓の位置・寸法を確定する（本体窓には一切触らない）。
+            // v3.5.7: 配置先が確保できない場合はレイアウト側で「保留」にし、
+            // 窓を付けない（本体が動いて入るようになれば自動で付け直される）
+            layoutAuxiliaryWindows("bubbleShow")
+            if (!bubbleAttached && !bubbleHeldByLayout) {
                 frame.alpha = 0f
                 try {
                     wm.addView(frame, bubbleParams)
@@ -3079,24 +4757,26 @@ class MascotService : Service() {
                     return@post
                 }
             }
-            // v3.2: 出現アニメーションの横基点は揃え方向に合わせる
-            // （右端揃えは右端、左端揃えは左端）。縦基点は従来どおり下端。
-            frame.pivotX = if (bubbleHAlign == BubbleHAlign.LEFT) {
-                0f
-            } else {
-                bubbleWidthPx.toFloat()
+            if (bubbleAttached) {
+                // v3.2: 出現アニメーションの横基点は揃え方向に合わせる
+                // （右端揃えは右端、左端揃えは左端）。縦基点は従来どおり下端。
+                frame.pivotX = if (bubbleHAlign == BubbleHAlign.LEFT) {
+                    0f
+                } else {
+                    bubbleWidthPx.toFloat()
+                }
+                frame.pivotY = bubbleHeightPx.toFloat()
+                frame.animate().cancel()
+                // 開始値は animator 起動前に設定する（起動後に変えると開始値として拾われない）
+                frame.alpha = 0f
+                frame.scaleX = 0.92f
+                frame.scaleY = 0.92f
+                frame.visibility = View.VISIBLE
+                frame.animate()
+                    .alpha(1f).scaleX(1f).scaleY(1f)
+                    .setDuration(180L)
+                    .start()
             }
-            frame.pivotY = bubbleHeightPx.toFloat()
-            frame.animate().cancel()
-            // 開始値は animator 起動前に設定する（起動後に変えると開始値として拾われない）
-            frame.alpha = 0f
-            frame.scaleX = 0.92f
-            frame.scaleY = 0.92f
-            frame.visibility = View.VISIBLE
-            frame.animate()
-                .alpha(1f).scaleX(1f).scaleY(1f)
-                .setDuration(180L)
-                .start()
             // 世代番号で照合し、古いタイマーが新しい吹き出しを消さないようにする
             speechGeneration++
             val gen = speechGeneration
@@ -3185,26 +4865,50 @@ class MascotService : Service() {
      * ビュー自体は完全に透明で何も描かない。判定矩形の外側のタッチは、単一窓の
      * コンテナが吸収して捨てる（背面へは抜けない。v2.6 の仕様変更）。
      *
-     * ジェスチャ（v2.4.1 までの状態遷移をそのまま移植）:
-     * - ドラッグで onDragStart → onDrag（raw座標の差分）→ onDragEnd
+     * ジェスチャ:
+     * - ドラッグで onDragStart → onDrag（raw座標の差分、端数持ち越しつき）→ onDragEnd
      * - 2本指ピンチで onPinchSize（ライブ、焦点座標付き）→ onPinchEnd（確定）。
      *   ピンチ中はドラッグ・長押し・タップを全て抑止
      * - 移動なしの短いタップは onTap を即時には呼ばず、ダブルタップ判定窓
      *   （DOUBLE_TAP_MS = 300ms）だけ遅延させて発火する（v2.4.1。本人の提案で
      *   v2.4 の即時発火から変更。単タップの起動が約300ms遅れるのがトレードオフ）
-     * - 判定窓内に2回目のタップが来たら、保留中の onTap はキャンセルされ
-     *   onDoubleTap が発火する。2回目のジェスチャがドラッグ／長押し／ピンチに
-     *   化けた場合も、保留は次の ACTION_DOWN で取り消されるため、1回目のタップが
-     *   残って誤発することはない
+     * - 判定窓内に2回目のタップが来たら、保留中の onTap はキャンセルされる。
+     *   2回目のジェスチャがドラッグ／長押し／ピンチに化けた場合も、保留は
+     *   次の ACTION_DOWN で取り消されるため、1回目のタップが残って誤発する
+     *   ことはない
      * - 550ms 移動なしで押し続けると長押し到達を記録し、実行は指が離れた
      *   瞬間（ACTION_UP）に行う（v3.5 で遅延化。ドラッグへ移行した場合は
      *   ドラッグが優先される）。2本目が触れた時点でキャンセル
      * - ダブルタップは onDoubleTap が発火する（v3.5.2 でサイズの最小化/
-     *   復帰トグルに割当変更。旧・定型文パネルと、v3.5〜v3.5.1 の
-     *   ダブルタップ後スライドのリサイズは v3.5.2 で廃止した。仕様書 §36）
+     *   復帰トグルに割当変更。旧・定型文パネルは v3.5.2 で機能ごと削除した。
+     *   仕様書 §36）
      * - 押下/解放で onPressDown / onPressUp（潰れアニメーション用）
      * - v2.3 のピクセルハロー（小サイズ時に周囲12dpをサンプリングする当たり判定の
      *   緩和）は、判定矩形方式に置き換わったため廃止した。
+     *
+     * v3.5.5 の変更（gesture_review_20261115.md の設計）:
+     * - 状態は単一 enum（GestureState）に集約し、並行ブール群を廃止した。
+     *   遷移と後片付けは transitionTo / resetGesture に一元化する。
+     * - ScaleGestureDetector へは ACTION_DOWN を含む全イベントを無条件に
+     *   転送する（旧実装は転送条件の都合で DOWN が届かず、ピンチの入口が
+     *   壊れていた）。あわせて setQuickScaleEnabled(false) でクイック
+     *   スケールを無効化する（既定 ON のままだとダブルタップ＋スライドが
+     *   検出器側のスケール処理と競合する）。
+     * - ダブルタップ後の縦スライドによるリサイズを復活させた（v3.5.2 で
+     *   最小化トグル化に巻き込まれて廃止されていたもの。本人の再要望）。
+     *   2回目の ACTION_DOWN で RESIZE_ARMED に入り、決定 slop（24dp）を
+     *   初めて超えた瞬間に縦優位なら RESIZING、横優位ならドラッグへ
+     *   一回だけ決める（ラッチ。取消経路は作らない）。サイズは DOWN 地点
+     *   からの累積 dy のみの絶対写像（上＝拡大／下＝縮小、dx は使わない）。
+     *   モード未確定のまま離せば従来の最小化トグル（onDoubleTap）。
+     *   リサイズで離した場合は確定のみで、離しモーションは再生しない。
+     *
+     * v3.5.9 の変更:
+     * - 隅フリック用に、ドラッグ中の速度サンプル（リングバッファ）を記録し、
+     *   ACTION_UP の DRAGGING 分岐で onDragEnd の直前に onDragReleaseVelocity
+     *   を発火するよう追加した。状態機械の遷移・既存コールバックの順序には
+     *   一切手を入れていない（速度の受け渡しは追加のみ）。ACTION_CANCEL や
+     *   ピンチ移行では速度を発火しない。
      */
     inner class MascotTouchView(context: Context) : View(context) {
         var onTap: (() -> Unit)? = null
@@ -3213,11 +4917,23 @@ class MascotService : Service() {
         var onDragStart: (() -> Unit)? = null
         var onDrag: ((dx: Int, dy: Int) -> Unit)? = null
         var onDragEnd: (() -> Unit)? = null
+        /**
+         * v3.5.9: ドラッグを ACTION_UP で離した瞬間のリリース速度（px/s、
+         * 画面座標で右・下が正）。ACTION_UP の DRAGGING 分岐で、onDragEnd の
+         * 直前に呼ばれる（隅フリック判定用）。速度が算出できない場合
+         * （サンプル不足・停止後のリリース等）は呼ばれない。ACTION_CANCEL や
+         * ピンチ移行での終了では呼ばれない。
+         */
+        var onDragReleaseVelocity: ((vxPxPerSec: Float, vyPxPerSec: Float) -> Unit)? = null
         var onPressDown: (() -> Unit)? = null
         var onPressUp: (() -> Unit)? = null
         /** ピンチ中のサイズ変更。focusX/focusY はこのビュー（判定矩形）のローカル座標での焦点（2本指の中点）。 */
         var onPinchSize: ((dp: Int, focusX: Float, focusY: Float) -> Unit)? = null
         var onPinchEnd: (() -> Unit)? = null
+        /** v3.5.5: ダブルタップ後の縦スライドによるサイズ変更（ライブ反映、dp）。 */
+        var onSlideResize: ((dp: Int) -> Unit)? = null
+        /** v3.5.5: スライドリサイズの確定（保存）。発火前に currentSizeDp は確定値へ更新済み。 */
+        var onSlideResizeEnd: (() -> Unit)? = null
 
         /** 現在の表示サイズdp。ピンチの拡縮基準としてサービスが保持する。 */
         var currentSizeDp: Int = Prefs.DEFAULT_SIZE_DP
@@ -3227,34 +4943,137 @@ class MascotService : Service() {
         private var downRawY = 0f
         private var lastRawX = 0f
         private var lastRawY = 0f
-        /** このビューで始まったジェスチャを処理中か（旧 downOnOpaque に相当。矩形内は全面当たり）。 */
-        private var gestureActive = false
-        private var dragging = false
+
+        /**
+         * v3.5.5: ジェスチャの排他状態。旧実装は gestureActive / dragging /
+         * pinching / afterPinch 等の並行ブール群で状態を表していたため、
+         * 「ピンチ検出器へ DOWN が転送されない」「クイックスケール既定 ON と
+         * 競合する」「2回目の DOWN の保留取消がドラッグ開始を阻害する」
+         * 「取消フラグの残留でドラッグが固まる」といった組み合わせ不具合が
+         * 成立していた（レビュー §3）。状態は単一 enum に集約し、遷移と
+         * 後片付けは transitionTo / resetGesture に一元化する。
+         * - IDLE: ジェスチャなし
+         * - TOUCHING: 1本指が触れている（タップ/長押し/ドラッグ未確定）
+         * - DRAGGING: ドラッグ中
+         * - RESIZE_ARMED: 2回目の DOWN で武装（ダブルタップ後のスライド待ち）
+         * - RESIZING: 縦スライドでリサイズ中
+         * - PINCHING: 2本指ピンチ中
+         * - SETTLING: ピンチ終了後、指が全部離れるまでの無効化区間
+         * （enum 本体は inner class 内に宣言できないため MascotService 側に置く）
+         */
+        private var state = GestureState.IDLE
         private var longPressFired = false
         private var lastTapUpTime = 0L
 
         /** v2.4.1: 遅延発火待ちの単タップ。ダブルタップ等の後続ジェスチャでキャンセルされる。 */
         private var pendingTapRunnable: Runnable? = null
 
-        private var pinching = false
         private var pinchSizeDp = 0f
 
-        /** ピンチ終了後、指が全部離れるまでタップ/ドラッグ判定を無効化する（誤発防止）。 */
-        private var afterPinch = false
+        /** v3.5.5: 2本目の DOWN 直後の基準スパンpx（ピンチ開始ゲート用）。 */
+        private var spanAtSecondDown = 0f
+
+        /** v3.5.5: スライドリサイズの基準サイズdp（2回目の DOWN 時点の表示サイズ）。 */
+        private var resizeBaseDp = 0
+        /** v3.5.5: スライドリサイズの累積 dy（px、DOWN 地点基準）。 */
+        private var resizeDyTotalPx = 0f
+
+        /** v3.5.5: ドラッグ差分の端数持ち越し（px）。 */
+        private var dragRemX = 0f
+        private var dragRemY = 0f
+
+        /** v3.5.9: 速度サンプルの保持数。100ms 窓＋αで十分な数だけ残す。
+         *  （プロパティ初期化子で使うため、この位置で宣言する） */
+        private val VELOCITY_RING_SIZE = 16
+
+        /** v3.5.9: リリース速度の算出窓（ms）。この時間内の移動だけを速度と
+         *  する（指を止めてから離した場合は速度が残らない）。 */
+        private val VELOCITY_WINDOW_MS = 100L
+
+        /** v3.5.9: 速度算出に必要な最小の時間幅（ms）。これ未満の区間しか
+         *  無い場合はノイズとして速度なしにする。 */
+        private val VELOCITY_MIN_SPAN_MS = 30L
+
+        /**
+         * v3.5.9: リリース速度の算出用サンプル（リングバッファ）。
+         * DOWN と TOUCHING/DRAGGING 中の MOVE で (時刻, rawX, rawY) を記録し、
+         * ACTION_UP の瞬間に直近 VELOCITY_WINDOW_MS の区間だけから速度を出す。
+         * 指を止めてから離した場合は窓内にサンプルが残らず速度なしになる
+         * （隅フリックの誤発防止として意図した挙動）。
+         */
+        private val velTimes = LongArray(VELOCITY_RING_SIZE)
+        private val velXs = FloatArray(VELOCITY_RING_SIZE)
+        private val velYs = FloatArray(VELOCITY_RING_SIZE)
+        private var velHead = 0
+        private var velCount = 0
+
+        private fun clearVelocitySamples() {
+            velHead = 0
+            velCount = 0
+        }
+
+        private fun addVelocitySample(timeMs: Long, x: Float, y: Float) {
+            velTimes[velHead] = timeMs
+            velXs[velHead] = x
+            velYs[velHead] = y
+            velHead = (velHead + 1) % VELOCITY_RING_SIZE
+            if (velCount < VELOCITY_RING_SIZE) velCount++
+        }
+
+        /**
+         * リリース速度（px/s）を返す。窓（VELOCITY_WINDOW_MS）内の最古
+         * サンプルと最新サンプルの差分で計算する。窓内の区間が
+         * VELOCITY_MIN_SPAN_MS 未満しか確保できない場合は null
+         * （速度なし＝フリック判定を行わない）。
+         */
+        private fun computeReleaseVelocity(nowMs: Long): Pair<Float, Float>? {
+            if (velCount < 2) return null
+            val newest = (velHead - 1 + VELOCITY_RING_SIZE) % VELOCITY_RING_SIZE
+            var oldest = newest
+            var steps = 0
+            while (steps < velCount - 1) {
+                val prev = (oldest - 1 + VELOCITY_RING_SIZE) % VELOCITY_RING_SIZE
+                if (velTimes[prev] < nowMs - VELOCITY_WINDOW_MS) break
+                oldest = prev
+                steps++
+            }
+            val dtMs = velTimes[newest] - velTimes[oldest]
+            if (dtMs < VELOCITY_MIN_SPAN_MS) return null
+            val vx = (velXs[newest] - velXs[oldest]) * 1000f / dtMs
+            val vy = (velYs[newest] - velYs[oldest]) * 1000f / dtMs
+            return vx to vy
+        }
 
         private val scaleDetector = ScaleGestureDetector(
             context,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                    if (!gestureActive) return false
-                    pinching = true
-                    pinchSizeDp = currentSizeDp.toFloat()
-                    // ピンチ開始でドラッグ・長押しは取り消す（競合防止）
-                    gestureHandler.removeCallbacks(longPressRunnable)
-                    if (dragging) {
-                        dragging = false
-                        onDragEnd?.invoke()
+                    if (state == GestureState.IDLE || state == GestureState.SETTLING) {
+                        return false
                     }
+                    // v3.5.5: 開始ゲート。2本目の DOWN 直後の微小なスパン変化で
+                    // 誤ってピンチが始まらないよう、基準スパンからの変化が
+                    // SCALE_COMMIT_DP を超えるまで確定しない（レビュー §5.2。
+                    // 返し続ける false は検出器側で再試行される）。
+                    val commitPx = TypedValue.applyDimension(
+                        TypedValue.COMPLEX_UNIT_DIP, SCALE_COMMIT_DP.toFloat(),
+                        resources.displayMetrics
+                    )
+                    if (kotlin.math.abs(detector.currentSpan - spanAtSecondDown) < commitPx) {
+                        return false
+                    }
+                    // ピンチ確定: 進行中だった単指ジェスチャはここで畳む
+                    // （ドラッグ中なら onDragEnd、リサイズ中なら確定を通知）
+                    when (state) {
+                        GestureState.DRAGGING -> onDragEnd?.invoke()
+                        GestureState.RESIZING -> {
+                            currentSizeDp = sizeDpForDy(resizeDyTotalPx)
+                            onSlideResizeEnd?.invoke()
+                        }
+                        else -> Unit
+                    }
+                    pinchSizeDp = currentSizeDp.toFloat()
+                    transitionTo(GestureState.PINCHING)
                     return true
                 }
 
@@ -3275,19 +5094,27 @@ class MascotService : Service() {
                 }
 
                 override fun onScaleEnd(detector: ScaleGestureDetector) {
-                    pinching = false
-                    afterPinch = true
+                    if (state != GestureState.PINCHING) return
+                    // 指が全部離れるまで SETTLING でタップ/ドラッグ判定を無効化する
+                    transitionTo(GestureState.SETTLING)
                     onPinchEnd?.invoke()
                 }
             }
-        )
+        ).apply {
+            // v3.5.5: クイックスケール（ダブルタップ＋スライドの1本指スケール）を
+            // 無効化する。既定 ON のままだと、2回目の DOWN 後に指を滑らせるだけで
+            // 検出器側がピンチ相当の処理を始め、自前の状態機械と競合する
+            // （レビュー §3.2）。スライドリサイズは自前の RESIZING 状態で担う。
+            setQuickScaleEnabled(false)
+        }
 
         private val longPressRunnable = Runnable {
             // v3.5: 長押しの実行は ACTION_UP まで遅延する
             // （drag_issue_investigation.md 修正案2）。ここでは到達を記録
             // するだけにし、その後にドラッグへ移行したら UP 側の分岐順
             // （ピンチ→ドラッグ→長押し）でドラッグが優先される。
-            if (gestureActive && !dragging && !pinching) {
+            // v3.5.5: 状態機械化に伴い、発火条件は「まだ TOUCHING のまま」。
+            if (state == GestureState.TOUCHING) {
                 longPressFired = true
             }
         }
@@ -3298,129 +5125,293 @@ class MascotService : Service() {
             pendingTapRunnable = null
         }
 
+        /**
+         * v3.5.5: 状態遷移の一元管理。状態を抜ける際の後片付け
+         * （長押しタイマーの解除）はここに集約し、遷移先ごとに解除し忘れる
+         * 事故を防ぐ。終了コールバック（onDragEnd 等）の発行は呼び出し側が
+         * 遷移前に行う（順序の制御を呼び出し側に残す）。
+         */
+        private fun transitionTo(next: GestureState) {
+            if (state == next) return
+            if (state == GestureState.TOUCHING) {
+                gestureHandler.removeCallbacks(longPressRunnable)
+            }
+            state = next
+        }
+
+        /**
+         * v3.5.5: ジェスチャ状態の一元リセット（ACTION_UP / ACTION_CANCEL /
+         * ビュー切り離しで共通）。残留フラグで後続ジェスチャが死ぬ事故を
+         * 防ぐため、リセットは必ずこの関数を通す。保留中の単タップと
+         * ダブルタップ判定の履歴（lastTapUpTime）はジェスチャをまたぐ
+         * 情報のため、ここでは触らない（呼び出し側が個別に管理する）。
+         */
+        private fun resetGesture() {
+            gestureHandler.removeCallbacks(longPressRunnable)
+            state = GestureState.IDLE
+            longPressFired = false
+            dragRemX = 0f
+            dragRemY = 0f
+            // v3.5.9: 速度サンプルも一緒に捨てる（ACTION_UP ではリセット前に
+            // 速度を確定させるため、ここで消えても判定には影響しない）
+            clearVelocitySamples()
+        }
+
+        /**
+         * v3.5.5: ドラッグ差分の端数蓄積つき発行。旧実装は MOVE ごとに
+         * Float 差分を toInt() で切り捨てていたため、ゆっくりしたドラッグで
+         * 1px 未満の移動が毎回消え、指に遅れて見える一因だった（Codex 指摘）。
+         * 端数は次回へ持ち越す。
+         */
+        private fun emitDragDelta(dxF: Float, dyF: Float) {
+            dragRemX += dxF
+            dragRemY += dyF
+            val dx = dragRemX.toInt()
+            val dy = dragRemY.toInt()
+            dragRemX -= dx
+            dragRemY -= dy
+            if (dx != 0 || dy != 0) onDrag?.invoke(dx, dy)
+        }
+
+        /**
+         * v3.5.5: スライドリサイズのサイズ写像。DOWN 地点からの累積 dy のみの
+         * 絶対写像で、指を戻せばサイズも戻る（レビュー §5.3）。上へ引く
+         * （dy が負）ほど拡大する。範囲は Prefs の MIN/MAX に合わせる
+         * （レビュー文書の式は上限 400dp だが、Prefs.MAX_SIZE_DP = 320 が
+         * アプリ全体の上限として既に運用されているため、そちらへ統一した）。
+         */
+        private fun sizeDpForDy(dyPx: Float): Int {
+            val dyDp = dyPx / resources.displayMetrics.density
+            val factor = Math.pow(1.5, -dyDp / RESIZE_REF_DP)
+            return (resizeBaseDp * factor)
+                .coerceIn(Prefs.MIN_SIZE_DP.toDouble(), Prefs.MAX_SIZE_DP.toDouble())
+                .toInt()
+        }
+
+        private fun dpToPx(dpVal: Int): Float =
+            TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, dpVal.toFloat(), resources.displayMetrics
+            )
+
         override fun onDetachedFromWindow() {
             // 判定ビューが切り離されたら保留中の単タップも破棄する
             // （退避・抑制・停止の後に遅れてアプリが開く事故の防止）
             cancelPendingTap()
+            resetGesture()
             super.onDetachedFromWindow()
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
-            // ピンチ判定には全イベントを ScaleGestureDetector へ流す
-            if (gestureActive || pinching) {
-                scaleDetector.onTouchEvent(event)
-            }
+            // v3.5.5: ScaleGestureDetector へは ACTION_DOWN を含む全イベントを
+            // 無条件に転送する。旧実装は「ジェスチャ処理中」の条件付き転送で
+            // DOWN が届かず、ピンチの入口自体が壊れていた（レビュー §3.1）。
+            scaleDetector.onTouchEvent(event)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    // 判定矩形（＝このウィンドウ）の内側は全面が当たり
-                    gestureActive = true
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    lastRawX = event.rawX
-                    lastRawY = event.rawY
-                    dragging = false
-                    longPressFired = false
-                    pinching = false
-                    afterPinch = false
+                    // 前ジェスチャの取り残しがあれば先に畳む（防御。通常は
+                    // UP/CANCEL で IDLE に戻っている）
+                    when (state) {
+                        GestureState.DRAGGING -> onDragEnd?.invoke()
+                        GestureState.RESIZING -> {
+                            currentSizeDp = sizeDpForDy(resizeDyTotalPx)
+                            onSlideResizeEnd?.invoke()
+                        }
+                        else -> Unit
+                    }
+                    resetGesture()
                     // v2.4.1: 新しいジェスチャの開始で、前回タップの起動予約は取り消す。
                     // このジェスチャがタップで終わればダブルタップ判定へ進み、
                     // ドラッグ/長押し/ピンチに化ければ「単タップは無かったこと」になる。
                     cancelPendingTap()
-                    gestureHandler.removeCallbacks(longPressRunnable)
-                    gestureHandler.postDelayed(longPressRunnable, LONG_PRESS_MS)
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    lastRawX = event.rawX
+                    lastRawY = event.rawY
+                    // v3.5.9: 速度サンプルの起点（resetGesture で消去済み）
+                    addVelocitySample(event.eventTime, event.rawX, event.rawY)
+                    val now = System.currentTimeMillis()
+                    if (now - lastTapUpTime < DOUBLE_TAP_MS) {
+                        // 2回目の DOWN: ダブルタップ確定は UP まで保留し、
+                        // まずスライドリサイズへ武装する（レビュー §5.1）。
+                        // 長押し予約は入れない（武装中に長押しが割り込むと
+                        // モード決定と競合するため）。
+                        lastTapUpTime = 0L
+                        resizeBaseDp = currentSizeDp
+                        resizeDyTotalPx = 0f
+                        transitionTo(GestureState.RESIZE_ARMED)
+                    } else {
+                        transitionTo(GestureState.TOUCHING)
+                        gestureHandler.postDelayed(longPressRunnable, LONG_PRESS_MS)
+                    }
                     onPressDown?.invoke()
                     return true
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     // 2本目が触れたら長押し判定は取り消す（ピンチへ移行するため）
                     gestureHandler.removeCallbacks(longPressRunnable)
+                    // ピンチ開始ゲートの基準スパン（転送済みのため現在値が取れる）
+                    spanAtSecondDown = scaleDetector.currentSpan
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (!gestureActive) return false
-                    if (afterPinch) {
-                        lastRawX = event.rawX
-                        lastRawY = event.rawY
-                        return true
+                    // v3.5.9: リリース速度の算出用サンプル（ドラッグ確定前後で記録）
+                    if (state == GestureState.TOUCHING ||
+                        state == GestureState.DRAGGING
+                    ) {
+                        addVelocitySample(event.eventTime, event.rawX, event.rawY)
                     }
-                    if (pinching || scaleDetector.isInProgress) {
-                        lastRawX = event.rawX
-                        lastRawY = event.rawY
-                        return true
+                    when (state) {
+                        GestureState.IDLE -> return false
+                        GestureState.PINCHING, GestureState.SETTLING -> {
+                            lastRawX = event.rawX
+                            lastRawY = event.rawY
+                            return true
+                        }
+                        GestureState.TOUCHING -> {
+                            val totalMove = kotlin.math.abs(event.rawX - downRawX) +
+                                kotlin.math.abs(event.rawY - downRawY)
+                            if (totalMove > dpTouchSlop()) {
+                                transitionTo(GestureState.DRAGGING)
+                                onDragStart?.invoke()
+                                dragRemX = 0f
+                                dragRemY = 0f
+                                // 開始までの移動量も含めて一括で適用する
+                                emitDragDelta(
+                                    event.rawX - downRawX,
+                                    event.rawY - downRawY
+                                )
+                            }
+                            lastRawX = event.rawX
+                            lastRawY = event.rawY
+                            return true
+                        }
+                        GestureState.DRAGGING -> {
+                            emitDragDelta(
+                                event.rawX - lastRawX,
+                                event.rawY - lastRawY
+                            )
+                            lastRawX = event.rawX
+                            lastRawY = event.rawY
+                            return true
+                        }
+                        GestureState.RESIZE_ARMED -> {
+                            val totalDxPx = event.rawX - downRawX
+                            val totalDyPx = event.rawY - downRawY
+                            val decidePx = dpToPx(RESIZE_DECIDE_SLOP_DP)
+                            if (maxOf(
+                                    kotlin.math.abs(totalDxPx),
+                                    kotlin.math.abs(totalDyPx)
+                                ) >= decidePx
+                            ) {
+                                // モード決定はこの一回限りのラッチ。再評価や
+                                // 取消の経路は作らない（レビュー §5.1）。
+                                if (kotlin.math.abs(totalDyPx) >=
+                                    kotlin.math.abs(totalDxPx)
+                                ) {
+                                    transitionTo(GestureState.RESIZING)
+                                    resizeDyTotalPx = totalDyPx
+                                    onSlideResize?.invoke(sizeDpForDy(totalDyPx))
+                                } else {
+                                    // 案A: 横優位はドラッグへフォールバックし、
+                                    // 溜まった総移動量を初回デルタとして適用する
+                                    transitionTo(GestureState.DRAGGING)
+                                    onDragStart?.invoke()
+                                    dragRemX = 0f
+                                    dragRemY = 0f
+                                    emitDragDelta(totalDxPx, totalDyPx)
+                                }
+                            }
+                            lastRawX = event.rawX
+                            lastRawY = event.rawY
+                            return true
+                        }
+                        GestureState.RESIZING -> {
+                            // サイズは累積 dy のみで決める（dx は使わない）
+                            resizeDyTotalPx = event.rawY - downRawY
+                            onSlideResize?.invoke(sizeDpForDy(resizeDyTotalPx))
+                            lastRawX = event.rawX
+                            lastRawY = event.rawY
+                            return true
+                        }
                     }
-                    val totalMove = kotlin.math.abs(event.rawX - downRawX) +
-                        kotlin.math.abs(event.rawY - downRawY)
-                    if (!dragging && totalMove > dpTouchSlop()) {
-                        dragging = true
-                        gestureHandler.removeCallbacks(longPressRunnable)
-                        onDragStart?.invoke()
-                    }
-                    if (dragging) {
-                        val dx = (event.rawX - lastRawX).toInt()
-                        val dy = (event.rawY - lastRawY).toInt()
-                        if (dx != 0 || dy != 0) onDrag?.invoke(dx, dy)
-                    }
-                    lastRawX = event.rawX
-                    lastRawY = event.rawY
-                    return true
                 }
                 MotionEvent.ACTION_UP -> {
-                    gestureHandler.removeCallbacks(longPressRunnable)
-                    val wasDragging = dragging
+                    val finishedState = state
                     val wasLongPress = longPressFired
-                    val wasPinching = pinching || afterPinch
-                    dragging = false
-                    longPressFired = false
-                    pinching = false
-                    afterPinch = false
-                    val wasActive = gestureActive
-                    gestureActive = false
-                    if (!wasActive) return false
-                    onPressUp?.invoke()
-                    if (wasPinching) return true
-                    if (wasDragging) {
-                        onDragEnd?.invoke()
-                        return true
-                    }
-                    if (wasLongPress) {
-                        // v3.5: 遅延していた長押しをここで実行する
-                        onLongPress?.invoke()
-                        return true
-                    }
-                    val now = System.currentTimeMillis()
-                    if (now - lastTapUpTime < DOUBLE_TAP_MS) {
-                        // ダブルタップ確定。保留中の単タップ（アプリ起動）は取り消す。
-                        cancelPendingTap()
-                        lastTapUpTime = 0L
-                        onDoubleTap?.invoke()
+                    // v3.5.9: ドラッグ終了時は、状態リセット（サンプル消去）の
+                    // 前に UP 地点を最終サンプルとして速度を確定させる
+                    val releaseVelocity = if (finishedState == GestureState.DRAGGING) {
+                        addVelocitySample(event.eventTime, event.rawX, event.rawY)
+                        computeReleaseVelocity(event.eventTime)
                     } else {
-                        lastTapUpTime = now
-                        // v2.4.1: 単タップは即時発火せず、ダブルタップ判定窓ぶん遅延させる。
-                        // 窓内に2回目のタップが来れば（次の ACTION_DOWN で）キャンセルされ
-                        // ダブルタップになり、来なければ窓の経過後に onTap が発火する。
-                        cancelPendingTap()
-                        val pending = Runnable {
-                            pendingTapRunnable = null
-                            onTap?.invoke()
-                        }
-                        pendingTapRunnable = pending
-                        gestureHandler.postDelayed(pending, DOUBLE_TAP_MS)
+                        null
                     }
-                    return true
+                    resetGesture()
+                    if (finishedState == GestureState.IDLE) return false
+                    onPressUp?.invoke()
+                    when (finishedState) {
+                        GestureState.PINCHING, GestureState.SETTLING -> return true
+                        GestureState.DRAGGING -> {
+                            // v3.5.9: 速度は onDragEnd の直前に渡す（サービス側で
+                            // ドラッグ終了処理の完了後に隅フリックを判定する）
+                            if (releaseVelocity != null) {
+                                onDragReleaseVelocity?.invoke(
+                                    releaseVelocity.first, releaseVelocity.second
+                                )
+                            }
+                            onDragEnd?.invoke()
+                            return true
+                        }
+                        GestureState.RESIZING -> {
+                            // リサイズ確定。この経路ではドラッグを開始して
+                            // いないため onDragEnd は呼ばず、離しモーションも
+                            // 再生しない（レビュー §5.3）。
+                            currentSizeDp = sizeDpForDy(resizeDyTotalPx)
+                            onSlideResizeEnd?.invoke()
+                            return true
+                        }
+                        GestureState.RESIZE_ARMED -> {
+                            // モード未確定のまま離した = 従来のダブルタップ
+                            // （最小化/復帰トグル）を維持する
+                            onDoubleTap?.invoke()
+                            return true
+                        }
+                        GestureState.TOUCHING -> {
+                            if (wasLongPress) {
+                                // v3.5: 遅延していた長押しをここで実行する
+                                onLongPress?.invoke()
+                                return true
+                            }
+                            lastTapUpTime = System.currentTimeMillis()
+                            // v2.4.1: 単タップは即時発火せず、ダブルタップ判定窓ぶん遅延させる。
+                            // 窓内に2回目のタップが来れば（次の ACTION_DOWN で）キャンセルされ
+                            // ダブルタップになり、来なければ窓の経過後に onTap が発火する。
+                            cancelPendingTap()
+                            val pending = Runnable {
+                                pendingTapRunnable = null
+                                onTap?.invoke()
+                            }
+                            pendingTapRunnable = pending
+                            gestureHandler.postDelayed(pending, DOUBLE_TAP_MS)
+                            return true
+                        }
+                        GestureState.IDLE -> return false // 到達しない（上で処理済み）
+                    }
                 }
                 MotionEvent.ACTION_CANCEL -> {
+                    val activeState = state
                     cancelPendingTap()
-                    gestureHandler.removeCallbacks(longPressRunnable)
-                    if (dragging) onDragEnd?.invoke()
-                    dragging = false
-                    longPressFired = false
-                    pinching = false
-                    afterPinch = false
-                    gestureActive = false
+                    if (activeState == GestureState.DRAGGING) onDragEnd?.invoke()
+                    if (activeState == GestureState.RESIZING) {
+                        // キャンセルでもサイズは表示中の値で確定させる
+                        currentSizeDp = sizeDpForDy(resizeDyTotalPx)
+                        onSlideResizeEnd?.invoke()
+                    }
+                    resetGesture()
                     onPressUp?.invoke()
                     return true
                 }
-                else -> return gestureActive
+                else -> return state != GestureState.IDLE
             }
         }
 
@@ -3436,14 +5427,33 @@ class MascotService : Service() {
 
         /** v2.3: ピンチ感度の指数ブースト（1.0で等倍）。 */
         private val PINCH_SENSITIVITY = 1.5
+
+        /** v3.5.5: ダブルタップ後のモード決定 slop（dp）。これを初めて超えた
+         *  瞬間にリサイズかドラッグかを一回だけ決める（ラッチ）。 */
+        private val RESIZE_DECIDE_SLOP_DP = 24
+
+        /** v3.5.5: スライドリサイズの感度基準（dp）。この距離のスライドで
+         *  サイズが 1.5 倍（上方向）/ 1.5 分の1（下方向）になる。 */
+        private val RESIZE_REF_DP = 240.0
+
+        /** v3.5.5: ピンチ開始ゲート（dp）。2本目の DOWN からスパンがこれだけ
+         *  変化するまでピンチを確定しない。 */
+        private val SCALE_COMMIT_DP = 12
     }
 
     companion object {
         const val ACTION_SHOW_SPEECH = "jp.hiromu.myuchan.mascot.SHOW_SPEECH"
         const val ACTION_NOTIFICATION_REMOVED = "jp.hiromu.myuchan.mascot.NOTIFICATION_REMOVED"
+        // v3.6.4: 削除された通知の種別ごとの解除シグナル（仕様書 §48）。
+        // 従来の ACTION_NOTIFICATION_REMOVED（両状態の一括解除）は、
+        // SpeechListener 側で分類できない削除のフォールバック専用になった。
+        const val ACTION_WORKING_REMOVED = "jp.hiromu.myuchan.mascot.WORKING_REMOVED"
+        const val ACTION_BROWSER_REMOVED = "jp.hiromu.myuchan.mascot.BROWSER_REMOVED"
         const val ACTION_WORKING_ALIVE = "jp.hiromu.myuchan.mascot.WORKING_ALIVE"
         const val ACTION_BROWSER_ALIVE = "jp.hiromu.myuchan.mascot.BROWSER_ALIVE"
         const val ACTION_UPDATE_SIZE = "jp.hiromu.myuchan.mascot.UPDATE_SIZE"
+        const val ACTION_REFRESH_TOP_FADE = "jp.hiromu.myuchan.mascot.REFRESH_TOP_FADE"
+        const val ACTION_REFRESH_AVOIDANCE = "jp.hiromu.myuchan.mascot.REFRESH_AVOIDANCE"
         const val ACTION_HIDE = "jp.hiromu.myuchan.mascot.HIDE"
         const val ACTION_SHOW = "jp.hiromu.myuchan.mascot.SHOW"
         const val ACTION_TOGGLE = "jp.hiromu.myuchan.mascot.TOGGLE"
@@ -3461,7 +5471,14 @@ class MascotService : Service() {
         private const val RC_HIDE = 11
         private const val RC_STOP = 12
         private const val RC_OPEN_SETTINGS = 13
-        private const val SPEECH_DURATION_MS = 12_000L
+
+        /**
+         * v3.5.7: 吹き出しの標準表示時間を 12 秒 → 約5秒へ短縮した（本人の
+         * 要望: 長文の吹き出しが画面に残り続けて本文が読めないため）。
+         * アクセシビリティが有効な場合は speechDurationMs が従来どおり
+         * 延長する（v2.3 の考え方を維持）。
+         */
+        private const val SPEECH_DURATION_MS = 5_000L
 
         /** v2.3: 本体の出現・消滅フェード時間（速めにキビキビと）。 */
         private const val FADE_IN_MS = 180L
@@ -3512,11 +5529,52 @@ class MascotService : Service() {
         /** v2.2: 吹き出しの論理幅dp（テキスト最大幅300dp＋余白込みの上限）。 */
         private const val BUBBLE_MAX_WIDTH_DP = 332
 
+        /**
+         * v3.7.1: 吹き出しの最低幅dp（仕様書 §54、Codex先生の第8弾
+         * レビューの推奨初期値）。候補側の空き幅がこれ未満なら、その
+         * 側には吹き出しを置かない（読めない帯状表示の禁止）。
+         */
+        private const val BUBBLE_MIN_READABLE_WIDTH_DP = 120
+
         /** v2.6: 吹き出しと本体の間隔dp（同窓化後も v2.2 以来の 6dp を維持）。 */
         private const val BUBBLE_GAP_DP = 6
 
-        /** v2.3: 吹き出し本文の最大行数。名前行を廃した分、v2.2までの5行から8行へ拡大。 */
-        private const val BUBBLE_MAX_LINES = 8
+        /**
+         * v2.3: 吹き出し本文の最大行数。名前行を廃した分、v2.2までの5行から8行へ拡大。
+         * v3.5.7: 長文の吹き出しが本文を覆い続ける問題への対策として3行へ
+         * 縮小し、実際の行数は layoutAuxiliaryWindows が配置先の空きに
+         * 合わせて 3→2→1 と適応させる（fit-aware 測定）。入りきらない分は
+         * 省略記号で切り、全文はチャット側で読める。
+         */
+        private const val BUBBLE_MAX_LINES = 3
+
+        /** v3.5.7: 小窓の安全領域マージンdp（システムバー・カットアウトを除いた領域へさらに取る余白）。 */
+        private const val AUX_SAFE_MARGIN_DP = 8
+
+        /**
+         * v3.6.3: 小窓の非交差検証用矩形（visualRect）を描画矩形から
+         * 外側へ広げる余白dp。alpha 閾値（>10）未満の縁ピクセルや
+         * 座標の丸め誤差を吸収するためのもので、BUBBLE_GAP_DP（6dp）
+         * より小さく保ち、候補の生成位置（visual ＋ gap）には影響
+         * させない。
+         */
+        private const val AUX_VISUAL_MARGIN_DP = 4
+
+        /**
+         * v3.6.8: 配置方向のヒステリシスの不感帯dp（安全領域の中心から
+         * ±この幅）。現在の配置方向を保持し、反対側のしきい値を越えた
+         * ら切り替える（Codex先生の第6弾レビューの推奨値。テストで
+         * 調整可）。
+         */
+        private const val AUX_HYSTERESIS_DP = 24
+
+        /**
+         * v3.6.4: 復帰後の再配置要求で、pre-draw が配送されない環境向けの
+         * 保険実行までの遅延ms（仕様書 §48）。出現トランジションの
+         * フォールバック（FADE_IN_MS + 150）と同じ考え方で、通常は
+         * pre-draw 側が先に実行し、保険は実行済み世代として無効化される。
+         */
+        private const val AUX_RELAYOUT_FALLBACK_MS = 400L
 
         /**
          * v3.0: ブラウザアクション文の小窓の最大幅dp。
@@ -3524,6 +5582,71 @@ class MascotService : Service() {
          * 折り返すようにした（行数は ensureBrowserTextView の maxLines=3）。
          */
         private const val BROWSER_TEXT_MAX_WIDTH_DP = 176
+
+        /**
+         * v3.5.7: 素材ごとの不透明外接矩形（alpha>10 の全フレーム和集合、
+         * キャンバス 780x779 に対する正規化座標 [left, top, right, bottom]）。
+         * mascotVisualBoundsOnScreen が小窓のアンカー（実描画矩形）を
+         * 求めるのに使う。実測は v357_work/compute_bounds.py
+         * （元素材のアルファはフリンジ除去で不変のため、新規7素材は
+         * .pre_fringe から実測）。表に無い素材は表示枠全体へフォールバック。
+         * v3.5.8: 新規2素材（anim_browser_read / anim_browser_swipe）は
+         * ブロブ修復でアルファが変わるため、最終素材（blobfix）から実測した
+         * （v358_work/compute_bounds_v358.py）。差し替えた5素材も同じ実測で
+         * 従来値と完全一致を確認済み（ブロブは輪郭内部のため矩形は不変）。
+         */
+        private val VISUAL_BOUNDS: Map<Int, FloatArray> = mapOf(
+            R.drawable.anim_browser_read to floatArrayOf(0.1936f, 0.0231f, 0.9397f, 0.9807f),
+            R.drawable.anim_browser_scroll to floatArrayOf(0.2244f, 0.0128f, 0.9026f, 0.8986f),
+            R.drawable.anim_browser_swipe to floatArrayOf(0.1590f, 0.0244f, 0.9038f, 0.9615f),
+            R.drawable.anim_browser_tap to floatArrayOf(0.2077f, 0.0167f, 0.9038f, 0.9525f),
+            R.drawable.anim_browser_typing to floatArrayOf(0.1385f, 0.0257f, 0.7987f, 0.9063f),
+            R.drawable.anim_browser_wait to floatArrayOf(0.0821f, 0.0231f, 0.9500f, 0.9178f),
+            R.drawable.anim_browser_wait2 to floatArrayOf(0.1859f, 0.0282f, 0.9577f, 0.9294f),
+            R.drawable.anim_cat_battery to floatArrayOf(0.0872f, 0.0270f, 0.8026f, 0.9012f),
+            R.drawable.anim_cat_browser to floatArrayOf(0.2013f, 0.0128f, 0.9231f, 0.9756f),
+            R.drawable.anim_cat_cheer to floatArrayOf(0.1551f, 0.0128f, 0.8538f, 0.8986f),
+            R.drawable.anim_cat_delivery to floatArrayOf(0.0026f, 0.0218f, 0.8064f, 0.8986f),
+            R.drawable.anim_cat_departure to floatArrayOf(0.0833f, 0.0282f, 0.8679f, 0.8960f),
+            R.drawable.anim_cat_mail to floatArrayOf(0.0679f, 0.0244f, 0.8756f, 0.8999f),
+            R.drawable.anim_cat_news to floatArrayOf(0.0436f, 0.0282f, 0.8397f, 0.8986f),
+            R.drawable.anim_cat_spot to floatArrayOf(0.1179f, 0.0295f, 0.9308f, 0.9230f),
+            R.drawable.anim_cat_transfer to floatArrayOf(0.1333f, 0.0282f, 0.8628f, 0.9012f),
+            R.drawable.anim_cat_trivia to floatArrayOf(0.0397f, 0.0231f, 0.9372f, 0.8999f),
+            R.drawable.anim_cat_visit to floatArrayOf(0.1167f, 0.0282f, 0.9654f, 0.9615f),
+            R.drawable.anim_cat_visit2 to floatArrayOf(0.1013f, 0.0218f, 0.9321f, 0.9397f),
+            R.drawable.anim_cat_wake to floatArrayOf(0.0641f, 0.0270f, 0.8346f, 0.9089f),
+            R.drawable.anim_drag_grab to floatArrayOf(0.2141f, 0.0077f, 0.8654f, 0.9795f),
+            R.drawable.anim_drag_move to floatArrayOf(0.1205f, 0.0077f, 0.8795f, 0.9923f),
+            R.drawable.anim_drag_release to floatArrayOf(0.1244f, 0.0013f, 0.9205f, 1.0000f),
+            R.drawable.anim_idle_earalt to floatArrayOf(0.1962f, 0.0244f, 0.7897f, 0.8986f),
+            R.drawable.anim_idle_eartilt to floatArrayOf(0.0833f, 0.0282f, 0.9038f, 0.9435f),
+            R.drawable.anim_idle_look to floatArrayOf(0.1974f, 0.0282f, 0.8090f, 0.9101f),
+            R.drawable.anim_idle_main to floatArrayOf(0.1667f, 0.0257f, 0.9372f, 0.9743f),
+            R.drawable.anim_idle_paw to floatArrayOf(0.2141f, 0.0180f, 0.7936f, 0.8973f),
+            R.drawable.anim_idle_sniff to floatArrayOf(0.1051f, 0.0270f, 0.7962f, 0.8986f),
+            R.drawable.anim_idle_tailsway to floatArrayOf(0.2141f, 0.0282f, 0.9692f, 0.9974f),
+            R.drawable.anim_idle_tailtap to floatArrayOf(0.2256f, 0.0205f, 0.8295f, 0.9448f),
+            R.drawable.anim_idle_yawn to floatArrayOf(0.2346f, 0.0231f, 0.7936f, 0.8999f),
+            R.drawable.anim_msg_normal1 to floatArrayOf(0.1115f, 0.0282f, 0.7923f, 0.8986f),
+            R.drawable.anim_msg_normal2 to floatArrayOf(0.0897f, 0.0270f, 0.8872f, 0.9012f),
+            R.drawable.anim_msg_normal3 to floatArrayOf(0.1397f, 0.0205f, 0.8744f, 0.9089f),
+            R.drawable.anim_msg_normal4 to floatArrayOf(0.0859f, 0.0180f, 0.9244f, 0.8986f),
+            R.drawable.anim_msg_normal5 to floatArrayOf(0.0513f, 0.0257f, 0.7949f, 0.8999f),
+            R.drawable.anim_msg_normal6 to floatArrayOf(0.1859f, 0.0270f, 0.8128f, 0.9178f),
+            R.drawable.anim_msg_normal7 to floatArrayOf(0.1769f, 0.0180f, 0.9487f, 0.9166f),
+            R.drawable.anim_msg_normal8 to floatArrayOf(0.2192f, 0.0141f, 0.7962f, 0.8973f),
+            R.drawable.anim_msg_normal9 to floatArrayOf(0.2026f, 0.0013f, 0.8154f, 0.9114f),
+            R.drawable.anim_work_check to floatArrayOf(0.1346f, 0.0257f, 0.9231f, 0.8973f),
+            R.drawable.anim_work_focus to floatArrayOf(0.0808f, 0.0026f, 0.8346f, 0.9153f),
+            R.drawable.anim_work_main to floatArrayOf(0.0013f, 0.0295f, 0.9872f, 0.9063f),
+            R.drawable.anim_work_patapata to floatArrayOf(0.1641f, 0.0244f, 0.8731f, 0.8999f),
+            R.drawable.anim_work_read to floatArrayOf(0.1269f, 0.0282f, 0.8000f, 0.8973f),
+            R.drawable.anim_work_scan to floatArrayOf(0.1679f, 0.0282f, 0.8051f, 0.8986f),
+            R.drawable.anim_work_tailgaze to floatArrayOf(0.0500f, 0.0270f, 0.9321f, 0.8986f),
+            R.drawable.anim_work_tap to floatArrayOf(0.2244f, 0.0180f, 0.8077f, 0.9114f),
+            R.drawable.anim_work_think to floatArrayOf(0.0872f, 0.0270f, 0.9462f, 0.8986f),
+        )
 
         // ---------- v3.0: アニメーションプール ----------
         private const val POOL_KEY_IDLE = "IDLE"
@@ -3558,24 +5681,44 @@ class MascotService : Service() {
             R.drawable.anim_work_tailgaze
         )
 
-        /** v3.0: 通常メッセージプール（3本）。吹き出し表示中に回す。 */
+        /**
+         * v3.0: 通常メッセージプール（3本）。吹き出し表示中に回す。
+         * v3.5.7: 本人の採用判定（2026-11-16）で新規6本（頷き・首かしげ・
+         * 耳ピク＋キョロキョロ・しっぽ＋顔上げ・前足ちょいちょい・
+         * 小さくホップ）を追加し、9本体制にした。
+         */
         private val MESSAGE_POOL: List<Int> = listOf(
             R.drawable.anim_msg_normal1,
             R.drawable.anim_msg_normal2,
-            R.drawable.anim_msg_normal3
+            R.drawable.anim_msg_normal3,
+            R.drawable.anim_msg_normal4,
+            R.drawable.anim_msg_normal5,
+            R.drawable.anim_msg_normal6,
+            R.drawable.anim_msg_normal7,
+            R.drawable.anim_msg_normal8,
+            R.drawable.anim_msg_normal9
         )
 
         /**
          * v3.5: ブラウザプール（5本）。v3.0〜v3.4 は anim_cat_browser 単独
          * だったが、引き直し r3 をメイン（anim_cat_browser の後継素材）とし、
          * 待機 v1/r2・タップ・スクロールをバリエーションとして追加した。
+         * v3.5.7: 候補 cand2（タイピング）を本人の採用判定（2026-11-16）で
+         * 追加し、6本体制にした。ヘッドホンが2フレーム目以降に出現する
+         * ことと、終盤に約4秒の連続閉眼があることは、承知の上での採用。
+         * v3.5.8: 候補 cand3r（読み進める）・cand4r（前足で払う）を本人の
+         * 採用判定（2026-11-16）で追加し、8本体制にした。両素材とも
+         * フリンジ再検討ステップ2のブロブ修復済み版（blobfix）で同梱する。
          */
         private val BROWSER_POOL: List<Int> = listOf(
             R.drawable.anim_cat_browser,
             R.drawable.anim_browser_wait,
             R.drawable.anim_browser_wait2,
             R.drawable.anim_browser_tap,
-            R.drawable.anim_browser_scroll
+            R.drawable.anim_browser_scroll,
+            R.drawable.anim_browser_typing,
+            R.drawable.anim_browser_read,
+            R.drawable.anim_browser_swipe
         )
 
         /**
@@ -3631,6 +5774,31 @@ class MascotService : Service() {
 
         /** v3.3: バネ更新ループの周期（ms）。 */
         private const val DRAG_TILT_TICK_MS = 16L
+
+        // ---------- v3.5.9: 隅フリック（v3.6.0: 移動式へ作り直し） ----------
+        /** 隅フリックの最低リリース速度（dp/s）。これ未満は通常のドラッグ
+         *  終了として扱う（誤発防止の主条件）。 */
+        private const val FLICK_MIN_SPEED_DP_PER_SEC = 500f
+
+        /** 速度方向の許容下限（隅への対角方向との cos）。0.5 = 対角から
+         *  60°以内なら「隅へ向かっている」とみなす。 */
+        private const val FLICK_DIRECTION_MIN_COS = 0.5f
+
+        /** v3.6.0: フリックした隅へ到達するまでのスライド時間（ms）。 */
+        private const val FLICK_SLIDE_DURATION_MS = 180L
+
+        // ---------- v3.6.1: 上部滞在時の半透明化（仕様書 §45） ----------
+        /** 上部ゾーンの範囲（実画面の高さに対する割合）。実描画矩形の
+         *  上端がこの範囲内にある間を「上部に滞在している」とみなす。
+         *  隅フリックで上隅へ移動した直後の位置（上端マージン 24dp）は
+         *  十分にこの範囲へ入る。 */
+        private const val TOP_FADE_ZONE_FRACTION = 0.25f
+
+        /** 上部滞在・アイドル時の本体アルファ（半透明）。 */
+        private const val TOP_FADE_ALPHA = 0.5f
+
+        /** 半透明化／復帰の遷移時間（ms）。状態切替フェードと同程度。 */
+        private const val TOP_FADE_DURATION_MS = 250L
 
         // ---------- v3.0: 文頭タグ ----------
         /**
@@ -3717,13 +5885,33 @@ class MascotService : Service() {
          *   ブラウザ操作の文型に一致する場合）。
          * 長い本文に「ブラウザ」が含まれるだけの通常メッセージは、どちら
          * にも一致しないためブラウザ扱いしない。
+         * v3.6.5: 英語のブラウザカードへの対応を追加した（仕様書 §49）。
+         * 対象アプリのブラウザカードは英語で届くことがあり（タイトル
+         * 「Browser」、本文「Navigating to …」）、従来の「ブラウザ」の語を
+         * 必須とする判定では通常メッセージに落ちていた。追加したのは:
+         * - タイトルに「Browser」を含む場合（日本語側と対称）。リスナーは
+         *   設定で選ばれた対象アプリの通知だけをここへ渡す（SpeechListener
+         *   の packageName 照合）ため、タイトル判定の対象は対象アプリの
+         *   通知に限られ、日本語側と前提・粒度は同じである。
+         * - 本文が短文（STATUS_TEXT_MAX_CHARS 字以内）で、英語のブラウザ
+         *   アクション文の文型（BROWSER_BODY_PATTERNS_EN）に全文一致する
+         *   場合。タイトルが「Muse」等でアクション文だけのカードも拾う。
+         * 日本語側の判定順序・条件は従来どおりで、英語文型は「ブラウザ」
+         * を含まない本文に対してだけ追加で評価する。長文の通常メッセージ
+         * は長さ制限で従来どおり対象外になる。
          */
         fun isBrowserNotification(title: String, body: String): Boolean {
             if (title.contains("ブラウザ")) return true
+            // v3.6.5: 英語カードのタイトル（例: "Browser"）。日本語側と対称。
+            if (title.contains("Browser")) return true
             val text = body.replace('\n', ' ').trim()
-            if (text.isEmpty() || !text.contains("ブラウザ")) return false
+            if (text.isEmpty()) return false
             if (text.length > STATUS_TEXT_MAX_CHARS) return false
-            return isStatusText(text) || BROWSER_BODY_PATTERNS.any { it.matches(text) }
+            if (text.contains("ブラウザ")) {
+                return isStatusText(text) || BROWSER_BODY_PATTERNS.any { it.matches(text) }
+            }
+            // v3.6.5: 英語のアクション文・状態文（短文＋文型の全文一致のみ）
+            return BROWSER_BODY_PATTERNS_EN.any { it.matches(text) }
         }
 
         /** v3.5: ブラウザカード本文の文型（短い状態文だけを対象にする）。 */
@@ -3732,6 +5920,22 @@ class MascotService : Service() {
             Regex(""".{0,24}ブラウザ.{0,16}(操作しています|操作中|開いています|実行しています|実行中)[。…]*"""),
             // 「ブラウザで〜を開く」のようなアクション文そのものが短文で来た場合
             Regex("""ブラウザで.{1,20}(開く|開いています|表示しています)[。…]*""")
+        )
+
+        /**
+         * v3.6.5: 英語ブラウザカード本文の文型（短い状態文だけを対象にする）。
+         * 呼び出し側（isBrowserNotification）で STATUS_TEXT_MAX_CHARS 字以内
+         * に絞ってから全文一致で評価する。実カードのアクション文は
+         * 「Navigating to museinvite.site」のような「動詞（句）＋対象」の
+         * 短文で、完了時の要約文は「Browser …」で始まる短文になる。
+         * 動詞単体だけの文（例: "Loading"）は従来どおりステータス判定
+         * （STATUS_TEXT_PATTERNS）側に残すため、ここでは後続の対象を必須にする。
+         */
+        private val BROWSER_BODY_PATTERNS_EN: List<Regex> = listOf(
+            // 「Navigating to example.com」のような英語のアクション文
+            Regex("""(?i)(navigating to|opening|loading|waiting for|clicking|typing|scrolling|searching|reading|pressing|selecting|submitting|visiting)\s+.{1,40}"""),
+            // 「Browser completed ...」のような、Browser で始まる短い状態・要約文
+            Regex("""(?i)browser\s+.{1,40}""")
         )
 
         /** v3.0: ブラウザカードのアクション文（キャラの下に表示する文）。本文優先。 */
@@ -3887,6 +6091,50 @@ class MascotService : Service() {
             }
         }
 
+        /** v3.6.1: 設定画面で「上部の半透明化」トグルが変わったことを伝える。 */
+        fun notifyTopFadeChanged(context: Context) {
+            if (!isRunning) return
+            val intent = Intent(context, MascotService::class.java).apply {
+                action = ACTION_REFRESH_TOP_FADE
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        /** v3.7.0: 設定画面で「画面のボタン等を避ける」トグルが変わったことを伝える。 */
+        fun notifyAvoidanceChanged(context: Context) {
+            if (!isRunning) return
+            val intent = Intent(context, MascotService::class.java).apply {
+                action = ACTION_REFRESH_AVOIDANCE
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        /**
+         * v3.7.0: ユーザー補助サービス（ScreenAvoidanceService）が
+         * システム設定で有効化されているか（設定画面の状態表示用）。
+         * Settings.Secure の有効サービス一覧に自コンポーネントが
+         * 含まれているかで判定する。
+         */
+        fun isAvoidanceServiceEnabled(context: Context): Boolean {
+            return try {
+                val flat = android.provider.Settings.Secure.getString(
+                    context.contentResolver,
+                    android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ) ?: return false
+                val expected = "${context.packageName}/" +
+                    ScreenAvoidanceService::class.java.name
+                flat.split(':').any { it.equals(expected, ignoreCase = true) }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
         /**
          * 通知テキストを吹き出し表示のためにサービスへ渡す。
          * ★v2.1: 常駐が無効（完全停止中）の場合はサービスを起動しない（勝手な復活の防止）。
@@ -3915,6 +6163,36 @@ class MascotService : Service() {
             if (!isRunning) return
             val intent = Intent(context, MascotService::class.java).apply {
                 action = ACTION_NOTIFICATION_REMOVED
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        /**
+         * v3.6.4: ステータス通知が消え、他のステータス通知も残っていない
+         * ことを伝える（作業中状態だけの解除用。種別ごとの独立解除）。
+         */
+        fun notifyWorkingRemoved(context: Context) {
+            if (!isRunning) return
+            val intent = Intent(context, MascotService::class.java).apply {
+                action = ACTION_WORKING_REMOVED
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        /**
+         * v3.6.4: ブラウザカードが消え、他のブラウザカードも残っていない
+         * ことを伝える（ブラウザ状態だけの解除用。種別ごとの独立解除）。
+         */
+        fun notifyBrowserRemoved(context: Context) {
+            if (!isRunning) return
+            val intent = Intent(context, MascotService::class.java).apply {
+                action = ACTION_BROWSER_REMOVED
             }
             try {
                 context.startService(intent)

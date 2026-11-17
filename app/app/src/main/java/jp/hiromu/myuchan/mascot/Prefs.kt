@@ -17,6 +17,12 @@ import android.content.Context
  * v3.5.2: 定型メッセージ候補と自動送信トグルを削除した（機能自体の削除に
  * 伴うもの。保存値 quick_messages_json / auto_send_enabled は未使用になる
  * だけで害はない）。ダブルタップのサイズ最小化状態（size_minimized）を追加。
+ * v3.5.9: 隅フリック（有効/無効と隅ごとの割り当て動作）を追加した。
+ * v3.6.0: 隅フリックを移動式（フリック方向の隅へ移動）へ作り直し、隅ごとの
+ * 割り当て動作を廃止した（保存値 corner_flick_action_* は未使用になる
+ * だけで害はない）。
+ * v3.6.1: 上部滞在時の半透明化（top_fade_enabled）を追加した。
+ * v3.7.0: 画面コンテンツ自動回避（screen_avoidance_enabled）を追加した。
  */
 object Prefs {
     private const val FILE = "settings"
@@ -29,6 +35,9 @@ object Prefs {
     private const val KEY_AUTO_DISMISS_ENABLED = "auto_dismiss_enabled"
     private const val KEY_SIZE_MINIMIZED = "size_minimized"
     private const val KEY_HOME_CORNER = "home_corner"
+    private const val KEY_CORNER_FLICK_ENABLED = "corner_flick_enabled"
+    private const val KEY_TOP_FADE_ENABLED = "top_fade_enabled"
+    private const val KEY_SCREEN_AVOIDANCE_ENABLED = "screen_avoidance_enabled"
 
     /** v3.5: 表示コーナー（ホームコーナー）の値。初回配置と「位置を戻す」の行き先。 */
     const val CORNER_BOTTOM_RIGHT = 0
@@ -151,6 +160,51 @@ object Prefs {
         CORNER_TOP_LEFT -> "左上"
         else -> "右下"
     }
+
+    /**
+     * v3.5.9: 隅フリックの有効/無効。初期値は有効。無効の間はドラッグ終了時の
+     * 隅フリック判定そのものを行わない。
+     */
+    fun isCornerFlickEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_CORNER_FLICK_ENABLED, true)
+
+    fun setCornerFlickEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_CORNER_FLICK_ENABLED, enabled).apply()
+    }
+
+    /**
+     * v3.6.1: 上部滞在時の半透明化の有効/無効。有効な間、マスコットが
+     * 画面上部にアイドル状態で滞在していると本体が半透明になり、下の
+     * ウィジェットや文字が読めるようになる（仕様書 §45）。
+     * v3.6.2: 初期値を無効（OFF）へ変更した（本人の決定。半透明化は
+     * 「マスコットが文字に被る」という誤読ベースの対策だったため）。
+     * 既存インストールの保存済み設定値は移行しない（デフォルト変更のみ
+     * で、保存値がある端末では従来どおり保存値が使われる）。
+     */
+    fun isTopFadeEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_TOP_FADE_ENABLED, false)
+
+    fun setTopFadeEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_TOP_FADE_ENABLED, enabled).apply()
+    }
+
+    /**
+     * v3.7.0: 画面コンテンツ自動回避の有効/無効（仕様書 §53）。
+     * 初期値は無効（OFF）。ON のときだけ ScreenAvoidanceService が
+     * 他アプリの操作要素の矩形を検出し、小窓（吹き出し・ステータス）が
+     * それらを避けて配置される。本体は動かさない。実際に効くには、
+     * これとは別にユーザーが Android のユーザー補助設定でサービスを
+     * 有効化する必要がある。OFF の間は v3.6.8 の挙動と完全に同じ。
+     */
+    fun isScreenAvoidanceEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SCREEN_AVOIDANCE_ENABLED, false)
+
+    fun setScreenAvoidanceEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SCREEN_AVOIDANCE_ENABLED, enabled).apply()
+    }
+
+    // v3.6.0: 隅ごとの割り当て動作（cornerFlickAction 等）は移動式への
+    // 作り直しに伴い削除した（上記ヘッダー参照）。
 
     // v2.6: 診断トグルのアクセサは削除した（上記ヘッダー参照）。
 }

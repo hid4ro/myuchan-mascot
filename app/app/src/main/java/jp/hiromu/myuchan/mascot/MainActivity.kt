@@ -45,6 +45,16 @@ class MainActivity : Activity() {
     // --- v2.4: 新機能のトグルとユーザー補助の状態表示 ---
     private lateinit var autoDismissSwitch: Switch
 
+    // --- v3.5.9: 隅フリック（v3.6.0: 移動式へ作り直し、マスタースイッチのみ） ---
+    private lateinit var cornerFlickSwitch: Switch
+
+    // --- v3.6.1: 上部滞在時の半透明化 ---
+    private lateinit var topFadeSwitch: Switch
+
+    // --- v3.7.0: 画面コンテンツ自動回避（仕様書 §53） ---
+    private lateinit var avoidanceSwitch: Switch
+    private lateinit var avoidancePermValue: TextView
+
     /** refreshStatus からのプログラム的な Switch 同期中にリスナーを無効化するガード。 */
     private var syncingSwitches = false
 
@@ -63,7 +73,7 @@ class MainActivity : Activity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "みゅーちゃん常駐 設定 (v3.5.2)"
+            text = "みゅーちゃん常駐 設定 (v3.7.1)"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setTextColor(0xFF1F2430.toInt())
@@ -221,6 +231,90 @@ class MainActivity : Activity() {
         toggleTitle = togRow.title
         displayCard.addView(togRow.root)
 
+        // v3.6.0: 隅フリック。ドラッグ中に画面の隅へ素早くフリックすると、
+        // その隅へマスコットが移動する。v3.5.9 の「隅ごとに割り当てた動作」
+        // 方式は本人の意図と違ったため廃止し、隅ごとの設定行も無くした。
+        // ゆっくり置いただけでは発動しない。
+        val flickCard = settingsCard("隅フリック")
+        root.addView(flickCard)
+        cornerFlickSwitch = addSwitchRow(
+        flickCard,
+        "隅フリックを使う",
+        "ドラッグ中に画面の隅へ素早くフリックすると、その隅へ移動します",
+        Prefs.isCornerFlickEnabled(this)
+    ) { checked ->
+            Prefs.setCornerFlickEnabled(this, checked)
+        }
+        flickCard.addView(TextView(this).apply {
+            text = "ゆっくりドラッグして隅に置いただけでは発動しません。速さが足りない場合や、隅へ向かっていない場合は通常のドラッグとして扱います。"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(0xFF5A6070.toInt())
+            setPadding(0, dp(8), 0, dp(4))
+        })
+
+        // v3.6.1: 上部滞在時の半透明化。画面上部（天井）に居座るとホーム
+        // 画面のウィジェットや文字に被って読みにくい、という本人の実機
+        // 指摘への対策。触っている間・吹き出しやステータス表示中は
+        // 不透明に戻る。
+        val topFadeCard = settingsCard("上部の半透明化")
+        root.addView(topFadeCard)
+        topFadeSwitch = addSwitchRow(
+        topFadeCard,
+        "上部では半透明にする",
+        "画面の上部にいるときは本体を半透明にして、下の文字を読めるようにします",
+        Prefs.isTopFadeEnabled(this)
+    ) { checked ->
+            Prefs.setTopFadeEnabled(this, checked)
+            MascotService.notifyTopFadeChanged(this)
+        }
+        topFadeCard.addView(TextView(this).apply {
+            text = "ドラッグ・フリック・ピンチ等の操作中と、吹き出しやブラウザ操作のステータスが出ている間は、不透明に戻ります。"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(0xFF5A6070.toInt())
+            setPadding(0, dp(8), 0, dp(4))
+        })
+
+        // v3.7.0: 画面コンテンツ自動回避（仕様書 §53）。ユーザー補助
+        // サービスが他アプリのボタン・入力欄の位置だけを読み、吹き出しと
+        // ステータス表示がそれらに重ならないよう逃がす（本体は動かない）。
+        // アプリ内トグル（初期値 OFF）と、ユーザー補助設定での有効化の
+        // 両方が必要。有効化の導線として設定画面を開く行を用意する。
+        val avoidanceCard = settingsCard("画面のボタン等を避ける")
+        root.addView(avoidanceCard)
+        avoidanceSwitch = addSwitchRow(
+        avoidanceCard,
+        "ボタンや入力欄に重ならないようにする",
+        "吹き出しとステータス表示が、他のアプリのボタンや入力欄を避けて表示されます",
+        Prefs.isScreenAvoidanceEnabled(this)
+    ) { checked ->
+            Prefs.setScreenAvoidanceEnabled(this, checked)
+            MascotService.notifyAvoidanceChanged(this)
+        }
+        avoidanceCard.addView(divider())
+        val avoidanceRow = actionRow(
+        "ユーザー補助で「みゅーちゃん常駐 画面回避」を有効にする",
+        "上のトグルとは別に、Android の設定で有効化が必要です",
+        "未有効"
+    ) {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } catch (e: Exception) {
+                Toast.makeText(this, "設定画面を開けませんでした", Toast.LENGTH_SHORT).show()
+            }
+            Toast.makeText(
+            this,
+            "「インストール済みアプリ」等の一覧から「みゅーちゃん常駐 画面回避」を選んで ON にしてください",
+            Toast.LENGTH_LONG
+        ).show()
+        }
+        avoidancePermValue = avoidanceRow.value!!
+        avoidanceCard.addView(avoidanceRow.root)
+        avoidanceCard.addView(TextView(this).apply {
+            text = "読み取るのはボタンや入力欄の「位置」だけで、文字の内容やパスワードは読み取りませんし、保存もしません。パスワード入力画面では動作しません。マスコット本体は動かず、避けるのは吹き出しとステータス表示だけです。"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(0xFF5A6070.toInt())
+            setPadding(0, dp(8), 0, dp(4))
+        })
 
         // v3.5.2: 自動送信（ユーザー補助）は機能ごと削除した（ユーザー補助が
         // 有効だと PayPay が利用制限されることが判明したため、本人の決定）。
@@ -257,7 +351,8 @@ class MainActivity : Activity() {
         val helpCard = settingsCard("使い方")
         root.addView(helpCard)
         helpCard.addView(TextView(this).apply {
-            text = "本体の操作: タップ=通知元アプリを開く / ダブルタップ=サイズの最小化/元のサイズへ復帰 / ドラッグ=移動 / ピンチ=サイズ変更（指の中心を基準に拡縮） / 長押し=通知に引っ込む。\n" +
+            text = "本体の操作: タップ=通知元アプリを開く / ダブルタップ=サイズの最小化/元のサイズへ復帰 / ドラッグ=移動 / ピンチ=サイズ変更（指の中心を基準に拡縮） / 長押し=通知に引っ込む / 隅フリック=ドラッグ中に画面の隅へ素早くフリックすると、その隅へ移動します。ゆっくり置いただけでは発動しません。\n" +
+            "※画面の上部に置いたままにすると、本体が半透明になって下の文字が読みやすくなります（「上部の半透明化」で切替。操作中や吹き出し表示中は不透明に戻ります）。\n" +
             "※タップでアプリが開くのは少し（約0.3秒）遅れます。ダブルタップと区別するための待ち時間です。ダブルタップすればアプリは開かず、サイズが最小と通常の間で切り替わります。\n" +
             "サイズ変更は本体のピンチか下のスライダーでできます。\n" +
             "吹き出しをタップすると通知元アプリを開きます。\n" +
@@ -354,6 +449,28 @@ class MainActivity : Activity() {
             syncingSwitches = true
             autoDismissSwitch.isChecked = Prefs.isAutoDismissEnabled(this)
             syncingSwitches = false
+        }
+        // v3.6.0: 隅フリックの同期（マスタースイッチのみ。隅ごとの割り当ては廃止）
+        if (::cornerFlickSwitch.isInitialized) {
+            syncingSwitches = true
+            cornerFlickSwitch.isChecked = Prefs.isCornerFlickEnabled(this)
+            syncingSwitches = false
+        }
+        // v3.6.1: 上部の半透明化の同期
+        if (::topFadeSwitch.isInitialized) {
+            syncingSwitches = true
+            topFadeSwitch.isChecked = Prefs.isTopFadeEnabled(this)
+            syncingSwitches = false
+        }
+        // v3.7.0: 画面コンテンツ自動回避の同期（トグル＋ユーザー補助の状態）
+        if (::avoidanceSwitch.isInitialized) {
+            syncingSwitches = true
+            avoidanceSwitch.isChecked = Prefs.isScreenAvoidanceEnabled(this)
+            syncingSwitches = false
+        }
+        if (::avoidancePermValue.isInitialized) {
+            avoidancePermValue.text =
+            if (MascotService.isAvoidanceServiceEnabled(this)) "有効" else "未有効"
         }
         if (::visibilityTitle.isInitialized) {
             visibilityTitle.text = when {
