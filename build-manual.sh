@@ -1,8 +1,24 @@
 #!/bin/bash
-# みゅーちゃん常駐 手動ビルドスクリプト（v3.7.1対応）
+# みゅーちゃん常駐 手動ビルドスクリプト（v3.7.2対応）
 # 背景: このVMでは生TCP（GradleデーモンIPC）とJavaのHTTPS（依存解決）が
 # サンドボックスのネットワークポリシーで遮断されるため、Gradle assembleDebug が使えない。
 # そのため aapt2 / kotlinc / d8 / zipalign / apksigner を直接使う等価パイプラインでビルドする。
+#
+# v3.7.2での変更点:
+# - versionCode 48 / versionName 3.7.2
+# - 成果物は ~/workspace/your_files/myuchan_mascot_v372.apk（旧バージョンのファイルは残す）
+# - 本物のCodex完成品レビュー（v3.7.1 不合格）への最小修正（仕様書 §55）。
+#   P1-a: 通知分類を4状態（BROWSER／WORKING／NORMAL／UNKNOWN_TASK）に
+#   し、分類結果を Intent の extra で MascotService へ伝える。
+#   UNKNOWN_TASK は消去しない・吹き出しに出さない・既存の作業中／
+#   ブラウザ状態を変更しない。45秒の存在確認の対象にも含める。
+#   P1-b: 診断ログは通常時メタデータのみとし、文面の記録は設定
+#   「詳細診断ログ（通常はOFF）」を ON にした時だけにする。
+#   P2: 存在確認を「存在／不在／取得失敗」の3状態に区別し、取得
+#   失敗時は不在扱いせず確認ループを続け、削除経路でも解除しない。
+#   P3: 設定画面の説明文を実装に合わせた（状態タイムアウトは
+#   「通知の存在を最後に確認できてから120秒」、自動消去の対象外と
+#   投稿時点での消去要求を明記）。詳細は qc_v372.md。
 #
 # v3.7.1での変更点:
 # - versionCode 47 / versionName 3.7.1
@@ -493,7 +509,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 47 --version-name 3.7.1
+  --version-code 48 --version-name 3.7.2
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -521,9 +537,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v371.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v372.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v371.apk"
-cp "$OUT/myuchan_mascot_v371.apk" ~/workspace/your_files/myuchan_mascot_v371.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v371.apk
-echo "BUILD OK (v3.7.1)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v372.apk"
+cp "$OUT/myuchan_mascot_v372.apk" ~/workspace/your_files/myuchan_mascot_v372.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v372.apk
+echo "BUILD OK (v3.7.2)"

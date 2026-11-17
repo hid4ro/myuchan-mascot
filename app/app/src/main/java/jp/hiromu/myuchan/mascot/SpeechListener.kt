@@ -64,6 +64,23 @@ import android.util.Log
  *   実機で実行中カードの実文面と分類結果を切り分けられるように
  *   した（チャット返信だけを積極的に識別して消す方式は、通知側に
  *   識別材料が無く採らなかった）。
+ *
+ * v3.7.2: Codex完成品レビューの指摘への対応（仕様書 §55）。
+ * - 通知分類を4状態（BROWSER／WORKING／NORMAL／UNKNOWN_TASK）にし、
+ *   分類結果を Intent の extra で MascotService へ伝える。従来は
+ *   showSpeech が無条件に送られ、サービス側にガード相当の分岐が
+ *   無かったため、分類不能のタスク通知が通常メッセージとして処理
+ *   され、作業中・ブラウザ状態を両方解除して吹き出しにも出ていた。
+ *   UNKNOWN_TASK は、消去しない・吹き出しに出さない・既存の状態を
+ *   変更しない。45秒の存在確認の対象にも含め、カードが残っている
+ *   間は確認ループを維持する（存在シグナル自体は送らない＝状態を
+ *   強制的に ON にはしない）。
+ * - 診断ログは通常時メタデータ（分類・消去有無・ガード理由・
+ *   タイトル／本文の文字数）のみとし、文面の冒頭記録は設定
+ *   「詳細診断ログ（通常はOFF）」を明示的に ON にした時だけにする。
+ * - 存在確認は「存在／不在／取得失敗」の3状態を区別する。取得失敗
+ *   の時は不在扱いせず、定期確認は次回を再予約してループを続け、
+ *   削除イベント経路でも状態を解除しない。
  */
 class SpeechListener : NotificationListenerService() {
 
@@ -74,15 +91,29 @@ class SpeechListener : NotificationListenerService() {
      */
     override fun onListenerConnected() {
         super.onListenerConnected()
-        // v3.0: ブラウザカードが既に出ている場合はブラウザ状態も復元する
-        findActiveBrowserActionText()?.let {
-            MascotService.notifyBrowserAlive(this, it)
+        // v3.7.2: 取得失敗は「カード無し」と区別する（§55）。失敗時は
+        // 状態に触らず、定期存在確認だけ予約して後の確認に委ねる。
+        val actives = fetchActiveNotifications()
+        if (actives == null) {
+            scheduleAliveRecheck()
+            return
         }
-        if (hasActiveStatusNotification()) {
+        // v3.0: ブラウザカードが既に出ている場合はブラウザ状態も復元する
+        val browserText = findActiveBrowserActionText(actives)
+        if (browserText != null) {
+            MascotService.notifyBrowserAlive(this, browserText)
+        }
+        val statusAlive = hasActiveStatusNotification(actives)
+        if (statusAlive) {
             MascotService.notifyWorkingAlive(this)
         }
         // v3.7.1: 状態カードが残っている間は定期存在確認も回す（§54）
-        ensureAliveRecheck()
+        // v3.7.2: UNKNOWN_TASK カードもループ維持の対象に含める（§55）
+        if (browserText != null || statusAlive ||
+            hasActiveUnknownTaskNotification(actives)
+        ) {
+            scheduleAliveRecheck()
+        }
     }
 
     override fun onListenerDisconnected() {
@@ -98,16 +129,27 @@ class SpeechListener : NotificationListenerService() {
     private val aliveRecheckRunnable = object : Runnable {
         override fun run() {
             aliveRecheckScheduled = false
-            val browserText = findActiveBrowserActionText()
+            // v3.7.2: 取得失敗は不在と区別し、不在扱いせず次回を再予約
+            // してループを続ける（§55）。シグナルは送らない。
+            val actives = fetchActiveNotifications()
+            if (actives == null) {
+                scheduleAliveRecheck()
+                return
+            }
+            val browserText = findActiveBrowserActionText(actives)
             if (browserText != null) {
                 MascotService.notifyBrowserAlive(this@SpeechListener, browserText)
             }
-            val statusAlive = hasActiveStatusNotification()
+            val statusAlive = hasActiveStatusNotification(actives)
             if (statusAlive) {
                 MascotService.notifyWorkingAlive(this@SpeechListener)
             }
-            // カードが残っている間だけ次回を予約する（無くなれば止まる）
-            if (browserText != null || statusAlive) {
+            // カードが残っている間だけ次回を予約する（無くなれば止まる）。
+            // v3.7.2: UNKNOWN_TASK カードも維持対象に含める。ただし存在
+            // シグナルは送らない（状態を強制的に ON にはしない）。
+            if (browserText != null || statusAlive ||
+                hasActiveUnknownTaskNotification(actives)
+            ) {
                 scheduleAliveRecheck()
             }
         }
@@ -119,10 +161,20 @@ class SpeechListener : NotificationListenerService() {
         aliveHandler.postDelayed(aliveRecheckRunnable, ALIVE_RECHECK_INTERVAL_MS)
     }
 
-    /** 状態カードが存在する間だけ、定期存在確認を開始する。 */
+    /**
+     * 状態カード（UNKNOWN_TASK を含む）が存在する間だけ、定期存在確認を
+     * 開始する。v3.7.2: 取得に失敗した場合は「不在」と断定できないため、
+     * 確認を開始して後の回に委ねる（§55）。
+     */
     private fun ensureAliveRecheck() {
-        if (findActiveBrowserActionText() != null ||
-            hasActiveStatusNotification()
+        val actives = fetchActiveNotifications()
+        if (actives == null) {
+            scheduleAliveRecheck()
+            return
+        }
+        if (findActiveBrowserActionText(actives) != null ||
+            hasActiveStatusNotification(actives) ||
+            hasActiveUnknownTaskNotification(actives)
         ) {
             scheduleAliveRecheck()
         }
@@ -152,61 +204,56 @@ class SpeechListener : NotificationListenerService() {
         lastFingerprint = fingerprint
         lastPostedAtMs = now
 
-        MascotService.showSpeech(this, title, body)
+        // v3.7.2: 分類をここで一元的に確定し、結果を Intent の extra で
+        // MascotService へ伝える（仕様書 §55）。従来は showSpeech が
+        // 無条件に送られ、分類不能のタスク通知がサービス側で通常
+        // メッセージとして処理されていた（状態の両解除＋吹き出し表示）。
+        val kind = MascotService.classifyNotification(title, body)
+        MascotService.showSpeech(this, title, body, kind)
         // v2.4 機能2: 内容を取り込んだ後でのみ消去する（順序が重要。
         // ステータスの維持はサービス側の状態として保持されるため、
         // ここで通知を消しても作業中表示は終わらない）
         // v3.6.4: 自動消去は通常メッセージだけに限定する。ブラウザ
         // カードとステータス通知は、存在ベースの状態維持（アクティブ
         // 通知の残存確認）の材料になるため消去しない（仕様書 §48）。
-        // 分類はサービス側 handleSpeech と同じ順（ブラウザ→ステータス
-        // →通常）・同じ関数を使う。
-        val isBrowser = MascotService.isBrowserNotification(title, body)
-        val isStatus = MascotService.isStatusNotification(title, body)
-        val kind = when {
-            isBrowser -> "browser"
-            isStatus -> "status"
-            else -> "normal"
-        }
+        // v3.7.2: UNKNOWN_TASK も消去しない（分類不能のタスクカードを
+        // 守る。v3.7.1 の looksLikeTaskCard ガードを分類へ統合した）。
         var dismissed = false
         var guarded = false
-        if (!isBrowser && !isStatus) {
-            // v3.7.1: 自動消去の安全化（§54）。タスクカードらしい語を
-            // 含む通知は、分類に一致しなくても消去しない（実行中
-            // カードの文面・形式が変わって通常扱いで消える事故の防止）
-            if (looksLikeTaskCard(title, body)) {
-                guarded = true
-            } else {
+        when (kind) {
+            MascotService.KIND_NORMAL -> {
                 dismissed = maybeAutoDismiss(sbn)
             }
+            MascotService.KIND_UNKNOWN_TASK -> {
+                guarded = true
+                // カードが残る間は定期存在確認の対象にする（§55）
+                ensureAliveRecheck()
+            }
+            else -> {
+                // ブラウザ／ステータス: 状態カードが出ている間は定期
+                // 存在確認を回し、サービス側の解除タイマー（120秒）を
+                // 延長し続ける（§54）
+                ensureAliveRecheck()
+            }
+        }
+        // v3.7.2: 診断ログ（§55）。通常時は分類結果・消去有無・ガード
+        // 理由・タイトル／本文の文字数だけのメタデータに留める。
+        // 文面そのものの記録は、設定「詳細診断ログ（通常はOFF）」を
+        // 明示的に ON にした時だけ（実機での分類切り分け調査用）。
+        if (Prefs.isVerboseDiagLogEnabled(this)) {
+            Log.d(
+                "SpeechListener",
+                "notify kind=${MascotService.kindName(kind)}" +
+                    " dismissed=$dismissed guarded=$guarded" +
+                    " title=${title.take(30)} body=${body.take(30)}"
+            )
         } else {
-            // v3.7.1: 状態カードが出ている間は定期存在確認を回し、
-            // サービス側の解除タイマー（120秒）を延長し続ける（§54）
-            ensureAliveRecheck()
-        }
-        // v3.7.1: 診断ログ（§54）。分類結果と消去有無を、タイトルと
-        // 本文の冒頭付きで残す（実機で実行中カードの実文面と分類
-        // 結果を切り分けるため）
-        Log.d(
-            "SpeechListener",
-            "notify kind=$kind dismissed=$dismissed guarded=$guarded" +
-                " title=${title.take(30)} body=${body.take(30)}"
-        )
-    }
-
-    /**
-     * v3.7.1: タスクカードらしい語をタイトルか本文に含むか（自動消去の
-     * 安全ガード、仕様書 §54）。ブラウザ／ステータスの分類に一致しない
-     * 実行中・完了カードを取りこぼして消さないための除外判定で、
-     * 英語の語は大文字小文字を区別しない。
-     */
-    private fun looksLikeTaskCard(title: String, body: String): Boolean {
-        if (TASK_CARD_GUARD_WORDS.any { title.contains(it) || body.contains(it) }) {
-            return true
-        }
-        return TASK_CARD_GUARD_WORDS_EN.any {
-            title.contains(it, ignoreCase = true) ||
-                body.contains(it, ignoreCase = true)
+            Log.d(
+                "SpeechListener",
+                "notify kind=${MascotService.kindName(kind)}" +
+                    " dismissed=$dismissed guarded=$guarded" +
+                    " titleLen=${title.length} bodyLen=${body.length}"
+            )
         }
     }
 
@@ -266,6 +313,11 @@ class SpeechListener : NotificationListenerService() {
      * ステータス通知の削除は作業中だけを対象にし、他方の状態には触らない。
      * 通常メッセージの削除ではどちらの状態も解除しない。文面が取れず
      * 分類できない削除だけは、従来どおり残存ベース＋一括解除に落とす。
+     * ★v3.7.2: 残存確認の取得に失敗した場合は「残っていない」と扱わず、
+     * どの状態も解除しない（仕様書 §55）。従来は取得失敗が null／false
+     * に潰れて不在と解釈され、状態が早期に解除される穴があった。
+     * UNKNOWN_TASK の削除も、従来どおりどちらの状態も解除しない
+     * （else 節。投稿時の分類と対称）。
      */
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null) return
@@ -284,38 +336,67 @@ class SpeechListener : NotificationListenerService() {
                 // 別のブラウザカードが残っていれば維持し、無ければ
                 // ブラウザだけを解除する（作業中が生きていれば表示は
                 // 作業中へ戻る。作業中状態には触らない）。
-                val rest = findActiveBrowserActionText()
-                if (rest != null) {
-                    MascotService.notifyBrowserAlive(this, rest)
-                } else {
-                    MascotService.notifyBrowserRemoved(this)
+                // v3.7.2: 残存確認の取得に失敗したら解除しない（§55）。
+                val actives = fetchActiveNotifications()
+                if (actives != null) {
+                    val rest = findActiveBrowserActionText(actives)
+                    if (rest != null) {
+                        MascotService.notifyBrowserAlive(this, rest)
+                    } else {
+                        MascotService.notifyBrowserRemoved(this)
+                    }
                 }
             }
             MascotService.isStatusNotification(title, body) -> {
                 // ステータス通知の削除: 作業中状態だけを対象にする。
-                if (hasActiveStatusNotification()) {
-                    MascotService.notifyWorkingAlive(this)
-                } else {
-                    MascotService.notifyWorkingRemoved(this)
+                // v3.7.2: 残存確認の取得に失敗したら解除しない（§55）。
+                val actives = fetchActiveNotifications()
+                if (actives != null) {
+                    if (hasActiveStatusNotification(actives)) {
+                        MascotService.notifyWorkingAlive(this)
+                    } else {
+                        MascotService.notifyWorkingRemoved(this)
+                    }
                 }
             }
             title.isEmpty() && body.isEmpty() -> {
                 // 文面が取れず分類できない削除は、従来どおり残存ベースで
                 // 判定する（残っていれば維持、無ければ一括解除）
-                val browserText = findActiveBrowserActionText()
+                // v3.7.2: 取得に失敗したら一括解除もしない（§55）。
+                val actives = fetchActiveNotifications() ?: return
+                val browserText = findActiveBrowserActionText(actives)
                 if (browserText != null) {
                     MascotService.notifyBrowserAlive(this, browserText)
                     return
                 }
-                if (hasActiveStatusNotification()) {
+                if (hasActiveStatusNotification(actives)) {
                     MascotService.notifyWorkingAlive(this)
                     return
                 }
                 MascotService.notifyNotificationRemoved(this)
             }
             else -> {
-                // 通常メッセージの削除では、どちらの状態も解除しない
+                // 通常メッセージ／UNKNOWN_TASK の削除では、どちらの
+                // 状態も解除しない
             }
+        }
+    }
+
+    /**
+     * v3.7.2: アクティブ通知の一覧を取得する（仕様書 §55）。
+     * 取得に失敗した場合は null を返し、「カードが無い（空配列）」と
+     * 区別できるようにする。呼び出し側は null の間は不在扱いせず、
+     * 状態を解除しない／定期確認を再予約する判断に使う。
+     * 対象パッケージ未設定の場合は対象が存在しないので空配列を返す。
+     */
+    private fun fetchActiveNotifications(): Array<StatusBarNotification>? {
+        if (Prefs.targetPackage(this) == null) {
+            return emptyArray()
+        }
+        return try {
+            activeNotifications
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -323,15 +404,13 @@ class SpeechListener : NotificationListenerService() {
      * v3.0: アクティブ通知の中に対象アプリのブラウザカードが残っていれば、
      * そのアクション文を返す。判定は MascotService.isBrowserNotification を
      * 共用し、投稿イベントの判定と食い違わないようにする。
-     * 取得に失敗した場合は null（ブラウザ状態はイベント＋サービス側タイマーで維持する）。
+     * v3.7.2: 一覧は呼び出し側が fetchActiveNotifications で取得して渡す
+     * （取得失敗と不在を区別するため。§55）。
      */
-    private fun findActiveBrowserActionText(): String? {
+    private fun findActiveBrowserActionText(
+        actives: Array<StatusBarNotification>
+    ): String? {
         val target = Prefs.targetPackage(this) ?: return null
-        val actives = try {
-            activeNotifications
-        } catch (_: Exception) {
-            null
-        } ?: return null
         for (sbn in actives) {
             if (sbn.packageName != target) continue
             if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) continue
@@ -350,15 +429,12 @@ class SpeechListener : NotificationListenerService() {
      * v2.4.2: アクティブ通知の中に、対象アプリの「状態」通知（処理中系）が
      * 残っているかどうか。判定は MascotService の厳格化版（短文＋状態フレーズ文型）を
      * 共用し、投稿イベントの判定と食い違わないようにする。
-     * 取得に失敗した場合は false（＝従来のイベントベースの解除にフォールバック）。
+     * v3.7.2: 一覧は呼び出し側が取得して渡す（取得失敗と不在の区別。§55）。
      */
-    private fun hasActiveStatusNotification(): Boolean {
+    private fun hasActiveStatusNotification(
+        actives: Array<StatusBarNotification>
+    ): Boolean {
         val target = Prefs.targetPackage(this) ?: return false
-        val actives = try {
-            activeNotifications
-        } catch (_: Exception) {
-            null
-        } ?: return false
         for (sbn in actives) {
             if (sbn.packageName != target) continue
             if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) continue
@@ -367,6 +443,32 @@ class SpeechListener : NotificationListenerService() {
             val body = extractBody(extras)
             if (title.isEmpty() && body.isEmpty()) continue
             if (MascotService.isStatusNotification(title, body)) return true
+        }
+        return false
+    }
+
+    /**
+     * v3.7.2: アクティブ通知の中に UNKNOWN_TASK カード（タスクカード
+     * らしいがブラウザ／ステータスに分類できない通知）が残っているか
+     * （仕様書 §55）。定期存在確認のループ維持のためだけに使い、
+     * 存在シグナルの送信には使わない（状態を ON にはしない）。
+     */
+    private fun hasActiveUnknownTaskNotification(
+        actives: Array<StatusBarNotification>
+    ): Boolean {
+        val target = Prefs.targetPackage(this) ?: return false
+        for (sbn in actives) {
+            if (sbn.packageName != target) continue
+            if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) continue
+            val extras = sbn.notification?.extras ?: continue
+            val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+            val body = extractBody(extras)
+            if (title.isEmpty() && body.isEmpty()) continue
+            if (MascotService.classifyNotification(title, body) ==
+                MascotService.KIND_UNKNOWN_TASK
+            ) {
+                return true
+            }
         }
         return false
     }
@@ -403,13 +505,8 @@ class SpeechListener : NotificationListenerService() {
          *  解除タイマー（120秒）より十分短く取る。 */
         private const val ALIVE_RECHECK_INTERVAL_MS = 45_000L
 
-        /** v3.7.1: 自動消去の安全ガードに使うタスクカードらしい語（§54）。 */
-        private val TASK_CARD_GUARD_WORDS =
-            listOf("ブラウザ", "処理中", "リクエスト")
-
-        /** v3.7.1: 同上（英語の語。大文字小文字を区別せずに照合する）。 */
-        private val TASK_CARD_GUARD_WORDS_EN =
-            listOf("Browser", "Running", "Completed", "Failed")
+        // v3.7.2: タスクカードらしい語の一覧と looksLikeTaskCard は、
+        // 分類の一元化に伴い MascotService 側へ移した（仕様書 §55）。
 
         /** 自己消去キーの保持期間。これを過ぎた記録は削除イベントと対応付けない。 */
         private const val SELF_DISMISS_TTL_MS = 120_000L

@@ -768,7 +768,14 @@ class MascotService : Service() {
             ACTION_SHOW_SPEECH -> {
                 val title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
                 val body = intent.getStringExtra(EXTRA_BODY).orEmpty()
-                handleSpeech(title, body)
+                // v3.7.2: 分類結果は SpeechListener から extra で受け取る。
+                // 付いていない経路（テスト表示等）ではここで分類する。
+                val kind = if (intent.hasExtra(EXTRA_KIND)) {
+                    intent.getIntExtra(EXTRA_KIND, KIND_NORMAL)
+                } else {
+                    classifyNotification(title, body)
+                }
+                handleSpeech(title, body, kind)
             }
             ACTION_NOTIFICATION_REMOVED -> {
                 // 対象アプリの通知が消えたら作業中表示を解除する（処理完了の目安）。
@@ -897,10 +904,19 @@ class MascotService : Service() {
      *   タグが付いたメッセージは、吹き出し表示中だけ種別アニメに切り替わり、
      *   吹き出しの表示文からはタグが除去される。吹き出しが消えれば下位状態へ戻る。
      *   状態の優先順位そのものは resolveAnimPool が一元的に決める。
+     *
+     * ★v3.7.2 の追加（仕様書 §55）:
+     * - 分類は SpeechListener が投稿時に行い、結果（KIND_*）が Intent の
+     *   extra で渡ってくる。ここでは分類値で分岐する（判定の一元化）。
+     * - KIND_UNKNOWN_TASK（タスクカードらしい語を含むがブラウザ／
+     *   ステータスの分類に一致しない通知）は、既存の作業中／ブラウザ
+     *   状態を変更せず、吹き出しにも呼び戻しプレビューにも出さない。
+     *   Completed／Failed のカードが来ても作業中状態を ON にはしない。
      */
-    private fun handleSpeech(title: String, body: String) {
-        val isBrowser = isBrowserNotification(title, body)
-        val isStatus = !isBrowser && isStatusNotification(title, body)
+    private fun handleSpeech(title: String, body: String, kind: Int) {
+        if (kind == KIND_UNKNOWN_TASK) return
+        val isBrowser = kind == KIND_BROWSER
+        val isStatus = kind == KIND_WORKING
         val hidden = Prefs.isHidden(this)
         // 表示中に出す通常メッセージは、先にタグ解析して吹き出し連動の状態
         // （bubbleAnimActive / bubbleCategoryRes）を同期的に確定させる。
@@ -5462,6 +5478,23 @@ class MascotService : Service() {
         private const val EXTRA_TITLE = "extra_title"
         private const val EXTRA_BODY = "extra_body"
         private const val EXTRA_BROWSER_TEXT = "extra_browser_text"
+        // v3.7.2: 通知の分類結果（KIND_*）を SpeechListener から伝える（§55）
+        private const val EXTRA_KIND = "extra_kind"
+
+        /**
+         * v3.7.2: 通知の4状態分類（仕様書 §55）。SpeechListener が投稿時に
+         * 分類して Intent の extra で伝え、サービス側はこの値で処理を分ける。
+         * - KIND_BROWSER: ブラウザカード（最優先。状態だけ更新）
+         * - KIND_WORKING: ステータス通知（作業中状態だけ更新）
+         * - KIND_NORMAL: 通常メッセージ（吹き出し表示＋両状態の解除）
+         * - KIND_UNKNOWN_TASK: タスクカードらしい語を含むがブラウザ／
+         *   ステータスの分類には一致しない通知。消去しない・吹き出しに
+         *   出さない・既存の作業中／ブラウザ状態を変更しない。
+         */
+        const val KIND_BROWSER = 0
+        const val KIND_WORKING = 1
+        const val KIND_NORMAL = 2
+        const val KIND_UNKNOWN_TASK = 3
 
         const val NOTIF_FGS_ID = 1001
         const val NOTIF_RECALL_ID = 1002
@@ -5994,6 +6027,55 @@ class MascotService : Service() {
             }
         }
 
+        /** v3.7.1: 自動消去の安全ガードに使うタスクカードらしい語（§54）。 */
+        private val TASK_CARD_GUARD_WORDS =
+            listOf("ブラウザ", "処理中", "リクエスト")
+
+        /** v3.7.1: 同上（英語の語。大文字小文字を区別せずに照合する）。 */
+        private val TASK_CARD_GUARD_WORDS_EN =
+            listOf("Browser", "Running", "Completed", "Failed")
+
+        /**
+         * タスクカードらしい語をタイトルか本文に含むか。
+         * v3.7.1 では SpeechListener 側の自動消去ガードとして導入し、
+         * v3.7.2 で分類の一元化のためこちらへ移した（仕様書 §55）。
+         * ブラウザ／ステータスの分類に一致しない実行中・完了カードを
+         * 取りこぼさないための判定で、英語の語は大文字小文字を
+         * 区別しない。
+         */
+        fun looksLikeTaskCard(title: String, body: String): Boolean {
+            if (TASK_CARD_GUARD_WORDS.any { title.contains(it) || body.contains(it) }) {
+                return true
+            }
+            return TASK_CARD_GUARD_WORDS_EN.any {
+                title.contains(it, ignoreCase = true) ||
+                    body.contains(it, ignoreCase = true)
+            }
+        }
+
+        /**
+         * v3.7.2: 通知の4状態分類（仕様書 §55）。判定順は従来どおり
+         * ブラウザ→ステータス→（タスクらしい語があれば）UNKNOWN_TASK
+         * →通常。投稿イベント・存在確認・削除イベントのすべてが
+         * この関数に一元化され、判定の食い違いを防ぐ。
+         * 注意: UNKNOWN_TASK は「現状態を壊さない」ための分類であり、
+         * Completed／Failed のカードが来ても作業中状態を ON にはしない。
+         */
+        fun classifyNotification(title: String, body: String): Int {
+            if (isBrowserNotification(title, body)) return KIND_BROWSER
+            if (isStatusNotification(title, body)) return KIND_WORKING
+            if (looksLikeTaskCard(title, body)) return KIND_UNKNOWN_TASK
+            return KIND_NORMAL
+        }
+
+        /** v3.7.2: 分類結果のログ用名称（診断ログのメタデータ）。 */
+        fun kindName(kind: Int): String = when (kind) {
+            KIND_BROWSER -> "browser"
+            KIND_WORKING -> "working"
+            KIND_UNKNOWN_TASK -> "unknown_task"
+            else -> "normal"
+        }
+
         @Volatile
         var isRunning: Boolean = false
             private set
@@ -6140,12 +6222,24 @@ class MascotService : Service() {
          * ★v2.1: 常駐が無効（完全停止中）の場合はサービスを起動しない（勝手な復活の防止）。
          * 退避中の扱い（再表示しない）はサービス側 handleSpeech で担保する。
          */
+        /** テスト表示など、分類を伴わない呼び出し用（内部で分類する）。 */
         fun showSpeech(context: Context, title: String, body: String) {
+            showSpeech(context, title, body, classifyNotification(title, body))
+        }
+
+        /**
+         * v3.7.2: 分類結果（KIND_*）付きで通知テキストをサービスへ渡す。
+         * SpeechListener が投稿時に classifyNotification で分類し、
+         * その結果を extra で伝える（仕様書 §55）。サービス側は
+         * UNKNOWN_TASK を状態・吹き出しのどちらにも触れずに捨てる。
+         */
+        fun showSpeech(context: Context, title: String, body: String, kind: Int) {
             if (!Prefs.isResidentEnabled(context)) return
             val intent = Intent(context, MascotService::class.java).apply {
                 action = ACTION_SHOW_SPEECH
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_BODY, body)
+                putExtra(EXTRA_KIND, kind)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

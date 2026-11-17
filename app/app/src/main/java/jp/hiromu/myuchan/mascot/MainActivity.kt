@@ -55,6 +55,9 @@ class MainActivity : Activity() {
     private lateinit var avoidanceSwitch: Switch
     private lateinit var avoidancePermValue: TextView
 
+    // --- v3.7.2: 詳細診断ログ（仕様書 §55。既定 OFF） ---
+    private lateinit var verboseDiagSwitch: Switch
+
     /** refreshStatus からのプログラム的な Switch 同期中にリスナーを無効化するガード。 */
     private var syncingSwitches = false
 
@@ -73,7 +76,7 @@ class MainActivity : Activity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "みゅーちゃん常駐 設定 (v3.7.1)"
+            text = "みゅーちゃん常駐 設定 (v3.7.2)"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setTextColor(0xFF1F2430.toInt())
@@ -324,25 +327,40 @@ class MainActivity : Activity() {
 
         autoDismissSwitch = addSwitchRow(
         featureCard,
-        "顕現中は通知を自動で消す（吹き出し表示の直後に通知欄から消去）",
+        "顕現中は通知を自動で消す（通常の通知だけ。投稿された時点で通知欄から消去）",
         null,
         Prefs.isAutoDismissEnabled(this)
     ) { checked ->
             Prefs.setAutoDismissEnabled(this, checked)
         }
         featureCard.addView(TextView(this).apply {
-            text = "退避中・抑制中は消しません。通知そのものの発生を防ぐことはできないため、ヘッズアップ表示が一瞬見える場合があります。"
+            // v3.7.2: 説明を実装に合わせた（仕様書 §55）。状態通知・
+            // タスクらしい通知は消去対象外で、通常通知の消去は投稿時点で
+            // 要求する（吹き出し表示の成功を待たない）。
+            text = "退避中・抑制中は消しません。作業中・ブラウザなどの状態通知と、タスクカードらしい通知は、状態の維持に使うため消去の対象外です。通常の通知は、吹き出し表示の成功を待たず、投稿された時点で消去を要求します。通知そのものの発生を防ぐことはできないため、ヘッズアップ表示が一瞬見える場合があります。"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(0xFF5A6070.toInt())
             setPadding(0, 0, 0, dp(4))
         })
+        // v3.7.2: 詳細診断ログのトグル（仕様書 §55）。通常時の診断
+        // ログは分類結果などのメタデータだけで、ON の時だけ通知文面の
+        // 冒頭も記録する（分類の切り分け調査用）。
+        featureCard.addView(divider())
+        verboseDiagSwitch = addSwitchRow(
+        featureCard,
+        "詳細診断ログ（通常はOFF）",
+        "ONの時だけ、通知の分類診断ログに通知文面の冒頭も残します",
+        Prefs.isVerboseDiagLogEnabled(this)
+    ) { checked ->
+            Prefs.setVerboseDiagLogEnabled(this, checked)
+        }
 
         // v2.5: 作業中の表現は本体アニメーションの切り替えだけになった
         // （v2.4.2〜v2.4.5 のドット/ハートは本人の決定で廃止）。説明文もそれに合わせる。
         val workingCard = settingsCard("作業中の表示（v3.0で変更）")
         root.addView(workingCard)
         workingCard.addView(TextView(this).apply {
-            text = "通知元アプリが作業中（「処理中です」等の通知が出ている間）は、本体のアニメーションが作業中の動き（9種類をランダムに切替）に切り替わります。通常の返信が届くか、処理中通知が消えるか、最後の更新から120秒で待機に戻ります。拾えるのは通知に出る状態だけです。"
+            text = "通知元アプリが作業中（「処理中です」等の通知が出ている間）は、本体のアニメーションが作業中の動き（9種類をランダムに切替）に切り替わります。通常の返信が届くか、処理中通知が消えるか、通知の存在を最後に確認できてから120秒が経つと待機に戻ります。拾えるのは通知に出る状態だけです。"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(0xFF5A6070.toInt())
         })
@@ -466,6 +484,12 @@ class MainActivity : Activity() {
         if (::avoidanceSwitch.isInitialized) {
             syncingSwitches = true
             avoidanceSwitch.isChecked = Prefs.isScreenAvoidanceEnabled(this)
+            syncingSwitches = false
+        }
+        // v3.7.2: 詳細診断ログの同期
+        if (::verboseDiagSwitch.isInitialized) {
+            syncingSwitches = true
+            verboseDiagSwitch.isChecked = Prefs.isVerboseDiagLogEnabled(this)
             syncingSwitches = false
         }
         if (::avoidancePermValue.isInitialized) {

@@ -23,6 +23,8 @@ import android.content.Context
  * だけで害はない）。
  * v3.6.1: 上部滞在時の半透明化（top_fade_enabled）を追加した。
  * v3.7.0: 画面コンテンツ自動回避（screen_avoidance_enabled）を追加した。
+ * v3.7.2: 詳細診断ログ（verbose_diag_log_enabled、既定 OFF）を追加した。
+ * ON のときだけ、通知分類の診断ログに通知文面の冒頭を含める（仕様書 §55）。
  */
 object Prefs {
     private const val FILE = "settings"
@@ -38,6 +40,7 @@ object Prefs {
     private const val KEY_CORNER_FLICK_ENABLED = "corner_flick_enabled"
     private const val KEY_TOP_FADE_ENABLED = "top_fade_enabled"
     private const val KEY_SCREEN_AVOIDANCE_ENABLED = "screen_avoidance_enabled"
+    private const val KEY_VERBOSE_DIAG_LOG_ENABLED = "verbose_diag_log_enabled"
 
     /** v3.5: 表示コーナー（ホームコーナー）の値。初回配置と「位置を戻す」の行き先。 */
     const val CORNER_BOTTOM_RIGHT = 0
@@ -201,6 +204,20 @@ object Prefs {
 
     fun setScreenAvoidanceEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_SCREEN_AVOIDANCE_ENABLED, enabled).apply()
+    }
+
+    /**
+     * v3.7.2: 詳細診断ログの有効/無効（仕様書 §55）。既定は OFF。
+     * OFF の間、通知分類の診断ログ（SpeechListener）には分類結果・
+     * ガード理由・タイトル／本文の文字数などのメタデータだけを残し、
+     * 通知文面そのものは記録しない。実機での分類切り分け調査のために
+     * 本人が明示的に ON にした場合だけ、文面の冒頭もログに含める。
+     */
+    fun isVerboseDiagLogEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_VERBOSE_DIAG_LOG_ENABLED, false)
+
+    fun setVerboseDiagLogEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_VERBOSE_DIAG_LOG_ENABLED, enabled).apply()
     }
 
     // v3.6.0: 隅ごとの割り当て動作（cornerFlickAction 等）は移動式への
