@@ -2564,3 +2564,16 @@ v3.6.2 の実装を実測とコード精査で切り分けた。
 - ビルド上の注意：手動パイプライン（build-manual.sh）の aapt2 link には --version-code / --version-name が直書きされており、build.gradle.kts と別管理になっている。本版で 48 / 3.7.2 へ同期した（初回ビルドで 47 / 3.7.1 のまま出力され、aapt badging で検出して再ビルドした）。今後のバージョンアップでも両方を揃えること。
 - versionCode 48 / versionName 3.7.2。署名は従来と同一。詳細は qc_v372.md。
 - 実機確認（本人）：納品時に「アップデートが入った」ことを明示して渡す。確認観点は v3.7.1 から持ち越しの吹き出しの出方に加え、分類ログ（SpeechListener、通常はメタデータのみ）で実行中カードの分類が browser／working／unknown_task のいずれになっているか、unknown_task の間も作業中・ブラウザ表示が落ちないか。
+
+## §56 v3.7.3：分類一元化の仕上げ——存在確認・削除経路も classifyNotification ベースへ（2026-11-17）
+
+- 本物のCodexによる v3.7.2 の完成品レビュー（再レビュー）で再び不合格。P1-b・P2・P3 は修正済みと認定され、§54 の吹き出し計算にもリグレッションなし。残った不合格理由は1点だけだったため、その1点だけを修正した版。
+- 指摘内容：分類の一元化が投稿時だけで、存在確認（リスナー接続時・45秒定期確認）と削除経路では従来の独立判定（`isBrowserNotification()`／`isStatusNotification()`）が残っていた。実害シナリオ：タイトル「Browser」・本文「Processing」のカードは、投稿時は `classifyNotification()` で BROWSER になるのに、45秒確認ではブラウザ判定と作業中判定が両方 true になって `notifyBrowserAlive()` と `notifyWorkingAlive()` の両方を送り、削除時はブラウザ分岐だけが実行されて作業中状態がサービス側タイマー（最大120秒）まで残る。
+- §55／qc_v372.md への訂正・補足（経緯）：§55 と qc_v372.md には「通知分類を4状態に一元化した」と書いたが、v3.7.2 の時点で実際に一元化されていたのは投稿経路（分類→extra伝達→サービス側分岐）だけであり、存在確認・削除経路の SpeechListener 内判定は独立判定のままだった。過去の記述は経緯として残し、本 §56 で実態に合わせて訂正する。本版で全経路の一元化が完了した。
+- 修正内容（SpeechListener.kt）：アクティブ通知の走査を `scanActiveStateCards()` に一本化した。1回の走査で各カードを `MascotService.classifyNotification()` の結果により when で1つの分類だけに振り分け、`ActiveStateCards`（browserActionText／workingAlive／unknownTaskAlive）として集計する。旧ヘルパー `findActiveBrowserActionText`／`hasActiveStatusNotification`／`hasActiveUnknownTaskNotification` は廃止した。呼び出し側（接続時・45秒定期確認・`ensureAliveRecheck`）は集計結果からシグナルを送る：BROWSER カードがあればブラウザ存在シグナル＋アクション文、WORKING カードがあれば作業中存在シグナル、UNKNOWN_TASK は従来どおりループ維持のみでシグナルなし。取得失敗時は再予約して継続する（v3.7.2 の挙動を維持）。
+- 削除経路（SpeechListener.kt）：削除された通知を `classifyNotification()` で分類して分岐する。BROWSER の削除はブラウザ状態だけ、WORKING の削除は作業中状態だけを対象にし、残存確認も `scanActiveStateCards()` で行う（残っているカードも1枚を1分類だけに数える）。NORMAL／UNKNOWN_TASK の削除ではどちらの状態も解除しない。文面が取れず分類できない削除は従来どおり残存ベース＋一括解除のフォールバック（残存確認も走査ベースに置き換え）。取得失敗時は一切解除しない（v3.7.2 の挙動を維持）。
+- シナリオ追跡（タイトル「Browser」・本文「Processing」のカード）：投稿時 `classifyNotification` はタイトルに「Browser」を含むため KIND_BROWSER（本文「Processing」がステータス文型に一致しても、判定順でブラウザが先）。サービス側はブラウザ状態だけを更新する。45秒確認では走査で BROWSER にだけ数えられるため `notifyBrowserAlive` のみが送られ、`notifyWorkingAlive` は送られない。削除時は KIND_BROWSER 分岐だけが実行され、残存カードが無ければ `notifyBrowserRemoved` でブラウザ状態だけが解除される。作業中状態は最初から ON になっていないため残留せず、表示は待機へ戻る（v3.7.2 では作業中シグナルも送られ、削除後も最大120秒残った）。
+- あわせて `MascotService.classifyNotification` のドキュメントコメントにも、上記の訂正（v3.7.2 時点の一元化は投稿経路のみだったこと）を追記した。
+- 変更していないもの：分類関数そのものの判定順・条件、投稿経路、画面回避、配置ロジック、素材、状態エフェクト等の新機能。
+- versionCode 49 / versionName 3.7.3（build.gradle.kts と build-manual.sh の両方を同期。設定画面のバージョン表記も v3.7.3 へ更新）。署名は従来と同一。詳細は qc_v373.md。
+- 実機確認（本人）：納品時に「アップデートが入った」ことを明示して渡す。確認観点は持ち越しの吹き出しの出方。本版の完成品レビューは本物のCodexで再実施する前提（GitHub への push は本人の承認が別途必要）。

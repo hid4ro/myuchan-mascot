@@ -6058,6 +6058,11 @@ class MascotService : Service() {
          * ブラウザ→ステータス→（タスクらしい語があれば）UNKNOWN_TASK
          * →通常。投稿イベント・存在確認・削除イベントのすべてが
          * この関数に一元化され、判定の食い違いを防ぐ。
+         * （訂正: v3.7.2 時点で実際に一元化されていたのは投稿経路だけで、
+         * 存在確認・削除経路には isBrowserNotification／
+         * isStatusNotification の独立判定が残っていた。v3.7.3 で
+         * SpeechListener の走査（scanActiveStateCards）と削除分岐も
+         * 本関数ベースに統一し、全経路の一元化が完了した。仕様書 §56）
          * 注意: UNKNOWN_TASK は「現状態を壊さない」ための分類であり、
          * Completed／Failed のカードが来ても作業中状態を ON にはしない。
          */

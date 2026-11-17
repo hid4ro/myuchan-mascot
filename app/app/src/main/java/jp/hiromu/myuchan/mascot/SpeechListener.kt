@@ -81,6 +81,16 @@ import android.util.Log
  * - 存在確認は「存在／不在／取得失敗」の3状態を区別する。取得失敗
  *   の時は不在扱いせず、定期確認は次回を再予約してループを続け、
  *   削除イベント経路でも状態を解除しない。
+ *
+ * v3.7.3: 分類一元化の残りを仕上げた（仕様書 §56）。v3.7.2 の一元化は
+ * 投稿経路だけで、存在確認（接続時・45秒定期確認）と削除経路には
+ * isBrowserNotification／isStatusNotification の独立判定が残っており、
+ * 両方に一致するカード（例: タイトル「Browser」・本文「Processing」）
+ * がブラウザと作業中に二重計上される穴が Codex の再レビューで指摘
+ * された。本バージョンではアクティブ通知の走査を scanActiveStateCards
+ * に一本化し、1枚のカードを classifyNotification の結果で1つの分類
+ * だけに数える。削除経路も削除された通知の分類で分岐し、対応する
+ * 状態だけを解除する。
  */
 class SpeechListener : NotificationListenerService() {
 
@@ -99,19 +109,20 @@ class SpeechListener : NotificationListenerService() {
             return
         }
         // v3.0: ブラウザカードが既に出ている場合はブラウザ状態も復元する
-        val browserText = findActiveBrowserActionText(actives)
+        // v3.7.3: 走査は分類ベースに一本化（§56）。1枚のカードは1つの
+        // 分類だけに数え、ブラウザカードを作業中の存在確認に重複計上
+        // しない。
+        val cards = scanActiveStateCards(actives)
+        val browserText = cards.browserActionText
         if (browserText != null) {
             MascotService.notifyBrowserAlive(this, browserText)
         }
-        val statusAlive = hasActiveStatusNotification(actives)
-        if (statusAlive) {
+        if (cards.workingAlive) {
             MascotService.notifyWorkingAlive(this)
         }
         // v3.7.1: 状態カードが残っている間は定期存在確認も回す（§54）
         // v3.7.2: UNKNOWN_TASK カードもループ維持の対象に含める（§55）
-        if (browserText != null || statusAlive ||
-            hasActiveUnknownTaskNotification(actives)
-        ) {
+        if (cards.hasAnyStateCard) {
             scheduleAliveRecheck()
         }
     }
@@ -136,20 +147,21 @@ class SpeechListener : NotificationListenerService() {
                 scheduleAliveRecheck()
                 return
             }
-            val browserText = findActiveBrowserActionText(actives)
+            // v3.7.3: 走査は分類ベースに一本化（§56）。1枚のカードは
+            // 1つの分類だけに数えるため、ブラウザカードの存在で作業中
+            // シグナルまで送ることはない。
+            val cards = scanActiveStateCards(actives)
+            val browserText = cards.browserActionText
             if (browserText != null) {
                 MascotService.notifyBrowserAlive(this@SpeechListener, browserText)
             }
-            val statusAlive = hasActiveStatusNotification(actives)
-            if (statusAlive) {
+            if (cards.workingAlive) {
                 MascotService.notifyWorkingAlive(this@SpeechListener)
             }
             // カードが残っている間だけ次回を予約する（無くなれば止まる）。
             // v3.7.2: UNKNOWN_TASK カードも維持対象に含める。ただし存在
             // シグナルは送らない（状態を強制的に ON にはしない）。
-            if (browserText != null || statusAlive ||
-                hasActiveUnknownTaskNotification(actives)
-            ) {
+            if (cards.hasAnyStateCard) {
                 scheduleAliveRecheck()
             }
         }
@@ -172,10 +184,7 @@ class SpeechListener : NotificationListenerService() {
             scheduleAliveRecheck()
             return
         }
-        if (findActiveBrowserActionText(actives) != null ||
-            hasActiveStatusNotification(actives) ||
-            hasActiveUnknownTaskNotification(actives)
-        ) {
+        if (scanActiveStateCards(actives).hasAnyStateCard) {
             scheduleAliveRecheck()
         }
     }
@@ -318,6 +327,14 @@ class SpeechListener : NotificationListenerService() {
      * に潰れて不在と解釈され、状態が早期に解除される穴があった。
      * UNKNOWN_TASK の削除も、従来どおりどちらの状態も解除しない
      * （else 節。投稿時の分類と対称）。
+     * ★v3.7.3: 分岐と残存確認を classifyNotification ベースに統一した
+     * （仕様書 §56）。v3.7.2 までは isBrowserNotification／
+     * isStatusNotification の独立判定で分岐しており、両方に一致する
+     * カード（タイトル「Browser」・本文「Processing」）の削除では
+     * ブラウザ分岐だけが実行され、作業中状態がサービス側タイマー
+     * （最大120秒）まで残る穴があった。残存確認も分類ベースの走査
+     * （scanActiveStateCards）に一本化し、残っているカードも1枚を
+     * 1つの分類だけに数える。
      */
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null) return
@@ -330,8 +347,32 @@ class SpeechListener : NotificationListenerService() {
         val title = extras?.getCharSequence(Notification.EXTRA_TITLE)
             ?.toString()?.trim().orEmpty()
         val body = if (extras != null) extractBody(extras) else ""
+        // v3.7.3: 分岐は classifyNotification の結果ベースに統一（§56）。
+        // 従来は isBrowserNotification／isStatusNotification の独立判定で
+        // 分岐しており、両方に一致するカード（タイトル「Browser」・本文
+        // 「Processing」）ではブラウザ分岐だけが実行され、作業中状態が
+        // タイマー（最大120秒）まで残る穴があった。
+        val kind = MascotService.classifyNotification(title, body)
         when {
-            MascotService.isBrowserNotification(title, body) -> {
+            title.isEmpty() && body.isEmpty() -> {
+                // 文面が取れず分類できない削除は、従来どおり残存ベースで
+                // 判定する（残っていれば維持、無ければ一括解除）
+                // v3.7.2: 取得に失敗したら一括解除もしない（§55）。
+                // v3.7.3: 残存確認も分類ベースの走査で数える（§56）。
+                val actives = fetchActiveNotifications() ?: return
+                val cards = scanActiveStateCards(actives)
+                val browserText = cards.browserActionText
+                if (browserText != null) {
+                    MascotService.notifyBrowserAlive(this, browserText)
+                    return
+                }
+                if (cards.workingAlive) {
+                    MascotService.notifyWorkingAlive(this)
+                    return
+                }
+                MascotService.notifyNotificationRemoved(this)
+            }
+            kind == MascotService.KIND_BROWSER -> {
                 // ブラウザカードの削除: ブラウザ状態だけを対象にする。
                 // 別のブラウザカードが残っていれば維持し、無ければ
                 // ブラウザだけを解除する（作業中が生きていれば表示は
@@ -339,7 +380,7 @@ class SpeechListener : NotificationListenerService() {
                 // v3.7.2: 残存確認の取得に失敗したら解除しない（§55）。
                 val actives = fetchActiveNotifications()
                 if (actives != null) {
-                    val rest = findActiveBrowserActionText(actives)
+                    val rest = scanActiveStateCards(actives).browserActionText
                     if (rest != null) {
                         MascotService.notifyBrowserAlive(this, rest)
                     } else {
@@ -347,37 +388,21 @@ class SpeechListener : NotificationListenerService() {
                     }
                 }
             }
-            MascotService.isStatusNotification(title, body) -> {
+            kind == MascotService.KIND_WORKING -> {
                 // ステータス通知の削除: 作業中状態だけを対象にする。
                 // v3.7.2: 残存確認の取得に失敗したら解除しない（§55）。
                 val actives = fetchActiveNotifications()
                 if (actives != null) {
-                    if (hasActiveStatusNotification(actives)) {
+                    if (scanActiveStateCards(actives).workingAlive) {
                         MascotService.notifyWorkingAlive(this)
                     } else {
                         MascotService.notifyWorkingRemoved(this)
                     }
                 }
             }
-            title.isEmpty() && body.isEmpty() -> {
-                // 文面が取れず分類できない削除は、従来どおり残存ベースで
-                // 判定する（残っていれば維持、無ければ一括解除）
-                // v3.7.2: 取得に失敗したら一括解除もしない（§55）。
-                val actives = fetchActiveNotifications() ?: return
-                val browserText = findActiveBrowserActionText(actives)
-                if (browserText != null) {
-                    MascotService.notifyBrowserAlive(this, browserText)
-                    return
-                }
-                if (hasActiveStatusNotification(actives)) {
-                    MascotService.notifyWorkingAlive(this)
-                    return
-                }
-                MascotService.notifyNotificationRemoved(this)
-            }
             else -> {
                 // 通常メッセージ／UNKNOWN_TASK の削除では、どちらの
-                // 状態も解除しない
+                // 状態も解除しない（投稿時の分類と対称）
             }
         }
     }
@@ -401,16 +426,42 @@ class SpeechListener : NotificationListenerService() {
     }
 
     /**
-     * v3.0: アクティブ通知の中に対象アプリのブラウザカードが残っていれば、
-     * そのアクション文を返す。判定は MascotService.isBrowserNotification を
-     * 共用し、投稿イベントの判定と食い違わないようにする。
-     * v3.7.2: 一覧は呼び出し側が fetchActiveNotifications で取得して渡す
+     * v3.7.3: アクティブ通知の分類ベース走査の結果（仕様書 §56）。
+     * 1枚のカードは classifyNotification の結果で1つの分類だけに数える。
+     */
+    private data class ActiveStateCards(
+        /** 最初の BROWSER カードのアクション文。無ければ null。 */
+        val browserActionText: String?,
+        /** WORKING カードが1枚でもあれば true。 */
+        val workingAlive: Boolean,
+        /** UNKNOWN_TASK カードが1枚でもあれば true（ループ維持専用）。 */
+        val unknownTaskAlive: Boolean
+    ) {
+        /** 状態カード（UNKNOWN_TASK を含む）が1枚でも残っているか。 */
+        val hasAnyStateCard: Boolean
+            get() = browserActionText != null || workingAlive || unknownTaskAlive
+    }
+
+    /**
+     * v3.7.3: アクティブ通知を1回走査し、対象アプリの状態カードを
+     * MascotService.classifyNotification の結果で分類して集計する
+     * （仕様書 §56）。v3.7.2 までは findActiveBrowserActionText（v3.0）／
+     * hasActiveStatusNotification（v2.4.2）／hasActiveUnknownTaskNotification
+     * （v3.7.2）が isBrowserNotification／isStatusNotification を独立に
+     * 評価しており、両方に一致するカード（タイトル「Browser」・本文
+     * 「Processing」等）がブラウザと作業中の両方に二重計上されていた。
+     * 本走査では when で1枚を1つの分類だけに振り分ける。
+     * 一覧は呼び出し側が fetchActiveNotifications で取得して渡す
      * （取得失敗と不在を区別するため。§55）。
      */
-    private fun findActiveBrowserActionText(
+    private fun scanActiveStateCards(
         actives: Array<StatusBarNotification>
-    ): String? {
-        val target = Prefs.targetPackage(this) ?: return null
+    ): ActiveStateCards {
+        val target = Prefs.targetPackage(this)
+            ?: return ActiveStateCards(null, false, false)
+        var browserText: String? = null
+        var working = false
+        var unknown = false
         for (sbn in actives) {
             if (sbn.packageName != target) continue
             if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) continue
@@ -418,59 +469,18 @@ class SpeechListener : NotificationListenerService() {
             val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
             val body = extractBody(extras)
             if (title.isEmpty() && body.isEmpty()) continue
-            if (MascotService.isBrowserNotification(title, body)) {
-                return MascotService.browserActionText(title, body)
+            when (MascotService.classifyNotification(title, body)) {
+                MascotService.KIND_BROWSER -> {
+                    if (browserText == null) {
+                        browserText = MascotService.browserActionText(title, body)
+                    }
+                }
+                MascotService.KIND_WORKING -> working = true
+                MascotService.KIND_UNKNOWN_TASK -> unknown = true
+                // KIND_NORMAL は状態カードではないので数えない
             }
         }
-        return null
-    }
-
-    /**
-     * v2.4.2: アクティブ通知の中に、対象アプリの「状態」通知（処理中系）が
-     * 残っているかどうか。判定は MascotService の厳格化版（短文＋状態フレーズ文型）を
-     * 共用し、投稿イベントの判定と食い違わないようにする。
-     * v3.7.2: 一覧は呼び出し側が取得して渡す（取得失敗と不在の区別。§55）。
-     */
-    private fun hasActiveStatusNotification(
-        actives: Array<StatusBarNotification>
-    ): Boolean {
-        val target = Prefs.targetPackage(this) ?: return false
-        for (sbn in actives) {
-            if (sbn.packageName != target) continue
-            if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) continue
-            val extras = sbn.notification?.extras ?: continue
-            val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-            val body = extractBody(extras)
-            if (title.isEmpty() && body.isEmpty()) continue
-            if (MascotService.isStatusNotification(title, body)) return true
-        }
-        return false
-    }
-
-    /**
-     * v3.7.2: アクティブ通知の中に UNKNOWN_TASK カード（タスクカード
-     * らしいがブラウザ／ステータスに分類できない通知）が残っているか
-     * （仕様書 §55）。定期存在確認のループ維持のためだけに使い、
-     * 存在シグナルの送信には使わない（状態を ON にはしない）。
-     */
-    private fun hasActiveUnknownTaskNotification(
-        actives: Array<StatusBarNotification>
-    ): Boolean {
-        val target = Prefs.targetPackage(this) ?: return false
-        for (sbn in actives) {
-            if (sbn.packageName != target) continue
-            if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) continue
-            val extras = sbn.notification?.extras ?: continue
-            val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-            val body = extractBody(extras)
-            if (title.isEmpty() && body.isEmpty()) continue
-            if (MascotService.classifyNotification(title, body) ==
-                MascotService.KIND_UNKNOWN_TASK
-            ) {
-                return true
-            }
-        }
-        return false
+        return ActiveStateCards(browserText, working, unknown)
     }
 
     private fun extractBody(extras: Bundle): String {

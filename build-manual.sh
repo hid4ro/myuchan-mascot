@@ -1,8 +1,22 @@
 #!/bin/bash
-# みゅーちゃん常駐 手動ビルドスクリプト（v3.7.2対応）
+# みゅーちゃん常駐 手動ビルドスクリプト（v3.7.3対応）
 # 背景: このVMでは生TCP（GradleデーモンIPC）とJavaのHTTPS（依存解決）が
 # サンドボックスのネットワークポリシーで遮断されるため、Gradle assembleDebug が使えない。
 # そのため aapt2 / kotlinc / d8 / zipalign / apksigner を直接使う等価パイプラインでビルドする。
+#
+# v3.7.3での変更点:
+# - versionCode 49 / versionName 3.7.3
+# - 成果物は ~/workspace/your_files/myuchan_mascot_v373.apk（旧バージョンのファイルは残す）
+# - 本物のCodex完成品レビューの再レビュー（v3.7.2 不合格）への最小修正
+#   （仕様書 §56）。残っていた不合格理由は1点だけ: 分類の一元化が
+#   投稿時だけで、存在確認（接続時・45秒）と削除経路には従来の独立
+#   判定（isBrowserNotification／isStatusNotification）が残っていた。
+#   SpeechListener の走査を scanActiveStateCards に一本化し、1枚の
+#   カードを classifyNotification の結果で1つの分類だけに数える
+#   （例: タイトル「Browser」・本文「Processing」のカードは BROWSER
+#   のみに数え、作業中の存在確認に重複計上しない）。削除経路も
+#   削除された通知の分類で分岐し、対応する状態だけを解除する。
+#   詳細は qc_v373.md。
 #
 # v3.7.2での変更点:
 # - versionCode 48 / versionName 3.7.2
@@ -509,7 +523,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 48 --version-name 3.7.2
+  --version-code 49 --version-name 3.7.3
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -537,9 +551,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v372.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v373.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v372.apk"
-cp "$OUT/myuchan_mascot_v372.apk" ~/workspace/your_files/myuchan_mascot_v372.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v372.apk
-echo "BUILD OK (v3.7.2)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v373.apk"
+cp "$OUT/myuchan_mascot_v373.apk" ~/workspace/your_files/myuchan_mascot_v373.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v373.apk
+echo "BUILD OK (v3.7.3)"
