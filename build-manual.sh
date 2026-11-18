@@ -1,8 +1,25 @@
 #!/bin/bash
-# みゅーちゃん常駐 手動ビルドスクリプト（v3.8.1対応）
+# みゅーちゃん常駐 手動ビルドスクリプト（v3.8.2対応）
 # 背景: このVMでは生TCP（GradleデーモンIPC）とJavaのHTTPS（依存解決）が
 # サンドボックスのネットワークポリシーで遮断されるため、Gradle assembleDebug が使えない。
 # そのため aapt2 / kotlinc / d8 / zipalign / apksigner を直接使う等価パイプラインでビルドする。
+#
+# v3.8.2での変更点:
+# - versionCode 52 / versionName 3.8.2
+# - 成果物は ~/workspace/your_files/myuchan_mascot_v382.apk（旧バージョンのファイルは残す）
+# - Codex完成品レビュー第2回（v3.8.1、修正後に再レビュー）への修正（仕様書 §59）。
+#   素材は無変更（コードのみ）。
+#   P1 承認待ちで本体モーションが途切れる: 承認プールへの切替時に
+#   承認開始前の古い保留を破棄し、素材終了時の保留消費でも未解決の
+#   承認がある間は承認プール以外への保留を消費しない（未解決の承認が
+#   ある間は承認プールが優先され続ける）。
+#   P2 展開中の小窓復帰: 展開開始時点のステータス採用側を保持し、
+#   展開中は表示されない仮配置で採用側を書き換えない。復帰先は
+#   保持した配置から決める。
+#   P2 承認前の表示が進む: 未解決の承認がある間は、未読の通常
+#   メッセージへの自動進行を止める（承認通知自体への進行と、
+#   割り込まれた表示済みメッセージへの復帰は妨げない）。最後の
+#   要求の解決で自動進行を再開する。詳細は qc_v382.md。
 #
 # v3.8.1での変更点:
 # - versionCode 51 / versionName 3.8.1
@@ -583,7 +600,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 51 --version-name 3.8.1
+  --version-code 52 --version-name 3.8.2
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -611,9 +628,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v381.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v382.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v381.apk"
-cp "$OUT/myuchan_mascot_v381.apk" ~/workspace/your_files/myuchan_mascot_v381.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v381.apk
-echo "BUILD OK (v3.8.1)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v382.apk"
+cp "$OUT/myuchan_mascot_v382.apk" ~/workspace/your_files/myuchan_mascot_v382.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v382.apk
+echo "BUILD OK (v3.8.2)"

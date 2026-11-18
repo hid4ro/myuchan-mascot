@@ -678,8 +678,17 @@ class MascotService : Service() {
         val id: Long,
         val text: String,
         val categoryRes: Int?,
-        var remainingMs: Long
-    )
+        var remainingMs: Long,
+        // v3.8.2: 承認待ちの開始・終了タグの本文か（仕様書 §59、
+        // レビュー第2回 P2）。未解決の承認がある間、未読の通常
+        // メッセージへの自動進行は止めるが、承認通知自体への進行と、
+        // 割り込まれた表示済みメッセージへの復帰は妨げない。
+        val approvalNotice: Boolean = false
+    ) {
+        /** v3.8.2: 一度でも表示対象になったか（割り込みからの復帰先と
+         *  未読メッセージを区別するための記録。§59）。 */
+        var displayed: Boolean = false
+    }
 
     /** 現在の吹き出しセッションの全メッセージ（到着順）。空ならセッションなし。 */
     private val bubbleMessages = ArrayList<BubbleMessage>()
@@ -792,6 +801,17 @@ class MascotService : Service() {
      *  先に試すための記録として使う。保留になって置けなかった場合は
      *  前回の採用側を保持する（検証を通った最後の側を残す）。 */
     private var actualStatusAbove: Boolean? = null
+    /** v3.8.2: 吹き出し展開の開始時点で保持したステータスの採用側
+     *  （仕様書 §59、Codexレビュー第2回 P2）。展開中はステータス
+     *  小窓が隠れるため、その間の配置計算で出た仮の配置を採用側へ
+     *  書き込むと、閉じた後の復帰先が展開前の位置と食い違う。
+     *  展開開始時点の値を保持し、復帰の配置計算は保持した配置から
+     *  決める（展開中に変更された小窓位置は復帰先の計算に使わない）。
+     *  null は保持なし。 */
+    private var expandHeldStatusAbove: Boolean? = null
+    /** v3.8.2: 展開の保持が有効か（展開中の最初の配置計算で立て、
+     *  展開終了後の最初の配置計算で保持値を戻して解く）。 */
+    private var expandHoldActive = false
     /** v3.8: 配置計算の通し番号（配置ID）。配置決定と適用後の実座標
      *  ログに同じIDを付け、計算と実表示の対応を追えるようにする
      *  （仕様書 §57、Codex処方項目1）。 */
@@ -1031,6 +1051,9 @@ class MascotService : Service() {
         var bubbleText: String? = null
         var bubbleCategory: Int? = null
         var bubbleInterrupt = false
+        // v3.8.2: 承認タグの本文は承認通知として印を付ける（仕様書
+        // §59、レビュー第2回 P2 の自動進行抑制の判定用）
+        var bubbleApprovalNotice = false
         var previewOverride: String? = null
         // v3.8: 特殊タグ（承認待ちの開始・終了／ダウンロード完了）は
         // 作業中・ブラウザ状態を解除しない制御系・専用カテゴリ（仕様書 §57）
@@ -1055,6 +1078,7 @@ class MascotService : Service() {
                             // 本文があれば現在の表示へ割り込んで知らせる
                             bubbleText = sp.displayText
                             bubbleInterrupt = true
+                            bubbleApprovalNotice = true
                         }
                     }
                     SPECIAL_APPROVAL_END -> {
@@ -1064,9 +1088,18 @@ class MascotService : Service() {
                         approvalRequestIds.remove(sp.payload)
                         refreshEffect()
                         refreshAnimState()
+                        // v3.8.2: 最後の要求が解決したら、承認待ちの間
+                        // 止めていた吹き出しの自動進行を再開する（仕様書
+                        // §59、レビュー第2回 P2）。本文なしの終了では
+                        // 後段の表示同期が走らないため、ここでタイマーを
+                        // 張り直す。本文ありの場合は後段の syncBubbleView
+                        // でも張られるが、張り替え式なので二重には
+                        // ならない。
+                        if (approvalRequestIds.isEmpty()) refreshBubbleTimer()
                         previewOverride = sp.displayText.ifBlank { "承認待ちが終わりました" }
                         if (!hidden && !suppressed && sp.displayText.isNotBlank()) {
                             bubbleText = sp.displayText
+                            bubbleApprovalNotice = true
                         }
                     }
                     SPECIAL_DOWNLOAD -> {
@@ -1091,8 +1124,9 @@ class MascotService : Service() {
         var bubbleBecameCurrent = false
         val queuedText = bubbleText
         if (queuedText != null) {
-            bubbleBecameCurrent =
-                enqueueBubbleMessage(queuedText, bubbleCategory, bubbleInterrupt)
+            bubbleBecameCurrent = enqueueBubbleMessage(
+                queuedText, bubbleCategory, bubbleInterrupt, bubbleApprovalNotice
+            )
         }
         when {
             isBrowser -> updateBrowserStatus(browserActionText(title, body))
@@ -1542,6 +1576,9 @@ class MascotService : Service() {
         actualBubbleOnRight = null
         // v3.8: ステータス側の採用側の記録も解く（仕様書 §57）
         actualStatusAbove = null
+        // v3.8.2: 展開の配置保持も解く（仕様書 §59）
+        expandHeldStatusAbove = null
+        expandHoldActive = false
         // v3.0: 保留中のデコード結果を無効化してから素材を止める
         animGen++
         stopMascotDrawables()
@@ -2872,6 +2909,23 @@ class MascotService : Service() {
         // 下、下半分にあれば上。本体の移動範囲（上限のしきい値等）自体
         // は変更せず、変えるのは小窓の配置決定だけ。判定は独立関数
         // （bubbleSideOnRight / statusGoesAbove）に切り出してある。
+        // v3.8.2: 展開中の配置保持（仕様書 §59、Codexレビュー第2回
+        // P2）。展開が始まった最初の配置計算で、その時点のステータス
+        // 採用側を保持する。展開中は仮配置で採用側を書き換えない
+        // （下のステータス配置ブロック）ため保持値は展開前の実配置の
+        // まま残り、展開が終わった最初の配置計算では、保持した配置を
+        // 採用側へ戻してから側判定する（復帰先は展開開始時に保持した
+        // 配置から決まる。展開中に変更された小窓位置は使わない）。
+        if (bubbleExpanded) {
+            if (!expandHoldActive) {
+                expandHoldActive = true
+                expandHeldStatusAbove = actualStatusAbove
+            }
+        } else if (expandHoldActive) {
+            expandHoldActive = false
+            actualStatusAbove = expandHeldStatusAbove
+            expandHeldStatusAbove = null
+        }
         // v3.8: 側判定には前回の採用側を渡し、保持が解けた直後の初回
         // でも採用側を先に試せるようにする（仕様書 §57）
         val bubbleOnRight = bubbleSideOnRight(visual, safe, actualBubbleOnRight)
@@ -3085,8 +3139,13 @@ class MascotService : Service() {
             var s = tryStatusSide(statusAbove)
             if (s == null) s = tryStatusSide(!statusAbove)
             chosenStatus = s
-            if (s != null) {
+            if (s != null && !bubbleExpanded) {
                 // 実際に置けた側を採用側として記録する
+                // v3.8.2: 展開中はステータス小窓が隠れており（後段で
+                // chosenStatus は抑制される）、この配置は表示されない
+                // 仮配置なので採用側へは記録しない（仕様書 §59、
+                // レビュー第2回 P2。吹き出し側の採用側が展開中に
+                // 書き換わらないのと対称にする）
                 actualStatusAbove = s.centerY().toFloat() < visual.centerY()
             }
         }
@@ -3776,6 +3835,16 @@ class MascotService : Service() {
             pendingPoolKey = null
             pendingPool = emptyList()
         }
+        // v3.8.2: 承認プールへ切り替えたら、承認開始前に残っていた
+        // 別プールへの保留も破棄する（仕様書 §59、Codexレビュー
+        // 第2回 P1）。保留は素材の終了時点でのみ消費されるため、
+        // 古い保留が残っていると、承認が未解決のまま通常のモーション
+        // 選択がその保留を消費して承認プールから離脱してしまう。
+        // 未解決の承認がある間は承認プールが優先され続けるのが正。
+        if (key == POOL_KEY_APPROVAL) {
+            pendingPoolKey = null
+            pendingPool = emptyList()
+        }
         releasePendingDrawable()
         // 判定矩形はプール依存のため張り替える
         layoutGestureView()
@@ -4042,7 +4111,22 @@ class MascotService : Service() {
         }
         // 2. 保留の消費
         if (dragPhase == DragPhase.NONE) {
-            val pendingKey = pendingPoolKey
+            var pendingKey = pendingPoolKey
+            // v3.8.2: 未解決の承認がある間は承認プールが優先され続ける
+            // （仕様書 §59、Codexレビュー第2回 P1）。承認プール以外への
+            // 保留は承認開始前の古い行き先なので、ここで消費して承認
+            // モーションを途切れさせず、破棄して再解決へ落とす（再解決
+            // 結果は承認プール＝現在のプールになるため、そのまま承認
+            // プール内のローテーションへ進む）。switchAnimPool 側でも
+            // 承認切替時に保留を破棄するが、承認開始と素材終了の順序に
+            // 依存しないよう、消費点でも担保する。
+            if (pendingKey != null && pendingKey != POOL_KEY_APPROVAL &&
+                approvalRequestIds.isNotEmpty()
+            ) {
+                pendingPoolKey = null
+                pendingPool = emptyList()
+                pendingKey = null
+            }
             if (pendingKey != null) {
                 val pool = pendingPool
                 pendingPoolKey = null
@@ -5514,6 +5598,11 @@ class MascotService : Service() {
     /** v3.8: 吹き出し連動のアニメーション状態を表示中メッセージへ揃える。 */
     private fun applyCurrentBubbleToAnimState() {
         val cur = currentBubbleMessage()
+        // v3.8.2: 表示対象になったメッセージを表示済みとして記録する
+        // （仕様書 §59、レビュー第2回 P2。承認待ち中の自動進行の抑制で、
+        // 割り込まれた表示済みメッセージへの復帰と未読メッセージへの
+        // 進行を区別するため）。表示対象の決定はすべて本関数を通る。
+        cur?.displayed = true
         bubbleAnimActive = cur != null
         bubbleCategoryRes = cur?.categoryRes
     }
@@ -5552,6 +5641,24 @@ class MascotService : Service() {
      * 窓が付いていない間は計時せず、実際に表示できた時点から
      * 開始・再開する（再開は呼び出し側が残り時間で行う）。
      */
+    /**
+     * v3.8.2: 未解決の承認がある間、未読の通常メッセージへの自動進行を
+     * 止めるか（仕様書 §59、Codexレビュー第2回 P2）。承認タグが
+     * キューへ入る前に積まれた通常メッセージが自動表示されると、その
+     * 表示が承認を待つ通常表示として残ってしまうため、対象の要求が
+     * 解決されるまでは未読の通常メッセージを表示しない。判定対象は
+     * 自動進行タイマーだけ（手動の見返し・×での前進は利用者の操作
+     * なので止めない）。次のメッセージが承認通知自体の場合と、
+     * 割り込まれた表示済みメッセージへの復帰（§58、P1-3）の場合は
+     * 止めない。次が無い（表示中が末尾）場合も止めない（セッション
+     * 終了は表示の進行ではない）。
+     */
+    private fun autoAdvanceBlockedByApproval(): Boolean {
+        if (approvalRequestIds.isEmpty()) return false
+        val next = bubbleMessages.getOrNull(bubbleIndex + 1) ?: return false
+        return !next.approvalNotice && !next.displayed
+    }
+
     private fun armBubbleTimer() {
         bubbleTimer?.let { handler.removeCallbacks(it) }
         bubbleTimer = null
@@ -5561,6 +5668,10 @@ class MascotService : Service() {
         if (bubbleBrowsing) return
         if (bubbleExpanded) return
         if (!bubbleAttached) return
+        // v3.8.2: 未解決の承認がある間は未読の通常メッセージへ進む
+        // タイマーを張らない（仕様書 §59、P2）。承認の解決時に
+        // handleSpeech 側で張り直される。
+        if (autoAdvanceBlockedByApproval()) return
         val id = cur.id
         val delay = cur.remainingMs.coerceAtLeast(0)
         val r = Runnable {
@@ -5595,7 +5706,10 @@ class MascotService : Service() {
     private fun enqueueBubbleMessage(
         text: String,
         categoryRes: Int?,
-        interrupt: Boolean
+        interrupt: Boolean,
+        // v3.8.2: 承認タグの本文なら true（仕様書 §59、レビュー
+        // 第2回 P2 の自動進行抑制の判定用）
+        approvalNotice: Boolean = false
     ): Boolean {
         // v3.8: セッション終了のフェード中に来たメッセージは、旧
         // セッション（タイマー停止済み）を引き継がず新規セッション
@@ -5608,7 +5722,8 @@ class MascotService : Service() {
             bubbleFadingOut = false
         }
         val msg = BubbleMessage(
-            bubbleNextMessageId++, text, categoryRes, bubbleDurationMsFor(text)
+            bubbleNextMessageId++, text, categoryRes,
+            bubbleDurationMsFor(text), approvalNotice
         )
         if (bubbleMessages.isEmpty()) {
             bubbleMessages.add(msg)
@@ -5649,6 +5764,16 @@ class MascotService : Service() {
      *  状態にはしない（後ろに未読が残っていても残り時間で進み続ける。
      *  仕様書 §58、P1-1）。 */
     private fun advanceBubble() {
+        // v3.8.2: タイマーが張られた後に承認が始まった場合の発火も、
+        // 未読の通常メッセージへは進めない（仕様書 §59、レビュー
+        // 第2回 P2）。表示中のメッセージは維持し、表示済みの残り
+        // 時間は書き戻してから止める（承認の解決後に同じ時間を
+        // 二重に数えないため）。タイマーは張り直さない（解決時に
+        // handleSpeech 側で再開される）。
+        if (autoAdvanceBlockedByApproval()) {
+            disarmBubbleTimer(capture = true)
+            return
+        }
         disarmBubbleTimer()
         if (bubbleIndex < bubbleMessages.lastIndex) {
             bubbleIndex++
