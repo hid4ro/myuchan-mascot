@@ -76,7 +76,7 @@ class MainActivity : Activity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "みゅーちゃん常駐 設定 (v3.8.2)"
+            text = "みゅーちゃん常駐 設定 (v3.8.3)"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setTextColor(0xFF1F2430.toInt())

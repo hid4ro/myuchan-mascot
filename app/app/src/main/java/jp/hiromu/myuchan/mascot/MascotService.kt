@@ -812,6 +812,15 @@ class MascotService : Service() {
     /** v3.8.2: 展開の保持が有効か（展開中の最初の配置計算で立て、
      *  展開終了後の最初の配置計算で保持値を戻して解く）。 */
     private var expandHoldActive = false
+    /** v3.8.3: 展開を閉じた直後のステータス配置で、保持していた側を
+     *  明示的に最初に試すための一回限りの指定（仕様書 §60、
+     *  Codexレビュー第3回 P2）。採用側（actualStatusAbove）を復元
+     *  しても、statusGoesAbove が採用側を使うのは方向保持
+     *  （auxStatusAbove）が空のときだけなので、保持値があっても
+     *  半分基準の決定が優先され、閉じた直後の候補が反対側になる
+     *  場合があった。保持の解放時に立て、ステータス配置を試みた
+     *  時点で消費する。null は指定なし。 */
+    private var statusRestoreAboveFirst: Boolean? = null
     /** v3.8: 配置計算の通し番号（配置ID）。配置決定と適用後の実座標
      *  ログに同じIDを付け、計算と実表示の対応を追えるようにする
      *  （仕様書 §57、Codex処方項目1）。 */
@@ -1579,6 +1588,8 @@ class MascotService : Service() {
         // v3.8.2: 展開の配置保持も解く（仕様書 §59）
         expandHeldStatusAbove = null
         expandHoldActive = false
+        // v3.8.3: 復帰側の先行指定も解く（仕様書 §60）
+        statusRestoreAboveFirst = null
         // v3.0: 保留中のデコード結果を無効化してから素材を止める
         animGen++
         stopMascotDrawables()
@@ -2924,6 +2935,11 @@ class MascotService : Service() {
         } else if (expandHoldActive) {
             expandHoldActive = false
             actualStatusAbove = expandHeldStatusAbove
+            // v3.8.3: 閉じた直後の配置では、保持した側を明示的に
+            // 最初に試す（仕様書 §60、Codexレビュー第3回 P2）。
+            // 採用側の復元だけでは statusGoesAbove が半分基準の
+            // 決定を優先し、保持した側が最初の候補にならない。
+            statusRestoreAboveFirst = expandHeldStatusAbove
             expandHeldStatusAbove = null
         }
         // v3.8: 側判定には前回の採用側を渡し、保持が解けた直後の初回
@@ -3136,8 +3152,22 @@ class MascotService : Service() {
             return if (ok) r else null
         }
         if (statusReady) {
-            var s = tryStatusSide(statusAbove)
-            if (s == null) s = tryStatusSide(!statusAbove)
+            // v3.8.3: 展開を閉じた直後の配置では、保持していた側を
+            // 最初の候補にする（仕様書 §60、Codexレビュー第3回
+            // P2）。安全に収まらない場合だけ反対側を試す。方向保持
+            // （auxStatusAbove）も保持した側へ揃え、次回以降の
+            // 判定で再び反対側が優先されないようにする。
+            val restoreFirst = statusRestoreAboveFirst
+            statusRestoreAboveFirst = null
+            var s: Rect? = null
+            if (restoreFirst != null) {
+                auxStatusAbove = restoreFirst
+                s = tryStatusSide(restoreFirst)
+                if (s == null) s = tryStatusSide(!restoreFirst)
+            } else {
+                s = tryStatusSide(statusAbove)
+                if (s == null) s = tryStatusSide(!statusAbove)
+            }
             chosenStatus = s
             if (s != null && !bubbleExpanded) {
                 // 実際に置けた側を採用側として記録する
@@ -5659,6 +5689,21 @@ class MascotService : Service() {
         return !next.approvalNotice && !next.displayed
     }
 
+    /**
+     * v3.8.3: 現在位置より後ろにある承認通知のうち、最初のものの
+     * 位置（仕様書 §60、Codexレビュー第3回 P2）。自動進行が保留中の
+     * 通常メッセージで止まるときでも、承認通知だけは飛び越えて表示
+     * するための探査。承認通知が無ければ -1。呼び出し側は未解決の
+     * 承認がある文脈でのみ使う。
+     */
+    private fun indexOfApprovalNoticeAhead(): Int {
+        if (bubbleIndex < 0) return -1
+        for (i in bubbleIndex + 1..bubbleMessages.lastIndex) {
+            if (bubbleMessages[i].approvalNotice) return i
+        }
+        return -1
+    }
+
     private fun armBubbleTimer() {
         bubbleTimer?.let { handler.removeCallbacks(it) }
         bubbleTimer = null
@@ -5668,10 +5713,24 @@ class MascotService : Service() {
         if (bubbleBrowsing) return
         if (bubbleExpanded) return
         if (!bubbleAttached) return
+        // v3.8.3: フェードアウト中はタイマーを張らない（仕様書 §60、
+        // Codexレビュー第3回 P3）。吹き出しが閉じる途中で再配置が
+        // 入ると、窓がまだ付いているため !bubbleAttached を通過して
+        // タイマーが再登録されてしまう。最後の承認終了による
+        // タイマー再開も同じ入口（refreshBubbleTimer → 本関数）を
+        // 通るため、ここで一律に止める。新規セッションの開始は
+        // enqueue 側で bubbleFadingOut が解けてから進み、
+        // syncBubbleView でも同フラグは解けるため影響しない。
+        if (bubbleFadingOut) return
         // v3.8.2: 未解決の承認がある間は未読の通常メッセージへ進む
         // タイマーを張らない（仕様書 §59、P2）。承認の解決時に
         // handleSpeech 側で張り直される。
-        if (autoAdvanceBlockedByApproval()) return
+        // v3.8.3: 後ろに承認通知がある場合は例外（仕様書 §60、
+        // レビュー第3回 P2）。発火時に advanceBubble が承認通知へ
+        // 飛び越えるため、タイマーは張る。
+        if (autoAdvanceBlockedByApproval() &&
+            indexOfApprovalNoticeAhead() < 0
+        ) return
         val id = cur.id
         val delay = cur.remainingMs.coerceAtLeast(0)
         val r = Runnable {
@@ -5771,8 +5830,23 @@ class MascotService : Service() {
         // 二重に数えないため）。タイマーは張り直さない（解決時に
         // handleSpeech 側で再開される）。
         if (autoAdvanceBlockedByApproval()) {
-            disarmBubbleTimer(capture = true)
-            return
+            // v3.8.3: 後ろに承認通知がある場合は、保留中の通常
+            // メッセージを飛び越えて承認通知へ進む（仕様書 §60、
+            // Codexレビュー第3回 P2）。承認通知を現在位置の直後へ
+            // 移してから通常どおり進む。保留した通常メッセージ
+            // 同士の到着順はそのまま残り、承認の解決後は保留分から
+            // 再開する（承認通知の表示後に張られるタイマーは、
+            // 解決前は次が保留中の通常メッセージのため止まり、
+            // 解決時は handleSpeech 側の張り直しで再開する）。
+            // 承認通知が無ければ従来どおり、残り時間を書き戻して
+            // 止める。
+            val noticeIndex = indexOfApprovalNoticeAhead()
+            if (noticeIndex < 0) {
+                disarmBubbleTimer(capture = true)
+                return
+            }
+            val notice = bubbleMessages.removeAt(noticeIndex)
+            bubbleMessages.add(bubbleIndex + 1, notice)
         }
         disarmBubbleTimer()
         if (bubbleIndex < bubbleMessages.lastIndex) {
