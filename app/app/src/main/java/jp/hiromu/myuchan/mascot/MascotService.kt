@@ -683,7 +683,12 @@ class MascotService : Service() {
         // レビュー第2回 P2）。未解決の承認がある間、未読の通常
         // メッセージへの自動進行は止めるが、承認通知自体への進行と、
         // 割り込まれた表示済みメッセージへの復帰は妨げない。
-        val approvalNotice: Boolean = false
+        val approvalNotice: Boolean = false,
+        // v3.8.4: 承認開始タグの本文の場合、その要求ID（仕様書
+        // §61、レビュー第4回 P2）。承認終了時に、同じ要求IDの
+        // 未表示の開始通知を取り下げるための照合用。終了タグの
+        // 本文や通常メッセージでは null。
+        val approvalStartRequestId: String? = null
     ) {
         /** v3.8.2: 一度でも表示対象になったか（割り込みからの復帰先と
          *  未読メッセージを区別するための記録。§59）。 */
@@ -813,14 +818,22 @@ class MascotService : Service() {
      *  展開終了後の最初の配置計算で保持値を戻して解く）。 */
     private var expandHoldActive = false
     /** v3.8.3: 展開を閉じた直後のステータス配置で、保持していた側を
-     *  明示的に最初に試すための一回限りの指定（仕様書 §60、
-     *  Codexレビュー第3回 P2）。採用側（actualStatusAbove）を復元
-     *  しても、statusGoesAbove が採用側を使うのは方向保持
-     *  （auxStatusAbove）が空のときだけなので、保持値があっても
-     *  半分基準の決定が優先され、閉じた直後の候補が反対側になる
-     *  場合があった。保持の解放時に立て、ステータス配置を試みた
-     *  時点で消費する。null は指定なし。 */
-    private var statusRestoreAboveFirst: Boolean? = null
+     *  明示的に最初に試すための指定（仕様書 §60、Codexレビュー
+     *  第3回 P2）。採用側（actualStatusAbove）を復元しても、
+     *  statusGoesAbove が採用側を使うのは方向保持（auxStatusAbove）
+     *  が空のときだけなので、保持値があっても半分基準の決定が
+     *  優先され、閉じた直後の候補が反対側になる場合があった。
+     * v3.8.4: 一回限りでは不十分だった（仕様書 §61、レビュー第4回
+     *  P2）。閉じた直後は保持した側を選んでも、先行指定が消費済みの
+     *  次の配置計算では半分基準が再び反対側を選び、本体位置も空き
+     *  領域も同じまま小窓だけが反対側へ移ってしまう。そのため優先を
+     *  「安全に置ける間は維持する」形へ変えた。保持の解放時に立て、
+     *  配置のたびに保持した側を最初の候補にする。保持した側に
+     *  置けた間は維持され、保持した側に安全に置けず反対側へ置けた
+     *  時点で解く（以後は従来の半分基準へ戻る）。どちらにも置けない
+     *  （保留）間は解かない。本体窓の完全な片付けと、小窓が無い
+     *  状態での配置計算でも解く。null は指定なし。 */
+    private var statusRestoredAbove: Boolean? = null
     /** v3.8: 配置計算の通し番号（配置ID）。配置決定と適用後の実座標
      *  ログに同じIDを付け、計算と実表示の対応を追えるようにする
      *  （仕様書 §57、Codex処方項目1）。 */
@@ -1063,6 +1076,9 @@ class MascotService : Service() {
         // v3.8.2: 承認タグの本文は承認通知として印を付ける（仕様書
         // §59、レビュー第2回 P2 の自動進行抑制の判定用）
         var bubbleApprovalNotice = false
+        // v3.8.4: 承認開始タグの本文なら、その要求IDをメッセージへ
+        // 紐づける（仕様書 §61、レビュー第4回 P2）
+        var bubbleApprovalStartId: String? = null
         var previewOverride: String? = null
         // v3.8: 特殊タグ（承認待ちの開始・終了／ダウンロード完了）は
         // 作業中・ブラウザ状態を解除しない制御系・専用カテゴリ（仕様書 §57）
@@ -1088,6 +1104,8 @@ class MascotService : Service() {
                             bubbleText = sp.displayText
                             bubbleInterrupt = true
                             bubbleApprovalNotice = true
+                            // v3.8.4: 要求IDを紐づける（§61）
+                            bubbleApprovalStartId = sp.payload
                         }
                     }
                     SPECIAL_APPROVAL_END -> {
@@ -1095,6 +1113,12 @@ class MascotService : Service() {
                         // v3.8.1: 最後の要求が終われば、その時点で有効な
                         // 下位の状態（ブラウザ・作業中など）へ戻す（§58、P2-2）
                         approvalRequestIds.remove(sp.payload)
+                        // v3.8.4: 同じ要求IDの未表示の開始通知を取り
+                        // 下げる（仕様書 §61、レビュー第4回 P2）。
+                        // 解決済みの開始通知が、未解決の要求の通知
+                        // より先に表示されることを防ぐ。取り下げは
+                        // 後段の終了本文の追加より前に行う。
+                        withdrawUndisplayedApprovalStart(sp.payload)
                         refreshEffect()
                         refreshAnimState()
                         // v3.8.2: 最後の要求が解決したら、承認待ちの間
@@ -1134,7 +1158,8 @@ class MascotService : Service() {
         val queuedText = bubbleText
         if (queuedText != null) {
             bubbleBecameCurrent = enqueueBubbleMessage(
-                queuedText, bubbleCategory, bubbleInterrupt, bubbleApprovalNotice
+                queuedText, bubbleCategory, bubbleInterrupt,
+                bubbleApprovalNotice, bubbleApprovalStartId
             )
         }
         when {
@@ -1588,8 +1613,8 @@ class MascotService : Service() {
         // v3.8.2: 展開の配置保持も解く（仕様書 §59）
         expandHeldStatusAbove = null
         expandHoldActive = false
-        // v3.8.3: 復帰側の先行指定も解く（仕様書 §60）
-        statusRestoreAboveFirst = null
+        // v3.8.3／v3.8.4: 復帰側の優先も解く（仕様書 §60・§61）
+        statusRestoredAbove = null
         // v3.0: 保留中のデコード結果を無効化してから素材を止める
         animGen++
         stopMascotDrawables()
@@ -2848,6 +2873,11 @@ class MascotService : Service() {
             // 表示を「初回表示」として実際の中心で決め直す（§52）
             auxBubbleOnRight = null
             auxStatusAbove = null
+            // v3.8.4: 復帰側の優先も解く（仕様書 §61）。小窓が無い
+            // 状態は表示セッションの終了であり、保持した側の優先は
+            // 次の表示へ持ち越さない（次回は採用側の仕組みで先に
+            // 試される）。
+            statusRestoredAbove = null
             // v3.8: 実際に置いた側（採用側）の記録はここでは解かない
             // （仕様書 §57）。保持が解けた後の再表示で採用側を先に試す
             // ための記録であり、解くのは本体窓の完全な片付け
@@ -2939,7 +2969,9 @@ class MascotService : Service() {
             // 最初に試す（仕様書 §60、Codexレビュー第3回 P2）。
             // 採用側の復元だけでは statusGoesAbove が半分基準の
             // 決定を優先し、保持した側が最初の候補にならない。
-            statusRestoreAboveFirst = expandHeldStatusAbove
+            // v3.8.4: 優先は一回限りで終わらせず、安全に置ける間は
+            // 維持する（仕様書 §61、レビュー第4回 P2）。
+            statusRestoredAbove = expandHeldStatusAbove
             expandHeldStatusAbove = null
         }
         // v3.8: 側判定には前回の採用側を渡し、保持が解けた直後の初回
@@ -3154,19 +3186,37 @@ class MascotService : Service() {
         if (statusReady) {
             // v3.8.3: 展開を閉じた直後の配置では、保持していた側を
             // 最初の候補にする（仕様書 §60、Codexレビュー第3回
-            // P2）。安全に収まらない場合だけ反対側を試す。方向保持
-            // （auxStatusAbove）も保持した側へ揃え、次回以降の
-            // 判定で再び反対側が優先されないようにする。
-            val restoreFirst = statusRestoreAboveFirst
-            statusRestoreAboveFirst = null
+            // P2）。安全に収まらない場合だけ反対側を試す。
+            // v3.8.4: 保持した側の優先は一回で消費せず、安全に
+            // 置ける間は維持する（仕様書 §61、レビュー第4回 P2）。
+            // 一回限りだと、閉じた直後は保持した側へ戻っても、次の
+            // 配置計算で半分基準が反対側を選び、本体位置と空き領域
+            // が同じまま小窓だけが反対側へ移ってしまう。候補の順序
+            // は「保持した側（あれば）→半分基準の決定→反対側」で、
+            // 保持した側に置けた回は方向保持（auxStatusAbove）も
+            // 保持した側へ揃える。保持した側に安全に置けず反対側へ
+            // 置けた時点で優先は解け、以後は従来の半分基準へ戻る。
+            // どちらにも置けない（保留）間は優先を解かない。
+            val restored = statusRestoredAbove
+            val sideOrder = LinkedHashSet<Boolean>()
+            if (restored != null) sideOrder.add(restored)
+            sideOrder.add(statusAbove)
+            sideOrder.add(!statusAbove)
             var s: Rect? = null
-            if (restoreFirst != null) {
-                auxStatusAbove = restoreFirst
-                s = tryStatusSide(restoreFirst)
-                if (s == null) s = tryStatusSide(!restoreFirst)
-            } else {
-                s = tryStatusSide(statusAbove)
-                if (s == null) s = tryStatusSide(!statusAbove)
+            var placedSide: Boolean? = null
+            for (side in sideOrder) {
+                s = tryStatusSide(side)
+                if (s != null) {
+                    placedSide = side
+                    break
+                }
+            }
+            if (restored != null && placedSide != null) {
+                if (placedSide == restored) {
+                    auxStatusAbove = restored
+                } else {
+                    statusRestoredAbove = null
+                }
             }
             chosenStatus = s
             if (s != null && !bubbleExpanded) {
@@ -5699,9 +5749,41 @@ class MascotService : Service() {
     private fun indexOfApprovalNoticeAhead(): Int {
         if (bubbleIndex < 0) return -1
         for (i in bubbleIndex + 1..bubbleMessages.lastIndex) {
-            if (bubbleMessages[i].approvalNotice) return i
+            val m = bubbleMessages[i]
+            if (!m.approvalNotice) continue
+            // v3.8.4: 要求が既に解決済みの開始通知は飛び越し先に
+            // しない（仕様書 §61、レビュー第4回 P2）。通常は承認
+            // 終了時の取り下げ（withdrawUndisplayedApprovalStart）
+            // で残らないが、どの要求の通知か照合しないまま飛び
+            // 越す穴をここでも塞ぐ。
+            val startId = m.approvalStartRequestId
+            if (startId != null && startId !in approvalRequestIds) continue
+            return i
         }
         return -1
+    }
+
+    /**
+     * v3.8.4: 承認終了時に、同じ要求IDの未表示の開始通知をキュー
+     * から取り下げる（仕様書 §61、Codexレビュー第4回 P2）。解決
+     * 済みの要求の「承認してください」という開始通知が、未解決の
+     * 要求の通知より先に飛び越し表示されたり、後から遅れて出たり
+     * することを防ぐ。表示中（現在の位置）のものと表示済みのものは
+     * 取り下げない（既に見たものとして扱う）。現在位置より前に
+     * ある未表示分を消した場合は、表示位置のずれを補正する。
+     */
+    private fun withdrawUndisplayedApprovalStart(requestId: String) {
+        var i = bubbleMessages.lastIndex
+        while (i >= 0) {
+            val m = bubbleMessages[i]
+            if (i != bubbleIndex &&
+                m.approvalStartRequestId == requestId && !m.displayed
+            ) {
+                bubbleMessages.removeAt(i)
+                if (i < bubbleIndex) bubbleIndex--
+            }
+            i--
+        }
     }
 
     private fun armBubbleTimer() {
@@ -5768,7 +5850,10 @@ class MascotService : Service() {
         interrupt: Boolean,
         // v3.8.2: 承認タグの本文なら true（仕様書 §59、レビュー
         // 第2回 P2 の自動進行抑制の判定用）
-        approvalNotice: Boolean = false
+        approvalNotice: Boolean = false,
+        // v3.8.4: 承認開始タグの本文なら、その要求ID（仕様書 §61、
+        // レビュー第4回 P2 の取り下げ照合用）
+        approvalStartRequestId: String? = null
     ): Boolean {
         // v3.8: セッション終了のフェード中に来たメッセージは、旧
         // セッション（タイマー停止済み）を引き継がず新規セッション
@@ -5782,7 +5867,8 @@ class MascotService : Service() {
         }
         val msg = BubbleMessage(
             bubbleNextMessageId++, text, categoryRes,
-            bubbleDurationMsFor(text), approvalNotice
+            bubbleDurationMsFor(text), approvalNotice,
+            approvalStartRequestId
         )
         if (bubbleMessages.isEmpty()) {
             bubbleMessages.add(msg)
