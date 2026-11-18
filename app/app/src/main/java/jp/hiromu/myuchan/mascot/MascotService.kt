@@ -685,6 +685,22 @@ class MascotService : Service() {
     private val bubbleMessages = ArrayList<BubbleMessage>()
     /** 表示中のメッセージのインデックス。セッションなしでは -1。 */
     private var bubbleIndex = -1
+    /**
+     * v3.8.1: 見返し中（過去メッセージの閲覧中）か（仕様書 §58、
+     * Codexレビュー第1回 P1-1）。自動進行は「未読進行」と「見返し」を
+     * 別の状態として持つ。false の間は、表示中メッセージの後ろに
+     * 未読が積まれていても表示中メッセージの残り時間で次へ進む。
+     * true の間は自動で進まない。前後ボタンで末尾以外へ移動したら
+     * true、末尾へ戻ったら false。自動進行・×での前進では false。
+     */
+    private var bubbleBrowsing = false
+    /**
+     * v3.8.1: 直近の表示同期でビューへ反映したメッセージID（仕様書
+     * §58、P1-3）。スクロール位置を先頭へ戻すのは表示メッセージが
+     * 替わったときだけにし、同じメッセージの再同期では読んでいる
+     * 位置を維持するための照合用。
+     */
+    private var bubbleSyncedMessageId = -1L
     /** メッセージIDの採番（タイマーの照合用。単調増加）。 */
     private var bubbleNextMessageId = 1L
     /** 吹き出しが全文展開中か。展開中は自動消去を止め、ステータス小窓を隠す。 */
@@ -1018,7 +1034,7 @@ class MascotService : Service() {
         var previewOverride: String? = null
         // v3.8: 特殊タグ（承認待ちの開始・終了／ダウンロード完了）は
         // 作業中・ブラウザ状態を解除しない制御系・専用カテゴリ（仕様書 §57）
-        var special: SpecialSpeech? = null
+        var special: SpecialTag? = null
         if (!isBrowser && !isStatus) {
             val effText = if (body.isNotBlank()) body else title
             special = parseSpecialTag(effText)
@@ -1028,8 +1044,12 @@ class MascotService : Service() {
                     SPECIAL_APPROVAL_START -> {
                         // 承認待ちの開始: 要求IDを登録し、エフェクトを更新する。
                         // 吹き出しの消去や状態タイマーでは解除しない。
+                        // v3.8.1: 本体の固有モーション（承認プール）へも
+                        // 即時に反映する。本文なしの開始でも切り替わる
+                        // よう、吹き出しの有無に依らず再解決する（§58、P2-2）。
                         approvalRequestIds.add(sp.payload)
                         refreshEffect()
+                        refreshAnimState()
                         previewOverride = sp.displayText.ifBlank { "承認待ちが発生しました" }
                         if (!hidden && !suppressed && sp.displayText.isNotBlank()) {
                             // 本文があれば現在の表示へ割り込んで知らせる
@@ -1039,8 +1059,11 @@ class MascotService : Service() {
                     }
                     SPECIAL_APPROVAL_END -> {
                         // 承認待ちの終了: 同じ要求IDの分だけ解除する
+                        // v3.8.1: 最後の要求が終われば、その時点で有効な
+                        // 下位の状態（ブラウザ・作業中など）へ戻す（§58、P2-2）
                         approvalRequestIds.remove(sp.payload)
                         refreshEffect()
+                        refreshAnimState()
                         previewOverride = sp.displayText.ifBlank { "承認待ちが終わりました" }
                         if (!hidden && !suppressed && sp.displayText.isNotBlank()) {
                             bubbleText = sp.displayText
@@ -1109,72 +1132,9 @@ class MascotService : Service() {
         }
     }
 
-    /** v3.8: 特殊タグの解析結果（種別・要求IDやファイル名・表示本文）。 */
-    private class SpecialSpeech(
-        val kind: Int,
-        val payload: String,
-        val displayText: String
-    )
-
-    /**
-     * v3.8: 文頭の特殊タグを解析する（仕様書 §57）。
-     * 通常タグと同じ文頭形式（「#語」「＃語」「語」＋空白・全角空白・
-     * 改行の区切り）を、承認待ち／承認終了／ダウンロード完了 の3語に
-     * ついてだけ通常タグより先に判定する。本文中の語句やファイル名の
-     * 中の語句では発火しない（判定は文頭の完全一致と区切りのみ）。
-     * - 承認待ち: 「#承認待ち <要求ID> [本文]」。要求IDを登録する。
-     *   本文があれば割り込み表示の対象になる。
-     * - 承認終了: 「#承認終了 <要求ID> [本文]」。同じ要求IDを解除する。
-     * - ダウンロード完了: 「#ダウンロード完了 [ファイル名]」。残り全体を
-     *   ファイル名（表示データ）として取り出し、「ダウンロードが
-     *   完了しました」の文面で出す。ファイル名が空でも完了文は出せる。
-     */
-    private fun parseSpecialTag(text: String): SpecialSpeech? {
-        val words = listOf(
-            "承認待ち" to SPECIAL_APPROVAL_START,
-            "承認終了" to SPECIAL_APPROVAL_END,
-            "ダウンロード完了" to SPECIAL_DOWNLOAD
-        )
-        for ((word, kind) in words) {
-            for (form in listOf("#$word", "＃$word", word)) {
-                if (!text.startsWith(form)) continue
-                val rest = text.substring(form.length)
-                if (rest.isNotEmpty() &&
-                    rest[0] != ' ' && rest[0] != '　' && rest[0] != '\n'
-                ) {
-                    continue
-                }
-                val after = rest.trimStart(' ', '　', '\n')
-                return when (kind) {
-                    SPECIAL_DOWNLOAD -> {
-                        val name = after.trim()
-                        val display = if (name.isEmpty()) {
-                            "ダウンロードが完了しました"
-                        } else {
-                            "ダウンロードが完了しました\n$name"
-                        }
-                        SpecialSpeech(kind, name, display)
-                    }
-                    else -> {
-                        // 先頭トークンが要求ID、残りが表示本文
-                        val sep = after.indexOfFirst {
-                            it == ' ' || it == '　' || it == '\n'
-                        }
-                        if (sep < 0) {
-                            SpecialSpeech(kind, after, "")
-                        } else {
-                            SpecialSpeech(
-                                kind,
-                                after.substring(0, sep),
-                                after.substring(sep + 1).trim()
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        return null
-    }
+    // v3.8.1: 特殊タグの解析（旧・ここの private parseSpecialTag）は、
+    // 分類（classifyNotification）と共有するため companion へ移した
+    // （SpecialTag ／ companion の parseSpecialTag。仕様書 §58、P1-2）。
 
     /**
      * 作業中状態を最新化する: 作業中アニメーションへ切り替え、
@@ -2992,9 +2952,17 @@ class MascotService : Service() {
          * ない、または幅が空き幅を超えて安全領域に収まらない場合は
          * null を返し、その側では吹き出しを出さない。
          */
-        fun bubbleSideRect(onRight: Boolean, sizes: Map<Int, Pair<Int, Int>>): Pair<Rect, Int>? {
+        fun bubbleSideRect(
+            onRight: Boolean,
+            sizes: Map<Int, Pair<Int, Int>>,
+            avoidStatus: Rect? = null
+        ): Pair<Rect, Int>? {
             // 行数の候補は大きい順（full 経路では全行数が、軽量経路では
             // 直近の確定行数だけが sizes に入っている）
+            // v3.8.1: 確定済みのステータス矩形（avoidStatus）との非交差も
+            // 候補ごとの判定に含める（仕様書 §58、P2-1）。行数の大きい
+            // 候補が小窓に触れる場合は、行数を減らした候補がそのまま
+            // ここで通る（退避の第1段）。
             for (lines in sizes.keys.sortedDescending()) {
                 val (w, h) = sizes[lines] ?: continue
                 if (w <= 0 || h <= 0 || h > safe.height()) continue
@@ -3006,8 +2974,48 @@ class MascotService : Service() {
                 val y = (visual.centerY() - h / 2f).toInt()
                     .coerceIn(safe.top, (safe.bottom - h).coerceAtLeast(safe.top))
                 val r = Rect(x, y, x + w, y + h)
-                if (r.withinSafe() && r.avoidsVisual() && r.avoidsObstacles()) {
+                if (r.withinSafe() && r.avoidsVisual() && r.avoidsObstacles() &&
+                    (avoidStatus == null || !Rect.intersects(r, avoidStatus))
+                ) {
                     return r to lines
+                }
+            }
+            return null
+        }
+
+        /**
+         * v3.8.1: 吹き出しの上下退避候補（仕様書 §58、P2-1 の第3段）。
+         * 横位置は bubbleSideRect と同じ側規則のまま、縦位置だけを
+         * 本体の下／上へずらし、左右の候補では収まらなかった場合に
+         * 上下の空き領域を探す。検証条件（安全領域への包含・本体・
+         * 障害物・確定済みステータス矩形との非交差）は他の候補と同一。
+         * 縦の試行順は展開配置と同じく下→上。
+         */
+        fun bubbleVerticalRect(
+            onRight: Boolean,
+            sizes: Map<Int, Pair<Int, Int>>,
+            avoidStatus: Rect?
+        ): Pair<Rect, Int>? {
+            for (lines in sizes.keys.sortedDescending()) {
+                val (w, h) = sizes[lines] ?: continue
+                if (w <= 0 || h <= 0 || h > safe.height()) continue
+                val x = if (onRight) {
+                    (visual.right + gap).toInt()
+                } else {
+                    (visual.left - gap - w).toInt()
+                }
+                val yCandidates = listOf(
+                    (visual.bottom + gap).toInt(),
+                    (visual.top - gap - h).toInt()
+                )
+                for (y in yCandidates) {
+                    val r = Rect(x, y, x + w, y + h)
+                    if (r.withinSafe() && r.avoidsVisual() &&
+                        r.avoidsObstacles() &&
+                        (avoidStatus == null || !Rect.intersects(r, avoidStatus))
+                    ) {
+                        return r to lines
+                    }
                 }
             }
             return null
@@ -3170,10 +3178,13 @@ class MascotService : Service() {
             } else if (bubbleSizes.isEmpty()) {
                 prefResult = "notMeasured"
             } else {
-                side = bubbleSideRect(bubbleOnRight, bubbleSizes)
+                // v3.8.1: 確定済みステータス矩形を候補判定へ渡す（§58、P2-1）
+                side = bubbleSideRect(bubbleOnRight, bubbleSizes, chosenStatus)
                 prefResult = if (side != null) "accepted" else "noFit"
                 if (side != null) bubblePlacedOnRight = bubbleOnRight
             }
+            // v3.8.1: 反対側の測定幅キャップ（上下退避でも使う。§58）
+            var oppCapW = 0
             if (side == null) {
                 // 優先側に置けないため、反対側を1回だけ試す
                 if (oppAvailW < minBubbleW) {
@@ -3181,18 +3192,18 @@ class MascotService : Service() {
                     fallbackResult = "tooNarrow"
                 } else if (full) {
                     // 反対側の空き幅で測り直す
-                    val oppCapW = minOf(dp(BUBBLE_MAX_WIDTH_DP), oppAvailW)
+                    oppCapW = minOf(dp(BUBBLE_MAX_WIDTH_DP), oppAvailW)
                     val measured = HashMap<Int, Pair<Int, Int>>()
                     for (lines in 1..BUBBLE_MAX_LINES) {
                         measured[lines] = measureBubbleWithLines(oppCapW, lines)
                     }
                     oppSizes = measured
-                    side = bubbleSideRect(!bubbleOnRight, measured)
+                    side = bubbleSideRect(!bubbleOnRight, measured, chosenStatus)
                     if (side != null) usedCapW = oppCapW
                     fallbackResult = if (side != null) "accepted" else "noFit"
                 } else {
                     // 軽量経路: 確定寸法のまま反対側を試す
-                    side = bubbleSideRect(!bubbleOnRight, bubbleSizes)
+                    side = bubbleSideRect(!bubbleOnRight, bubbleSizes, chosenStatus)
                     fallbackResult = if (side != null) "accepted" else "noFit"
                 }
                 if (side != null) {
@@ -3204,6 +3215,55 @@ class MascotService : Service() {
                     } else {
                         BubbleHAlign.LEFT
                     }
+                }
+            }
+            if (side == null) {
+                // v3.8.1: 退避の第3段（仕様書 §58、P2-1）。左右の候補が
+                // どちらも成立しない場合は、上下の空き領域を試す。
+                // 優先側→反対側の順で、各側の測定寸法を使う。
+                var vSide: Boolean? = null
+                var vRes: Pair<Rect, Int>? = null
+                if (bubbleSizes.isNotEmpty()) {
+                    vRes = bubbleVerticalRect(bubbleOnRight, bubbleSizes, chosenStatus)
+                    if (vRes != null) vSide = bubbleOnRight
+                }
+                if (vRes == null) {
+                    val oSizes = oppSizes ?: if (full && oppAvailW >= minBubbleW) {
+                        if (oppCapW == 0) {
+                            oppCapW = minOf(dp(BUBBLE_MAX_WIDTH_DP), oppAvailW)
+                        }
+                        val m2 = HashMap<Int, Pair<Int, Int>>()
+                        for (lines in 1..BUBBLE_MAX_LINES) {
+                            m2[lines] = measureBubbleWithLines(oppCapW, lines)
+                        }
+                        oppSizes = m2
+                        m2
+                    } else {
+                        bubbleSizes
+                    }
+                    if (oSizes.isNotEmpty()) {
+                        vRes = bubbleVerticalRect(!bubbleOnRight, oSizes, chosenStatus)
+                        if (vRes != null) vSide = !bubbleOnRight
+                    }
+                }
+                if (vRes != null && vSide != null) {
+                    side = vRes
+                    bubblePlacedOnRight = vSide
+                    usedCapW = if (vSide == bubbleOnRight) {
+                        bubbleCapW
+                    } else if (oppCapW > 0) {
+                        oppCapW
+                    } else {
+                        bubbleCapW
+                    }
+                    if (vSide != bubbleOnRight) {
+                        bubbleHAlign = if (bubbleOnRight) {
+                            BubbleHAlign.RIGHT
+                        } else {
+                            BubbleHAlign.LEFT
+                        }
+                    }
+                    fallbackResult = "vertical"
                 }
             }
             if (side != null) {
@@ -3284,7 +3344,14 @@ class MascotService : Service() {
         }
         // v3.7.1: 実際に置いた側を保持する（優先側 auxBubbleOnRight と
         // 分けて持つ。安全網で保留になった場合は null。§54）
-        actualBubbleOnRight = if (chosenBubble != null) bubblePlacedOnRight else null
+        // v3.8.1: 展開中は採用側を書き換えない（仕様書 §58、281の
+        // 注記）。展開配置は保持中の採用側（展開直前に実際に表示して
+        // いた側）を起点に決めており、閉じた後の初回判定でもその側
+        // から検証させるため、展開中の配置結果では上書きしない。
+        if (!bubbleExpanded) {
+            actualBubbleOnRight =
+                if (chosenBubble != null) bubblePlacedOnRight else null
+        }
         if (wantBubble) {
             val b = chosenBubble
             if (b != null) {
@@ -3352,6 +3419,10 @@ class MascotService : Service() {
                     }
                     bubbleAttached = false
                 }
+                // v3.8.1: 配置保留中は計時を止める（仕様書 §58、
+                // P1-1）。残り時間を保存し、付け直された時点で
+                // 再開する。
+                disarmBubbleTimer(capture = true)
             }
         }
         if (wantStatus) {
@@ -3413,9 +3484,21 @@ class MascotService : Service() {
             val view = rootView
             if (view != null) {
                 view.post {
-                    if (rootView === view) logAuxLayoutActual(reason, layoutId)
+                    // v3.8.1: 実座標は反映後に採取する（仕様書 §58、
+                    // 281の注記）。間に別の配置が入っていたら、旧IDの
+                    // 採取は破棄する（古い配置IDに新しい座標が付く
+                    // 誤対応を防ぐため）。
+                    if (rootView === view && auxLayoutSeq == layoutId) {
+                        logAuxLayoutActual(reason, layoutId)
+                    }
                 }
             }
+        }
+        // v3.8.1: 配置保留が解けて吹き出し窓が付け直されたら、止めて
+        // いた自動進行を残り時間から再開する（仕様書 §58、P1-1）。
+        // 作動中のタイマーは触らない（残り時間の正本はタイマー側）。
+        if (bubbleAttached && bubbleTimer == null) {
+            armBubbleTimer()
         }
         // v3.6.1: 小窓の付け外し（吹き出し・ステータス表示の有無）は
         // 半透明化の条件に含まれるため、レイアウトのたびに再評価する
@@ -3569,8 +3652,9 @@ class MascotService : Service() {
 
     // ---------- v3.0: アニメーションエンジン ----------
     //
-    // 【状態とプール】表示状態は5つで、優先順位は
-    // ブラウザ操作中 ＞ タグ付き通知種別 ＞ 作業中 ＞ 通常メッセージ ＞ 待機。
+    // 【状態とプール】表示状態は6つで、優先順位は
+    // 承認待ち ＞ ブラウザ操作中 ＞ タグ付き通知種別 ＞ 作業中 ＞
+    // 通常メッセージ ＞ 待機（v3.8.1 で承認待ちを追加。仕様書 §58）。
     // resolveAnimPool が各状態フラグ（browserActive / bubbleAnimActive /
     // bubbleCategoryRes / workingActive）から現在のプールを一元的に決める。
     // 上位状態が来たら即時にプールを切り替え、下位へ戻るときもプール単位で
@@ -3599,6 +3683,11 @@ class MascotService : Service() {
      */
     private fun resolveAnimPool(): Pair<String, List<Int>> {
         return when {
+            // v3.8.1: 承認待ちは最優先（仕様書 §58、P2-2）。印だけでなく
+            // 本体にも固有モーションを出す。最後の要求が終了したら、
+            // この解決をやり直して、その時点で有効な下位の状態
+            // （ブラウザ・作業中など）へ戻る。
+            approvalRequestIds.isNotEmpty() -> POOL_KEY_APPROVAL to APPROVAL_POOL
             browserActive -> POOL_KEY_BROWSER to BROWSER_POOL
             bubbleAnimActive && bubbleCategoryRes != null -> {
                 val res = bubbleCategoryRes!!
@@ -3661,6 +3750,12 @@ class MascotService : Service() {
             // 通常メッセージが来た場合も、吹き出しが新メッセージへ差し替わる
             // ため即時に追随する。
             key == POOL_KEY_MESSAGE -> switchAnimPool(key, pool)
+            // v3.8.1: 承認待ちプールへの切替も即時とする（仕様書 §58、
+            // P2-2）。承認は本人の操作待ちを知らせる最優先の状態で、
+            // 保留方式では素材1周ぶん気づくのが遅れるため。承認から
+            // 下位プールへの復帰は保留方式のままで、承認モーションの
+            // 最低1周再生が保証される。
+            key == POOL_KEY_APPROVAL -> switchAnimPool(key, pool)
             !assetsAnimated -> switchAnimPool(key, pool)
             else -> {
                 pendingPoolKey = key
@@ -5411,6 +5506,9 @@ class MascotService : Service() {
         bubbleExpanded = false
         bubbleAppearPending = false
         bubbleFadingOut = false
+        // v3.8.1: 見返し状態とスクロール照合も畳む（§58）
+        bubbleBrowsing = false
+        bubbleSyncedMessageId = -1L
     }
 
     /** v3.8: 吹き出し連動のアニメーション状態を表示中メッセージへ揃える。 */
@@ -5441,12 +5539,18 @@ class MascotService : Service() {
     }
 
     /**
-     * v3.8: 自動進行タイマーを現在の条件で張る。進むのは「末尾の
-     * メッセージを表示中」で「展開していない」ときだけ（処方の
-     * 「タイマーは末尾のメッセージにだけ効く」）。タイマーは
+     * v3.8: 自動進行タイマーを現在の条件で張る。タイマーは
      * メッセージIDに紐づけ、発火時にID・表示位置・展開状態を照合する。
      * 計時は表示開始時点（この張り直しは残り時間ベースなので、
      * 張り直し自体では残りは減らない）。
+     * v3.8.1: 進行条件を「未読進行中（見返しでない）・非展開・窓が
+     * 実際に付いている」に改めた（仕様書 §58、P1-1）。v3.8 の
+     * 「末尾のメッセージを表示中だけ」という条件では、Aの表示中に
+     * Bが積まれると A が末尾でなくなり、表示同期が A のタイマーを
+     * 取り消したまま張り直さず、自動で次へ進まなくなっていた。
+     * 見返し中（bubbleBrowsing）は従来どおり進まない。配置保留で
+     * 窓が付いていない間は計時せず、実際に表示できた時点から
+     * 開始・再開する（再開は呼び出し側が残り時間で行う）。
      */
     private fun armBubbleTimer() {
         bubbleTimer?.let { handler.removeCallbacks(it) }
@@ -5454,15 +5558,16 @@ class MascotService : Service() {
         bubbleTimerDeadlineMs = 0
         bubbleTimerMessageId = -1
         val cur = currentBubbleMessage() ?: return
-        if (bubbleIndex != bubbleMessages.lastIndex) return
+        if (bubbleBrowsing) return
         if (bubbleExpanded) return
+        if (!bubbleAttached) return
         val id = cur.id
         val delay = cur.remainingMs.coerceAtLeast(0)
         val r = Runnable {
             if (bubbleTimerMessageId != id) return@Runnable
             val now = currentBubbleMessage() ?: return@Runnable
             if (now.id != id) return@Runnable
-            if (bubbleIndex != bubbleMessages.lastIndex || bubbleExpanded) {
+            if (bubbleBrowsing || bubbleExpanded) {
                 return@Runnable
             }
             advanceBubble()
@@ -5509,16 +5614,28 @@ class MascotService : Service() {
             bubbleMessages.add(msg)
             bubbleIndex = 0
             bubbleExpanded = false
+            bubbleBrowsing = false
             bubbleAppearPending = true
             applyCurrentBubbleToAnimState()
             return true
         }
+        if (interrupt && bubbleExpanded) {
+            // v3.8.1: 展開中は割り込まない（仕様書 §58、P1-3）。
+            // 承認印は handleSpeech 側で即時に切り替わっており、
+            // 本文は通常の到着順キューへ積むだけにする。表示中の
+            // ID・展開状態・スクロール位置はすべて維持される。
+            bubbleMessages.add(msg)
+            return false
+        }
         if (interrupt) {
             disarmBubbleTimer(capture = true)
             // 表示中メッセージの位置へ挿入し、そのまま表示対象にする
-            // （割り込まれたメッセージは直後へずれ、次に表示される）
+            // （割り込まれたメッセージは直後へずれ、次に表示される。
+            // 割り込みが終われば、残り時間を保持した元のメッセージへ
+            // 復帰する。§58、P1-3）
             bubbleMessages.add(bubbleIndex, msg)
             bubbleExpanded = false
+            bubbleBrowsing = false
             applyCurrentBubbleToAnimState()
             return true
         }
@@ -5527,12 +5644,16 @@ class MascotService : Service() {
         return false
     }
 
-    /** v3.8: 次のメッセージへ進む。後続が無ければセッションを終える。 */
+    /** v3.8: 次のメッセージへ進む。後続が無ければセッションを終える。
+     *  v3.8.1: 自動進行は未読進行の継続なので、進んだ先でも見返し
+     *  状態にはしない（後ろに未読が残っていても残り時間で進み続ける。
+     *  仕様書 §58、P1-1）。 */
     private fun advanceBubble() {
         disarmBubbleTimer()
         if (bubbleIndex < bubbleMessages.lastIndex) {
             bubbleIndex++
             bubbleExpanded = false
+            bubbleBrowsing = false
             applyCurrentBubbleToAnimState()
             refreshAnimState()
             syncBubbleView()
@@ -5551,6 +5672,9 @@ class MascotService : Service() {
         disarmBubbleTimer(capture = true)
         bubbleIndex = target
         bubbleExpanded = false
+        // v3.8.1: 末尾以外への移動は見返し（自動進行を止める）。
+        // 末尾へ戻ったら未読進行へ復帰し、残り時間から数え直す（§58）
+        bubbleBrowsing = target < bubbleMessages.lastIndex
         applyCurrentBubbleToAnimState()
         refreshAnimState()
         syncBubbleView()
@@ -5567,6 +5691,8 @@ class MascotService : Service() {
             disarmBubbleTimer()
             bubbleIndex++
             bubbleExpanded = false
+            // v3.8.1: ×での前進は未読進行として扱う（§58）
+            bubbleBrowsing = false
             applyCurrentBubbleToAnimState()
             refreshAnimState()
             syncBubbleView()
@@ -5711,10 +5837,25 @@ class MascotService : Service() {
                     frame.visibility = View.VISIBLE
                 }
             }
-            // 読み始めは常に先頭から
-            bubbleScrollView?.scrollTo(0, 0)
-            // 表示に同期して自動進行タイマーを張る（表示開始時点から計時）
-            armBubbleTimer()
+            // v3.8.1: スクロールを先頭へ戻すのは表示メッセージが
+            // 替わったときだけ（仕様書 §58、P1-3）。同じメッセージの
+            // 再同期（キュー追加・配置変更など）では、読んでいる
+            // スクロール位置を維持する。
+            if (cur.id != bubbleSyncedMessageId) {
+                bubbleSyncedMessageId = cur.id
+                bubbleScrollView?.scrollTo(0, 0)
+            }
+            // v3.8.1: 計時は窓が実際に付いている間だけ（仕様書 §58、
+            // P1-1）。配置保留で窓が付いていなければ、残り時間を
+            // 保存してタイマーを止める。付け直されたら、レイアウト
+            // 側の再開処理と合わせて残り時間から再開する。作動中の
+            // タイマーは触らない（Aの表示中にBが積まれても、Aの
+            // 残り時間はタイマー側が正本として保持し続ける）。
+            if (bubbleAttached) {
+                if (bubbleTimer == null) armBubbleTimer()
+            } else {
+                disarmBubbleTimer(capture = true)
+            }
         }
     }
 
@@ -6508,6 +6649,17 @@ class MascotService : Service() {
         const val KIND_WORKING = 1
         const val KIND_NORMAL = 2
         const val KIND_UNKNOWN_TASK = 3
+        /**
+         * v3.8.1: 特殊タグ通知（仕様書 §58、P1-2）。文頭の有効な特殊
+         * タグ（承認待ち／承認終了／ダウンロード完了）は、文面分類
+         * （ブラウザ／ステータス／タスクカード語）より先に判定して
+         * この分類にする。投稿・存在確認・削除の全経路が
+         * classifyNotification の結果を共有するため、本文に
+         * 「ブラウザ」「リクエスト」「Completed」等を含んでいても
+         * 特殊タグ処理へ確実に届く。制御系として、自動消去しない・
+         * 状態カードとして数えない・削除でも状態を解除しない。
+         */
+        const val KIND_SPECIAL = 4
         /** v3.8: 特殊タグの種別（parseSpecialTag の戻り値用。仕様書 §57）。 */
         const val SPECIAL_APPROVAL_START = 10
         const val SPECIAL_APPROVAL_END = 11
@@ -6709,6 +6861,8 @@ class MascotService : Service() {
         )
 
         // ---------- v3.0: アニメーションプール ----------
+        /** v3.8.1: 承認待ちプールのキー（仕様書 §58）。 */
+        private const val POOL_KEY_APPROVAL = "APPROVAL"
         private const val POOL_KEY_IDLE = "IDLE"
         private const val POOL_KEY_WORKING = "WORKING"
         private const val POOL_KEY_MESSAGE = "MESSAGE"
@@ -6739,6 +6893,19 @@ class MascotService : Service() {
             R.drawable.anim_work_focus,
             R.drawable.anim_work_patapata,
             R.drawable.anim_work_tailgaze
+        )
+
+        /**
+         * v3.8.1: 承認待ちプール（仕様書 §58、P2-2）。承認待ちの間だけ
+         * 本体へ出す固有モーション。専用素材はまだ無いため、当面は
+         * 既存素材 anim_cat_wake（起床。目を開ける動きで、待機・作業中・
+         * ブラウザ・通常メッセージのどのプールとも重ならない）を
+         * 仮割り当てする。専用素材が採用されたら、このプールの
+         * 中身を差し替えるだけで済む。尺は animDurationMs の
+         * 19,754ms 区分（anim_cat_wake が既に含まれる）。
+         */
+        private val APPROVAL_POOL: List<Int> = listOf(
+            R.drawable.anim_cat_wake
         )
 
         /**
@@ -6928,6 +7095,88 @@ class MascotService : Service() {
             return null
         }
 
+        /** v3.8.1: 特殊タグの解析結果（種別・要求IDやファイル名・表示本文）。 */
+        data class SpecialTag(
+            val kind: Int,
+            val payload: String,
+            val displayText: String
+        )
+
+        /**
+         * v3.8.1: 文頭の特殊タグを解析する（仕様書 §58、P1-2）。
+         * v3.8 ではサービス側の private 関数だったものを、分類
+         * （classifyNotification）と共有するため companion へ移した。
+         * 通常タグと同じ文頭形式（「#語」「＃語」「語」＋空白・全角
+         * 空白・改行の区切り）を、承認待ち／承認終了／ダウンロード
+         * 完了の3語についてだけ判定する。本文中の語句やファイル名の
+         * 中の語句では発火しない（判定は文頭の完全一致と区切りのみ）。
+         * - 承認待ち: 「#承認待ち <要求ID> [本文]」。要求IDを登録する。
+         *   本文があれば割り込み表示の対象になる。
+         * - 承認終了: 「#承認終了 <要求ID> [本文]」。同じ要求IDを解除する。
+         * - ダウンロード完了: 「#ダウンロード完了 [ファイル名]」。残り
+         *   全体をファイル名（表示データ）として取り出し、「ダウン
+         *   ロードが完了しました」の文面で出す。ファイル名が空でも
+         *   完了文は出せる。
+         * v3.8.1 の変更: 承認系は要求IDが必須。IDのない「#承認待ち」
+         * 単体などは無効入力として null を返し、特殊タグ扱いにしない
+         * （空IDが登録される穴の封鎖）。
+         */
+        fun parseSpecialTag(text: String): SpecialTag? {
+            val words = listOf(
+                "承認待ち" to SPECIAL_APPROVAL_START,
+                "承認終了" to SPECIAL_APPROVAL_END,
+                "ダウンロード完了" to SPECIAL_DOWNLOAD
+            )
+            for ((word, kind) in words) {
+                for (form in listOf("#$word", "＃$word", word)) {
+                    if (!text.startsWith(form)) continue
+                    val rest = text.substring(form.length)
+                    if (rest.isNotEmpty() &&
+                        rest[0] != ' ' && rest[0] != '　' && rest[0] != '\n'
+                    ) {
+                        continue
+                    }
+                    val after = rest.trimStart(' ', '　', '\n')
+                    return when (kind) {
+                        SPECIAL_DOWNLOAD -> {
+                            val name = after.trim()
+                            val display = if (name.isEmpty()) {
+                                "ダウンロードが完了しました"
+                            } else {
+                                "ダウンロードが完了しました\n$name"
+                            }
+                            SpecialTag(kind, name, display)
+                        }
+                        else -> {
+                            // 先頭トークンが要求ID、残りが表示本文。
+                            // 要求IDのない承認タグは無効入力として
+                            // 扱い、特殊タグとは認めない
+                            val sep = after.indexOfFirst {
+                                it == ' ' || it == '　' || it == '\n'
+                            }
+                            val id = if (sep < 0) {
+                                after
+                            } else {
+                                after.substring(0, sep)
+                            }
+                            if (id.isBlank()) {
+                                null
+                            } else if (sep < 0) {
+                                SpecialTag(kind, id, "")
+                            } else {
+                                SpecialTag(
+                                    kind,
+                                    id,
+                                    after.substring(sep + 1).trim()
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            return null
+        }
+
         /**
          * ブラウザ通知カードかどうか。対象アプリのブラウザ操作カードは
          * 「状態」であって「メッセージ」ではないため、通常の状態判定
@@ -7092,8 +7341,18 @@ class MascotService : Service() {
          * 本関数ベースに統一し、全経路の一元化が完了した。仕様書 §56）
          * 注意: UNKNOWN_TASK は「現状態を壊さない」ための分類であり、
          * Completed／Failed のカードが来ても作業中状態を ON にはしない。
+         * v3.8.1: 判定順の先頭に特殊タグを追加した（仕様書 §58、
+         * P1-2）。v3.8 では特殊タグの解析がサービス側の処理内に
+         * あり、分類が先に UNKNOWN_TASK／BROWSER へ振り分けた通知は
+         * 特殊タグ処理へ届かなかった（開始だけ通って終了が落ちると
+         * 承認印が残る）。有効な文頭タグは文面分類より先に判定し、
+         * 投稿・存在確認・削除の全経路でこの分類を共有する。
          */
         fun classifyNotification(title: String, body: String): Int {
+            // 判定する文面はサービス側の実効テキスト（本文優先、空なら
+            // タイトル）と揃える
+            val effText = if (body.isNotBlank()) body else title
+            if (parseSpecialTag(effText) != null) return KIND_SPECIAL
             if (isBrowserNotification(title, body)) return KIND_BROWSER
             if (isStatusNotification(title, body)) return KIND_WORKING
             if (looksLikeTaskCard(title, body)) return KIND_UNKNOWN_TASK
@@ -7105,6 +7364,7 @@ class MascotService : Service() {
             KIND_BROWSER -> "browser"
             KIND_WORKING -> "working"
             KIND_UNKNOWN_TASK -> "unknown_task"
+            KIND_SPECIAL -> "special"
             else -> "normal"
         }
 

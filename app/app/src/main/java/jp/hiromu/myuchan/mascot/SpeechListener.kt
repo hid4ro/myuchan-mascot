@@ -101,6 +101,15 @@ import android.util.Log
  * - 削除経路で「状態カードが1枚も残っていない」ことが確定したら、
  *   定期存在確認（45秒ループ）もその場で止める。従来はループ自身の
  *   次回走査まで止まらなかった。
+ *
+ * v3.8.1: 特殊タグ分類の入口一元化（仕様書 §58、P1-2）。
+ * - 分類（MascotService.classifyNotification）が有効な文頭の特殊
+ *   タグ（承認待ち／承認終了／ダウンロード完了）を文面分類より先に
+ *   判定するようになり、KIND_SPECIAL が追加された。本文にタスク
+ *   カードらしい語を含んでいても特殊タグ処理へ届く。
+ * - KIND_SPECIAL は制御系として扱う: 自動消去しない、状態カード
+ *   としての存在確認の対象にしない、削除でも状態を解除しない
+ *   （削除経路の else 節で従来どおり読み捨てる）。
  */
 class SpeechListener : NotificationListenerService() {
 
@@ -268,6 +277,13 @@ class SpeechListener : NotificationListenerService() {
                 guarded = true
                 // カードが残る間は定期存在確認の対象にする（§55）
                 ensureAliveRecheck()
+            }
+            MascotService.KIND_SPECIAL -> {
+                // v3.8.1: 特殊タグ（承認待ち／承認終了／ダウンロード
+                // 完了）は制御系（仕様書 §58）。自動消去せず、状態
+                // カードとしての存在確認の対象にもしない。サービス側
+                // でタグ処理（承認状態・エフェクト・専用カテゴリの
+                // 吹き出し）だけが行われる。
             }
             else -> {
                 // ブラウザ／ステータス: 状態カードが出ている間は定期
@@ -529,7 +545,8 @@ class SpeechListener : NotificationListenerService() {
                 }
                 MascotService.KIND_WORKING -> working = true
                 MascotService.KIND_UNKNOWN_TASK -> unknown = true
-                // KIND_NORMAL は状態カードではないので数えない
+                // KIND_NORMAL と KIND_SPECIAL（v3.8.1）は状態カード
+                // ではないので数えない
             }
         }
         return ActiveStateCards(browserText, working, unknown)

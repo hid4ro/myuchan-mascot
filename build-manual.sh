@@ -1,8 +1,31 @@
 #!/bin/bash
-# みゅーちゃん常駐 手動ビルドスクリプト（v3.8.0対応）
+# みゅーちゃん常駐 手動ビルドスクリプト（v3.8.1対応）
 # 背景: このVMでは生TCP（GradleデーモンIPC）とJavaのHTTPS（依存解決）が
 # サンドボックスのネットワークポリシーで遮断されるため、Gradle assembleDebug が使えない。
 # そのため aapt2 / kotlinc / d8 / zipalign / apksigner を直接使う等価パイプラインでビルドする。
+#
+# v3.8.1での変更点:
+# - versionCode 51 / versionName 3.8.1
+# - 成果物は ~/workspace/your_files/myuchan_mascot_v381.apk（旧バージョンのファイルは残す）
+# - Codex完成品レビュー第1回（v3.8.0、不合格）への修正（仕様書 §58）。
+#   素材は無変更（コードのみ）。
+#   P1-1 吹き出しの自動進行: 未読進行と見返しを別の状態
+#   （bubbleBrowsing）として持ち、表示同期で作動中のタイマーを
+#   取り消さない。配置保留中は計時を止め、付け直された時点から
+#   残り時間で再開する。
+#   P1-2 特殊タグの入口分類: 有効な文頭タグを文面分類より先に
+#   判定する KIND_SPECIAL を分類に追加し、投稿・存在確認・削除で
+#   共有する。要求IDなしの #承認待ち は無効入力。
+#   P1-3 展開中の承認通知: 展開中は承認印だけ即時に切り替え、本文は
+#   キューへ。表示中のID・展開状態・スクロール位置を維持する。
+#   折りたたみ中の割り込みは残り時間付きで元へ復帰させる。
+#   P2-1 吹き出しの退避: 確定した小窓矩形を候補判定へ渡し、行数を
+#   減らす→反対側→上下の空き領域の順で退避させる。
+#   P2-2 承認中の本体モーション: アニメーション選択に承認プール
+#   （最優先・即時切替）を定義し、本文なしの開始タグでも出るように
+#   する。素材は anim_cat_wake の仮割り当て。
+#   281の注記: 展開中は採用側を書き換えず、実座標ログは配置IDの
+#   照合を通った場合だけ採取する。詳細は qc_v381.md。
 #
 # v3.8.0での変更点:
 # - versionCode 50 / versionName 3.8.0
@@ -560,7 +583,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 50 --version-name 3.8.0
+  --version-code 51 --version-name 3.8.1
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -588,9 +611,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v380.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v381.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v380.apk"
-cp "$OUT/myuchan_mascot_v380.apk" ~/workspace/your_files/myuchan_mascot_v380.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v380.apk
-echo "BUILD OK (v3.8.0)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v381.apk"
+cp "$OUT/myuchan_mascot_v381.apk" ~/workspace/your_files/myuchan_mascot_v381.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v381.apk
+echo "BUILD OK (v3.8.1)"
