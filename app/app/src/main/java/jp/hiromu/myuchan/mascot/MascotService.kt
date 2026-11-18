@@ -18,6 +18,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Point
 import android.graphics.Rect
@@ -48,6 +51,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.roundToInt
@@ -553,7 +557,7 @@ class MascotService : Service() {
     private var bubbleAttached = false
     /** v3.5.7: 直近の layoutAuxiliaryWindows で、吹き出しの配置先が確保
      *  できず「保留」になったか。保留中は吹き出し窓を付けず、
-     *  showSpeechBubble は追加を見送る（自動消去タイマーは従来どおり
+     *  syncBubbleView は追加を見送る（自動消去タイマーは従来どおり
      *  進み、状態はタイマー側で片付く）。本体が動いて配置先が確保
      *  できるようになれば、次のレイアウトで自動的に付け直す。 */
     private var bubbleHeldByLayout = false
@@ -657,8 +661,80 @@ class MascotService : Service() {
     private var pinchOrResizeActive = false
 
     private val handler = Handler(Looper.getMainLooper())
-    private var pendingHideBubble: Runnable? = null
+    /** v3.8: 吹き出しのフェードアウト完了ガード用世代（旧 speechGeneration の
+     *  役割を維持。表示時間の管理は吹き出しキュー側のタイマーへ移した）。 */
     private var speechGeneration = 0
+
+    // --- v3.8: 吹き出しのキュー管理（仕様書 §57、bubble_display_spec_20261118） ---
+    /**
+     * v3.8: 吹き出しに載せる1件のメッセージ。remainingMs は「あと何ms
+     * 表示したら次へ進むか」で、タイマーが張られていない間（見返し中・
+     * 展開中・割り込み待ち）の正本になる。タイマー作動中は
+     * bubbleTimerDeadlineMs（uptimeMillis 基準）が正本で、張り替えの
+     * たびに remainingMs へ書き戻すため、配置変更や見返しで残り時間が
+     * リセットされることはない。
+     */
+    private class BubbleMessage(
+        val id: Long,
+        val text: String,
+        val categoryRes: Int?,
+        var remainingMs: Long
+    )
+
+    /** 現在の吹き出しセッションの全メッセージ（到着順）。空ならセッションなし。 */
+    private val bubbleMessages = ArrayList<BubbleMessage>()
+    /** 表示中のメッセージのインデックス。セッションなしでは -1。 */
+    private var bubbleIndex = -1
+    /** メッセージIDの採番（タイマーの照合用。単調増加）。 */
+    private var bubbleNextMessageId = 1L
+    /** 吹き出しが全文展開中か。展開中は自動消去を止め、ステータス小窓を隠す。 */
+    private var bubbleExpanded = false
+    /** 表示中メッセージの自動進行タイマー（メッセージIDと対で管理する）。 */
+    private var bubbleTimer: Runnable? = null
+    /** タイマーの満了時刻（SystemClock.uptimeMillis 基準）。未作動では 0。 */
+    private var bubbleTimerDeadlineMs = 0L
+    /** タイマーが対象にしているメッセージID。-1 は未作動。 */
+    private var bubbleTimerMessageId = -1L
+    /** 吹き出しカード内のスクロール領域（展開時の全文スクロール用）。 */
+    private var bubbleScrollView: ScrollView? = null
+    /** 吹き出しカード下部の見返し操作行（件数＋前後ボタン）。 */
+    private var bubbleNavRow: View? = null
+    private var bubbleCountText: TextView? = null
+    private var bubblePrevButton: TextView? = null
+    private var bubbleNextButton: TextView? = null
+    /** 出現アニメーションが未実施のセッション開始直後か（syncBubbleView が消費する）。 */
+    private var bubbleAppearPending = false
+    /** v3.8: セッション終了のフェードアウトが進行中か。フェード中に
+     * 新着が来たら旧セッションは畳んで新規セッションとして扱う
+     * （タイマーが止まった旧メッセージが表示に残り続けないため）。 */
+    private var bubbleFadingOut = false
+
+    // --- v3.8: 許可・承認待ち状態（仕様書 §57） ---
+    /**
+     * 承認待ち中の要求IDの集合。開始タグ（#承認待ち ID）で追加され、
+     * 終了タグ（#承認終了 ID）でだけ解除される。吹き出しの消去や
+     * 状態タイマー（120秒）の満了では解除しない（Codex処方）。
+     * 1件でも残っていれば承認待ちエフェクトを表示し続ける。
+     */
+    private val approvalRequestIds = LinkedHashSet<String>()
+
+    // --- v3.8: 状態エフェクト（仕様書 §57） ---
+    /** 状態エフェクトの印ビュー（本体窓の子。本体の描画領域に追従する）。 */
+    private var effectView: EffectMarkView? = null
+    /** 現在表示中のエフェクト種別（EFFECT_*）。 */
+    private var effectKind = EFFECT_NONE
+    /** エフェクトの明滅・脈動アニメーター（種別ごとに張り替える）。 */
+    private var effectAnimator: ValueAnimator? = null
+
+    // --- v3.8: 状態タイマーの世代と期限（仕様書 §57、処方項目6） ---
+    /** 作業中状態の世代番号。更新・解除のたびに進み、古いタイマーの
+     *  発火を無効化する。期限は SystemClock.elapsedRealtime 基準で保持し、
+     *  コールバック側でも世代と期限の両方を照合する。 */
+    private var workingStateGen = 0
+    private var workingDeadlineElapsedMs = 0L
+    /** ブラウザ状態の世代番号と期限（作業中と同方式）。 */
+    private var browserStateGen = 0
+    private var browserDeadlineElapsedMs = 0L
 
     // --- v2.3: 本体の出現・消滅トランジション（フェード）の世代管理と進行フラグ ---
     private var overlayTransitionGen = 0
@@ -694,6 +770,16 @@ class MascotService : Service() {
     private var actualBubbleOnRight: Boolean? = null
     /** ステータスの現在の配置方向（true = 本体の上）。null は未決定。 */
     private var auxStatusAbove: Boolean? = null
+    /** v3.8: 直近の配置計算でステータスを実際に置いた側（true = 本体の
+     *  上）。吹き出し側の actualBubbleOnRight と対（仕様書 §57）。
+     *  方向の保持（auxStatusAbove）が解けた後の再表示では、採用側を
+     *  先に試すための記録として使う。保留になって置けなかった場合は
+     *  前回の採用側を保持する（検証を通った最後の側を残す）。 */
+    private var actualStatusAbove: Boolean? = null
+    /** v3.8: 配置計算の通し番号（配置ID）。配置決定と適用後の実座標
+     *  ログに同じIDを付け、計算と実表示の対応を追えるようにする
+     *  （仕様書 §57、Codex処方項目1）。 */
+    private var auxLayoutSeq = 0
 
     // --- v3.7.0: 画面コンテンツ自動回避（仕様書 §53） ---
     /**
@@ -788,8 +874,8 @@ class MascotService : Service() {
                 // ★v3.6.4: 削除の種別ごとに独立解除する方式へ移行したため、
                 // この一括解除は「削除された通知を分類できなかった場合」の
                 // フォールバック専用になった（SpeechListener 側のコメント参照）。
-                clearWorkingStatus()
-                clearBrowserStatus()
+                // ★v3.8: 一括解除は共通処理へ集約した（仕様書 §57）。
+                clearAllStatesForRemoval()
             }
             ACTION_WORKING_REMOVED -> {
                 // v3.6.4: ステータス通知が消え、他のステータス通知も残って
@@ -850,7 +936,8 @@ class MascotService : Service() {
         // v3.6.1: 半透明化の遷移も止める
         cancelTopFade()
         handler.removeCallbacks(fgPollRunnable)
-        pendingHideBubble?.let { handler.removeCallbacks(it) }
+        // v3.8: 吹き出しタイマーも止める（セッション状態は removeBubbleView が畳む）
+        disarmBubbleTimer()
         statusTimeout?.let { handler.removeCallbacks(it) }
         statusTimeout = null
         browserTimeout?.let { handler.removeCallbacks(it) }
@@ -874,7 +961,7 @@ class MascotService : Service() {
      * 実位置で再検証してから現在の画面内へクランプし直し、本体・論理座標・
      * 吹き出しの三者を再び一致させる（仕様書 §28）。
      * 本コールバックが配送されない環境でも、吹き出し表示時の再検証
-     * （showSpeechBubble 内）が同じ修復を行う。
+     * （syncBubbleView 内）が同じ修復を行う。
      */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
@@ -922,22 +1009,74 @@ class MascotService : Service() {
         // （bubbleAnimActive / bubbleCategoryRes）を同期的に確定させる。
         // こうすると後段の clearWorkingStatus 等による状態再解決が、吹き出し状態を
         // 含めた最終形へ直接落ち着く（プールの往復切替を防ぐ）。
+        // v3.8: 吹き出しの実体はキュー（bubbleMessages）になったため、
+        // 確定は enqueueBubbleMessage が担う。セッション開始・割り込みの
+        // ときだけ連動状態が動き、キュー待ちの追加では動かない。
         var bubbleText: String? = null
+        var bubbleCategory: Int? = null
+        var bubbleInterrupt = false
         var previewOverride: String? = null
+        // v3.8: 特殊タグ（承認待ちの開始・終了／ダウンロード完了）は
+        // 作業中・ブラウザ状態を解除しない制御系・専用カテゴリ（仕様書 §57）
+        var special: SpecialSpeech? = null
         if (!isBrowser && !isStatus) {
             val effText = if (body.isNotBlank()) body else title
-            val parsed = parseLeadingTag(effText)
-            val displayText = parsed?.strippedText ?: effText
-            if (parsed != null) previewOverride = displayText
-            if (!hidden && !suppressed && displayText.isNotBlank()) {
-                bubbleCategoryRes = parsed?.categoryRes
-                bubbleAnimActive = true
-                bubbleText = displayText
+            special = parseSpecialTag(effText)
+            val sp = special
+            if (sp != null) {
+                when (sp.kind) {
+                    SPECIAL_APPROVAL_START -> {
+                        // 承認待ちの開始: 要求IDを登録し、エフェクトを更新する。
+                        // 吹き出しの消去や状態タイマーでは解除しない。
+                        approvalRequestIds.add(sp.payload)
+                        refreshEffect()
+                        previewOverride = sp.displayText.ifBlank { "承認待ちが発生しました" }
+                        if (!hidden && !suppressed && sp.displayText.isNotBlank()) {
+                            // 本文があれば現在の表示へ割り込んで知らせる
+                            bubbleText = sp.displayText
+                            bubbleInterrupt = true
+                        }
+                    }
+                    SPECIAL_APPROVAL_END -> {
+                        // 承認待ちの終了: 同じ要求IDの分だけ解除する
+                        approvalRequestIds.remove(sp.payload)
+                        refreshEffect()
+                        previewOverride = sp.displayText.ifBlank { "承認待ちが終わりました" }
+                        if (!hidden && !suppressed && sp.displayText.isNotBlank()) {
+                            bubbleText = sp.displayText
+                        }
+                    }
+                    SPECIAL_DOWNLOAD -> {
+                        // ダウンロード完了: 専用カテゴリ（配達アニメ）で出す
+                        previewOverride = sp.displayText
+                        if (!hidden && !suppressed && sp.displayText.isNotBlank()) {
+                            bubbleText = sp.displayText
+                            bubbleCategory = R.drawable.anim_cat_delivery
+                        }
+                    }
+                }
+            } else {
+                val parsed = parseLeadingTag(effText)
+                val displayText = parsed?.strippedText ?: effText
+                if (parsed != null) previewOverride = displayText
+                if (!hidden && !suppressed && displayText.isNotBlank()) {
+                    bubbleText = displayText
+                    bubbleCategory = parsed?.categoryRes
+                }
             }
+        }
+        var bubbleBecameCurrent = false
+        val queuedText = bubbleText
+        if (queuedText != null) {
+            bubbleBecameCurrent =
+                enqueueBubbleMessage(queuedText, bubbleCategory, bubbleInterrupt)
         }
         when {
             isBrowser -> updateBrowserStatus(browserActionText(title, body))
             isStatus -> updateWorkingStatus()
+            special != null -> {
+                // 制御系・専用カテゴリは作業中／ブラウザ状態に触らない
+            }
             else -> {
                 // 通常（完了系）通知の到着は、作業中・ブラウザ表示の解除条件の1つ
                 clearWorkingStatus()
@@ -957,16 +1096,84 @@ class MascotService : Service() {
                 // 対象アプリ前面。吹き出しは出さない（アプリ内で直接読める）。
             }
             else -> {
-                val text = bubbleText
-                if (text != null) {
+                if (queuedText != null) {
                     // 吹き出し連動の状態（種別/通常メッセージ）へ確実に遷移させる
                     refreshAnimState()
-                    showSpeechBubble(text)
-                    playReactHop()
+                    syncBubbleView()
+                    // v3.8: リアクションのホップは「いま表示が切り替わった」
+                    // メッセージだけ（キュー待ちの追加では跳ねない）
+                    if (bubbleBecameCurrent) playReactHop()
                 }
                 // 状態系・ブラウザ系の通知は吹き出しに出さない（アニメ切替だけに使う）
             }
         }
+    }
+
+    /** v3.8: 特殊タグの解析結果（種別・要求IDやファイル名・表示本文）。 */
+    private class SpecialSpeech(
+        val kind: Int,
+        val payload: String,
+        val displayText: String
+    )
+
+    /**
+     * v3.8: 文頭の特殊タグを解析する（仕様書 §57）。
+     * 通常タグと同じ文頭形式（「#語」「＃語」「語」＋空白・全角空白・
+     * 改行の区切り）を、承認待ち／承認終了／ダウンロード完了 の3語に
+     * ついてだけ通常タグより先に判定する。本文中の語句やファイル名の
+     * 中の語句では発火しない（判定は文頭の完全一致と区切りのみ）。
+     * - 承認待ち: 「#承認待ち <要求ID> [本文]」。要求IDを登録する。
+     *   本文があれば割り込み表示の対象になる。
+     * - 承認終了: 「#承認終了 <要求ID> [本文]」。同じ要求IDを解除する。
+     * - ダウンロード完了: 「#ダウンロード完了 [ファイル名]」。残り全体を
+     *   ファイル名（表示データ）として取り出し、「ダウンロードが
+     *   完了しました」の文面で出す。ファイル名が空でも完了文は出せる。
+     */
+    private fun parseSpecialTag(text: String): SpecialSpeech? {
+        val words = listOf(
+            "承認待ち" to SPECIAL_APPROVAL_START,
+            "承認終了" to SPECIAL_APPROVAL_END,
+            "ダウンロード完了" to SPECIAL_DOWNLOAD
+        )
+        for ((word, kind) in words) {
+            for (form in listOf("#$word", "＃$word", word)) {
+                if (!text.startsWith(form)) continue
+                val rest = text.substring(form.length)
+                if (rest.isNotEmpty() &&
+                    rest[0] != ' ' && rest[0] != '　' && rest[0] != '\n'
+                ) {
+                    continue
+                }
+                val after = rest.trimStart(' ', '　', '\n')
+                return when (kind) {
+                    SPECIAL_DOWNLOAD -> {
+                        val name = after.trim()
+                        val display = if (name.isEmpty()) {
+                            "ダウンロードが完了しました"
+                        } else {
+                            "ダウンロードが完了しました\n$name"
+                        }
+                        SpecialSpeech(kind, name, display)
+                    }
+                    else -> {
+                        // 先頭トークンが要求ID、残りが表示本文
+                        val sep = after.indexOfFirst {
+                            it == ' ' || it == '　' || it == '\n'
+                        }
+                        if (sep < 0) {
+                            SpecialSpeech(kind, after, "")
+                        } else {
+                            SpecialSpeech(
+                                kind,
+                                after.substring(0, sep),
+                                after.substring(sep + 1).trim()
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return null
     }
 
     /**
@@ -977,14 +1184,45 @@ class MascotService : Service() {
      * からも呼ばれる。作業が長引いても表示が途切れないよう、確認のたびに
      * タイマーが張り直される。
      * v2.5: 状態の使い道はアニメーション切替の駆動のみ（ハート表示は廃止）。
+     * v3.8: タイマーは世代番号＋単調時計の期限で管理する（仕様書 §57）。
+     * 更新のたびに世代を進めて古い予約を取り消し、期限を
+     * SystemClock.elapsedRealtime 基準で記録して満了処理を予約する。
+     * コールバック側でも世代と期限を照合し、前面ポーリング側でも期限を
+     * 照合するため、イベントが一切来なくても期限で満了する。
      */
     private fun updateWorkingStatus() {
         workingActive = true
         refreshAnimState()
+        refreshEffect()
+        armWorkingTimeout()
+    }
+
+    /** v3.8: 作業中状態の解除タイマーを張り直す（世代を進め、期限を記録する）。 */
+    private fun armWorkingTimeout() {
+        val gen = ++workingStateGen
+        workingDeadlineElapsedMs = SystemClock.elapsedRealtime() + STATUS_TIMEOUT_MS
         statusTimeout?.let { handler.removeCallbacks(it) }
-        val timeout = Runnable { clearWorkingStatus() }
+        statusTimeout = null
+        scheduleWorkingExpiry(gen)
+    }
+
+    /** v3.8: 満了処理を期限そのものへ予約する（世代・期限の照合つき）。 */
+    private fun scheduleWorkingExpiry(gen: Int) {
+        val remain = (workingDeadlineElapsedMs - SystemClock.elapsedRealtime())
+            .coerceAtLeast(0)
+        val timeout = Runnable {
+            // 世代が進んでいたら（更新・解除済みなら）古い予約として捨てる
+            if (gen != workingStateGen) return@Runnable
+            val left = workingDeadlineElapsedMs - SystemClock.elapsedRealtime()
+            if (left > 0) {
+                // 時計基準のずれで期限前に呼ばれた場合は、残りで張り直す
+                scheduleWorkingExpiry(gen)
+            } else {
+                clearWorkingStatus()
+            }
+        }
         statusTimeout = timeout
-        handler.postDelayed(timeout, STATUS_TIMEOUT_MS)
+        handler.postDelayed(timeout, remain)
     }
 
     /**
@@ -997,13 +1235,195 @@ class MascotService : Service() {
      * 削除のフォールバックだけが使う。
      * v3.0: 解除はフラグを落とすだけで、実際の表示は refreshAnimState が
      * 優先順位（ブラウザ・吹き出し状態が残っていればそちら）で決める。
+     * v3.8: 解除でも世代を進め、張ってあった満了予約を無効化する。
+     * 承認待ち（approvalRequestIds）はここでは解除しない（仕様書 §57）。
      */
     private fun clearWorkingStatus() {
         if (!workingActive && statusTimeout == null) return
+        workingStateGen++
+        workingDeadlineElapsedMs = 0
         workingActive = false
         statusTimeout?.let { handler.removeCallbacks(it) }
         statusTimeout = null
         refreshAnimState()
+        refreshEffect()
+    }
+
+    /**
+     * v3.8: 分類できない通知削除へのフォールバック専用の一括解除
+     * （仕様書 §57、処方項目6の「削除は共通処理に集約」）。
+     * 先に両状態の世代を進めてタイマーをすべて無効化してから、
+     * フラグ・小窓・表示をまとめて畳む。個別の解除は
+     * ACTION_WORKING_REMOVED / ACTION_BROWSER_REMOVED が担う。
+     * 承認待ちはここでも解除しない。
+     */
+    private fun clearAllStatesForRemoval() {
+        if (!workingActive && !browserActive &&
+            statusTimeout == null && browserTimeout == null
+        ) {
+            return
+        }
+        workingStateGen++
+        browserStateGen++
+        workingDeadlineElapsedMs = 0
+        browserDeadlineElapsedMs = 0
+        statusTimeout?.let { handler.removeCallbacks(it) }
+        statusTimeout = null
+        browserTimeout?.let { handler.removeCallbacks(it) }
+        browserTimeout = null
+        val wasBrowser = browserActive
+        workingActive = false
+        browserActive = false
+        browserActionText = ""
+        refreshAnimState()
+        refreshEffect()
+        if (wasBrowser) syncBrowserTextWindow()
+    }
+
+    /**
+     * v3.8: 状態タイマーの期限照合（仕様書 §57）。前面ポーリングと
+     * オーバーレイ再表示のたびに単調時計の期限を確認し、過ぎていれば
+     * 解除する。Handler の遅延実行が止まる状況（深いスリープ等）でも、
+     * 復帰後の最初の照合で満了が確定する。
+     */
+    private fun reconcileStateTimeouts() {
+        val now = SystemClock.elapsedRealtime()
+        if (workingActive && workingDeadlineElapsedMs > 0 &&
+            now >= workingDeadlineElapsedMs
+        ) {
+            clearWorkingStatus()
+        }
+        if (browserActive && browserDeadlineElapsedMs > 0 &&
+            now >= browserDeadlineElapsedMs
+        ) {
+            clearBrowserStatus()
+        }
+    }
+
+    // ---------- v3.8: 状態エフェクト（仕様書 §57） ----------
+
+    /** v3.8: エフェクト種別を現在の状態から解決する（最優先の1種だけ）。 */
+    private fun resolveEffectKind(): Int = when {
+        approvalRequestIds.isNotEmpty() -> EFFECT_APPROVAL
+        browserActive -> EFFECT_BROWSER
+        workingActive -> EFFECT_WORKING
+        else -> EFFECT_NONE
+    }
+
+    /**
+     * v3.8: 状態エフェクトの表示を現在の状態へ同期する。
+     * 優先度は 承認待ち ＞ ブラウザ作業中 ＞ 作業中。同時に有効な状態が
+     * 複数あっても、出すのは最優先の1種だけ（排他表は仕様書 §57）。
+     * 種別が変わらなければ、位置の追従だけを行う。
+     */
+    private fun refreshEffect() {
+        val kind = resolveEffectKind()
+        val view = effectView
+        if (view == null) {
+            // ビューが無い間（未表示）は種別だけ保持しておく
+            effectKind = kind
+            return
+        }
+        if (kind == EFFECT_NONE) {
+            effectAnimator?.cancel()
+            effectAnimator = null
+            effectKind = EFFECT_NONE
+            view.visibility = View.GONE
+            return
+        }
+        view.kind = kind
+        view.visibility = View.VISIBLE
+        layoutEffectView()
+        if (kind != effectKind || effectAnimator == null) {
+            effectKind = kind
+            startEffectPattern(kind)
+        }
+    }
+
+    /**
+     * v3.8: 印を本体の描画領域（表示中素材の不透明外接矩形）の右上へ
+     * 追従配置する。サイズは表示枠幅の約17%（12〜30dp）に抑え、豆粒
+     * サイズでも輪郭や表情を覆わないようにする。位置は窓内座標で
+     * 計算するため、本体の移動には自動で追従する。素材が切り替わった
+     * とき（completeStateFade）とサイズ変更時（applyWindowGeometry）
+     * に呼び直す。
+     */
+    private fun layoutEffectView() {
+        val view = effectView ?: return
+        val frameW = overlayWidthPx()
+        val frameH = overlayHeightPx()
+        if (frameW <= 0 || frameH <= 0) return
+        val visual = mascotVisualBoundsOnScreen()
+        val localRight = visual.right - mascotScreenX()
+        val localTop = visual.top - mascotScreenY()
+        val size = (frameW * 0.17f).toInt().coerceIn(dp(12), dp(30))
+        // 中心を描画領域の右上隅の少し内側に置く
+        val cx = localRight - size * 0.18f
+        val cy = localTop + size * 0.18f
+        val lp = (view.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(size, size)
+        lp.width = size
+        lp.height = size
+        lp.leftMargin = extraLeftPx() +
+            (cx - size / 2f).toInt()
+                .coerceIn(0, (frameW - size).coerceAtLeast(0))
+        lp.topMargin = extraTopPx() +
+            (cy - size / 2f).toInt()
+                .coerceIn(0, (frameH - size).coerceAtLeast(0))
+        view.layoutParams = lp
+    }
+
+    /**
+     * v3.8: 種別ごとの明滅・脈動パターンを開始する。
+     * - 承認待ち: 最も明瞭な、ゆっくりした明滅（1.8秒周期）＋わずかな脈動
+     * - ブラウザ作業中: 二度点滅してから灯り続ける（1.5秒周期）
+     * - 作業中: 短い光をまれに走らせるだけ（2.6秒周期、控えめ）
+     */
+    private fun startEffectPattern(kind: Int) {
+        effectAnimator?.cancel()
+        effectAnimator = null
+        val view = effectView ?: return
+        val duration = when (kind) {
+            EFFECT_APPROVAL -> 1800L
+            EFFECT_BROWSER -> 1500L
+            else -> 2600L
+        }
+        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            this.duration = duration
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.RESTART
+            addUpdateListener { anim ->
+                val t = anim.animatedValue as Float
+                when (kind) {
+                    EFFECT_APPROVAL -> {
+                        val phase = t * 2.0 * Math.PI
+                        view.alpha =
+                            (0.30 + 0.70 * (0.5 - 0.5 * Math.cos(phase)))
+                                .toFloat()
+                        val s = (1.0 + 0.16 * Math.sin(phase)).toFloat()
+                        view.scaleX = s
+                        view.scaleY = s
+                    }
+                    EFFECT_BROWSER -> {
+                        view.alpha = when {
+                            t < 0.10f -> 0.25f
+                            t < 0.22f -> 1f
+                            t < 0.34f -> 0.25f
+                            else -> 1f
+                        }
+                        view.scaleX = 1f
+                        view.scaleY = 1f
+                    }
+                    else -> {
+                        view.alpha = if (t < 0.07f) 1f else 0.4f
+                        view.scaleX = 1f
+                        view.scaleY = 1f
+                    }
+                }
+            }
+        }
+        effectAnimator = animator
+        animator.start()
     }
 
     /**
@@ -1012,16 +1432,41 @@ class MascotService : Service() {
      * 通知イベントのほか、SpeechListener の存在確認（ACTION_BROWSER_ALIVE）からも
      * 呼ばれる。作業中状態とは独立に保持され、ブラウザ終了後はその時点で生きている
      * 下位状態（作業中など）へ戻る。
+     * v3.8: タイマーは作業中状態と同じ世代＋期限方式で管理する（仕様書 §57）。
      */
     private fun updateBrowserStatus(actionText: String) {
         browserActive = true
         if (actionText.isNotBlank()) browserActionText = actionText
         refreshAnimState()
+        refreshEffect()
         syncBrowserTextWindow()
+        armBrowserTimeout()
+    }
+
+    /** v3.8: ブラウザ状態の解除タイマーを張り直す（世代を進め、期限を記録する）。 */
+    private fun armBrowserTimeout() {
+        val gen = ++browserStateGen
+        browserDeadlineElapsedMs = SystemClock.elapsedRealtime() + STATUS_TIMEOUT_MS
         browserTimeout?.let { handler.removeCallbacks(it) }
-        val timeout = Runnable { clearBrowserStatus() }
+        browserTimeout = null
+        scheduleBrowserExpiry(gen)
+    }
+
+    /** v3.8: 満了処理を期限そのものへ予約する（世代・期限の照合つき）。 */
+    private fun scheduleBrowserExpiry(gen: Int) {
+        val remain = (browserDeadlineElapsedMs - SystemClock.elapsedRealtime())
+            .coerceAtLeast(0)
+        val timeout = Runnable {
+            if (gen != browserStateGen) return@Runnable
+            val left = browserDeadlineElapsedMs - SystemClock.elapsedRealtime()
+            if (left > 0) {
+                scheduleBrowserExpiry(gen)
+            } else {
+                clearBrowserStatus()
+            }
+        }
         browserTimeout = timeout
-        handler.postDelayed(timeout, STATUS_TIMEOUT_MS)
+        handler.postDelayed(timeout, remain)
     }
 
     /**
@@ -1030,14 +1475,19 @@ class MascotService : Service() {
      * 確認済み）」「タイムアウト」の3経路（作業中状態と同じ考え方）。
      * v3.6.4: 消滅経路は種別ごとの独立解除（ACTION_BROWSER_REMOVED）が
      * 本線になり、ブラウザだけを落として作業中表示へ戻れるようになった。
+     * v3.8: 解除でも世代を進めて満了予約を無効化する。
+     * 承認待ちはここでも解除しない（仕様書 §57）。
      */
     private fun clearBrowserStatus() {
         if (!browserActive && browserTimeout == null) return
+        browserStateGen++
+        browserDeadlineElapsedMs = 0
         browserActive = false
         browserActionText = ""
         browserTimeout?.let { handler.removeCallbacks(it) }
         browserTimeout = null
         refreshAnimState()
+        refreshEffect()
         syncBrowserTextWindow()
     }
 
@@ -1057,7 +1507,8 @@ class MascotService : Service() {
         if (Prefs.isHidden(this)) return
         // v3.6.0: 退避したら隅フリックのスライド移動は止める
         cancelCornerSlide()
-        pendingHideBubble?.let { handler.removeCallbacks(it) }
+        // v3.8: 吹き出しの自動進行も止める（セッションは removeBubbleView が畳む）
+        disarmBubbleTimer()
         // v2.3: 即時除去ではなく、早めのフェードアウト（160ms）で消す
         removeOverlayViewAnimated()
         Prefs.setHidden(this, true)
@@ -1072,6 +1523,8 @@ class MascotService : Service() {
      */
     private fun showOverlayInternal() {
         Prefs.setHidden(this, false)
+        // v3.8: 復帰時にも状態タイマーの期限を照合する（§57）
+        reconcileStateTimeouts()
         if (!suppressed) {
             if (rootView == null) showOverlay()
             else if (overlayFadingOut) restoreFadingOverlay()
@@ -1115,6 +1568,11 @@ class MascotService : Service() {
         stateFadeTargetLayer = -1
         // v3.6.1: 半透明化の状態も畳む（次回表示は不透明・目標リセットで始まる）
         cancelTopFade()
+        // v3.8: 状態エフェクトの印も畳む（アニメーター停止＋参照解除。§57）
+        effectAnimator?.cancel()
+        effectAnimator = null
+        effectView = null
+        effectKind = EFFECT_NONE
         removeBubbleView()
         removeBrowserTextWindow()
         // v3.6.8: 配置方向の保持も解く（次回表示は初回表示として決める）
@@ -1122,6 +1580,8 @@ class MascotService : Service() {
         auxStatusAbove = null
         // v3.7.1: 実際に置いた側の記録も解く（§54）
         actualBubbleOnRight = null
+        // v3.8: ステータス側の採用側の記録も解く（仕様書 §57）
+        actualStatusAbove = null
         // v3.0: 保留中のデコード結果を無効化してから素材を止める
         animGen++
         stopMascotDrawables()
@@ -1511,6 +1971,10 @@ class MascotService : Service() {
      * 使用状況アクセスが未許可の間は一切干渉しない。
      */
     private fun pollForeground() {
+        // v3.8: 状態タイマーの期限照合（§57）。イベントが来なくても、
+        // 前面ポーリングのたびに単調時計の期限を確認し、過ぎていれば
+        // 解除する（120秒タイマーの「期限そのもの」での満了保証）。
+        reconcileStateTimeouts()
         if (!hasUsageAccess()) return
         val usm = getSystemService(UsageStatsManager::class.java) ?: return
         val now = System.currentTimeMillis()
@@ -1552,7 +2016,9 @@ class MascotService : Service() {
         suppressed = true
         isSuppressed = true
         if (Prefs.isHidden(this)) return // 退避中なら何もしない（再表示もしない）
-        pendingHideBubble?.let { handler.removeCallbacks(it) }
+        // v3.8: 抑制中は吹き出しタイマーを止める（残り時間はメッセージ側に
+        // 保持されるが、抑制の片付けでセッション自体が畳まれる）
+        disarmBubbleTimer()
         // v2.3: 抑制入りもフェードアウトで消す（退避と同じ消滅トランジション）
         removeOverlayViewAnimated()
         updateForegroundNotification()
@@ -1805,6 +2271,16 @@ class MascotService : Service() {
         wrap.addView(stack)
         animWrap = wrap
         container.addView(wrap)
+        // v3.8: 状態エフェクトの印を本体窓の子として置く（仕様書 §57）。
+        // 判定ビューより背面に置き、タッチは受けない。表示の同期は
+        // refreshEffect が担う（素材確定後に位置を追従させる）。
+        val effect = EffectMarkView(this).apply {
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+        }
+        container.addView(effect, FrameLayout.LayoutParams(dp(20), dp(20)))
+        effectView = effect
         // v2.6: 判定ビューを同じ窓の子として最前面に置く（当たり矩形の範囲だけを占める）
         setupGestureView(container)
 
@@ -1843,6 +2319,11 @@ class MascotService : Service() {
             currentAssetRes = 0
             overlayParams = null
             touchView = null
+            // v3.8: エフェクトの印も畳む
+            effectAnimator?.cancel()
+            effectAnimator = null
+            effectView = null
+            effectKind = EFFECT_NONE
             bubbleView = null
             bubbleText = null
             bubbleParams = null
@@ -1869,6 +2350,8 @@ class MascotService : Service() {
             setupAnimatedDrawable(firstDrawable)
             crossfadeToDrawable(firstDrawable, firstRes, animate = false)
         }
+        // v3.8: 状態エフェクトも現在の状態へ同期する（§57）
+        refreshEffect()
         syncBrowserTextWindow()
         // 初回（保存位置なし）は実測サイズで右下へ配置する
         container.post {
@@ -2020,6 +2503,8 @@ class MascotService : Service() {
             return
         }
         layoutGestureView()
+        // v3.8: サイズが変わったらエフェクトの印も追従させる（§57）
+        layoutEffectView()
         layoutAuxiliaryWindows("geometry")
         // v3.6.1: 位置・サイズが変わったら半透明化の条件も変わる
         updateTopFade()
@@ -2272,13 +2757,22 @@ class MascotService : Service() {
      * は実際の中心で初期方向を決める。移動中は方向を保持する。
      * 判定を独立した関数に切り出しているのは、将来の純粋関数分離
      * （AuxPlacementCalculator 化）への布石でもある。
+     * v3.8: 保持（auxBubbleOnRight）が解けた直後の初回は、前回実際に
+     * 置けた側（採用側 adoptedOnRight）を初期方向として先に試す
+     * （仕様書 §57、Codex処方項目1）。採用側が検証で落ちれば、従来
+     * どおり反対側フォールバックが働く。
      */
-    private fun bubbleSideOnRight(visual: RectF, safe: Rect): Boolean {
+    private fun bubbleSideOnRight(
+        visual: RectF,
+        safe: Rect,
+        adoptedOnRight: Boolean? = null
+    ): Boolean {
         val centerX = safe.exactCenterX()
         val current = auxBubbleOnRight
         if (current != null && isAuxMoving()) return current
         val deadband = dp(AUX_HYSTERESIS_DP).toFloat()
         val decided = when {
+            current == null && adoptedOnRight != null -> adoptedOnRight
             current == null -> visual.centerX() <= centerX
             // 右側に出している間は、中心＋不感帯を越えるまでは右側を保持
             current -> visual.centerX() <= centerX + deadband
@@ -2294,13 +2788,21 @@ class MascotService : Service() {
      * ヒステリシス、仕様書 §52）。判定の基準は安全領域の中心。
      * 本体の表示矩形の中心が下半分にあれば true（ステータスは本体の
      * 上に出る）。不感帯と方向保持の考え方は吹き出し側と同様。
+     * v3.8: 保持（auxStatusAbove）が解けた直後の初回は、前回実際に
+     * 置けた側（採用側 adoptedAbove）を初期方向として先に試す
+     * （仕様書 §57、Codex処方項目1）。
      */
-    private fun statusGoesAbove(visual: RectF, safe: Rect): Boolean {
+    private fun statusGoesAbove(
+        visual: RectF,
+        safe: Rect,
+        adoptedAbove: Boolean? = null
+    ): Boolean {
         val centerY = (safe.top + safe.bottom) / 2f
         val current = auxStatusAbove
         if (current != null && isAuxMoving()) return current
         val deadband = dp(AUX_HYSTERESIS_DP).toFloat()
         val decided = when {
+            current == null && adoptedAbove != null -> adoptedAbove
             current == null -> visual.centerY() > centerY
             // 上に出している間は、中心−不感帯を下回るまでは上を保持
             current -> visual.centerY() >= centerY - deadband
@@ -2314,7 +2816,7 @@ class MascotService : Service() {
     /**
     * 吹き出しとブラウザ文小窓の配置を一括で決めて反映する。
     * 呼び出し元: applyWindowGeometry（本体の移動・サイズ変更）、
-    * showSpeechBubble（表示直前）、syncBrowserTextWindow（文面・状態の
+    * syncBubbleView（表示直前）、syncBrowserTextWindow（文面・状態の
     * 変化）、クロスフェードの開始・終了（アンカー矩形の変化）。
     * 移動中（isAuxMoving(): ドラッグ中は毎 MOVE、隅スライド中は毎
     * フレーム呼ばれる）は、実測を省いた軽量経路にする（寸法・行数は
@@ -2327,6 +2829,9 @@ class MascotService : Service() {
     */
     private fun layoutAuxiliaryWindows(reason: String = "unspecified") {
         if (rootView == null) return
+        // v3.8: 配置ID（仕様書 §57）。この回の計算ログと、反映後の実座標
+        // ログに同じIDを付け、計算と実表示の対応を追えるようにする。
+        val layoutId = ++auxLayoutSeq
         val wantBubble = bubbleView != null && bubbleText?.text?.isNotBlank() == true
         val wantStatus = browserTextView != null &&
         browserTextView?.text?.isNotBlank() == true
@@ -2335,8 +2840,10 @@ class MascotService : Service() {
             // 表示を「初回表示」として実際の中心で決め直す（§52）
             auxBubbleOnRight = null
             auxStatusAbove = null
-            // v3.7.1: 実際に置いた側の記録も解く（§54）
-            actualBubbleOnRight = null
+            // v3.8: 実際に置いた側（採用側）の記録はここでは解かない
+            // （仕様書 §57）。保持が解けた後の再表示で採用側を先に試す
+            // ための記録であり、解くのは本体窓の完全な片付け
+            // （removeOverlayView）のときだけにする。
             return
         }
         // v3.6.8: 移動中（ドラッグ・隅スライド）は軽量経路にする
@@ -2405,8 +2912,10 @@ class MascotService : Service() {
         // 下、下半分にあれば上。本体の移動範囲（上限のしきい値等）自体
         // は変更せず、変えるのは小窓の配置決定だけ。判定は独立関数
         // （bubbleSideOnRight / statusGoesAbove）に切り出してある。
-        val bubbleOnRight = bubbleSideOnRight(visual, safe)
-        val statusAbove = statusGoesAbove(visual, safe)
+        // v3.8: 側判定には前回の採用側を渡し、保持が解けた直後の初回
+        // でも採用側を先に試せるようにする（仕様書 §57）
+        val bubbleOnRight = bubbleSideOnRight(visual, safe, actualBubbleOnRight)
+        val statusAbove = statusGoesAbove(visual, safe, actualStatusAbove)
 
         // --- ブラウザ文小窓の寸法（full のときだけ実測し直す） ---
         if (wantStatus && full) measureBrowserText()
@@ -2543,28 +3052,112 @@ class MascotService : Service() {
         // （Codex先生の第6弾レビュー、仕様書 §52）。最終検証（安全
         // 領域への包含・本体の表示矩形との非交差）は後段の安全網でも
         // 担保する。
+        // v3.8: ステータス候補は「安全領域へ寄せてから、補正後の矩形で
+        // 交差を再判定する」方式にした（仕様書 §57、Codex処方項目1）。
+        // 従来は候補が安全領域を少しでもはみ出すと即座に反対側／保留へ
+        // 回していたため、画面最上部などでは「置けるのに保留」になる
+        // 余地があった。候補の作り方（statusRuleRect）は従来どおりで、
+        // 判定だけを補正後ベースに統一する。実際に置けた側は採用側
+        // （actualStatusAbove）として記録し、次回の初回判定で先に試す。
+        var statusDiag = ""
+        fun tryStatusSide(above: Boolean): Rect? {
+            val raw = statusRuleRect(above) ?: return null
+            val r = Rect(raw)
+            // 安全領域へ寄せる（はみ出した分だけ内側へずらす）
+            if (r.left < safe.left) r.offset(safe.left - r.left, 0)
+            if (r.right > safe.right) r.offset(safe.right - r.right, 0)
+            if (r.top < safe.top) r.offset(0, safe.top - r.top)
+            if (r.bottom > safe.bottom) r.offset(0, safe.bottom - r.bottom)
+            // 補正後の矩形で交差を再判定する
+            val ok = r.withinSafe() && r.avoidsVisual() && r.avoidsObstacles()
+            statusDiag += " statusTry(above=$above,raw=$raw,clamped=$r,ok=$ok)"
+            return if (ok) r else null
+        }
         if (statusReady) {
-            var s = statusRuleRect(statusAbove)
-            if (s == null || !s.withinSafe() || !s.avoidsVisual() ||
-                !s.avoidsObstacles()
-            ) {
-                val alt = statusRuleRect(!statusAbove)
-                s = if (alt != null && alt.withinSafe() && alt.avoidsVisual() &&
-                    alt.avoidsObstacles()
-                ) {
-                    alt
-                } else {
-                    null
-                }
-            }
+            var s = tryStatusSide(statusAbove)
+            if (s == null) s = tryStatusSide(!statusAbove)
             chosenStatus = s
+            if (s != null) {
+                // 実際に置けた側を採用側として記録する
+                actualStatusAbove = s.centerY().toFloat() < visual.centerY()
+            }
         }
         // v3.7.1: 吹き出し配置の診断情報（仕様書 §54）。優先側の採否
         // 理由と実際に置いた側を AuxLayout ログへ残し、将来の切り分け
         // （方向判定の問題か、幅測定の問題か）に使う
         var bubbleDiag = ""
         var bubblePlacedOnRight: Boolean? = null
-        if (bubbleReady) {
+        // v3.8: 吹き出し展開中の配置（仕様書 §57）。全文表示のため、
+        // 横は出す側の空き幅（上限は設定上の最大幅）、縦は安全領域の
+        // 62%までを使い、本体との重なりは縦ずらしで避ける。どの縦位置
+        // でも本体に被る場合は、ユーザーの操作で開いた表示を優先して
+        // そのまま置く（後段の安全網は展開中だけ本体交差を免除する）。
+        var expandedDiag = ""
+        if (bubbleExpanded && wantBubble) {
+            var sideRight = actualBubbleOnRight ?: bubbleOnRight
+            var availW = availableBubbleWidth(sideRight)
+            if (availW < minBubbleW &&
+                availableBubbleWidth(!sideRight) >= minBubbleW
+            ) {
+                // 採用側が狭すぎる場合は反対側で展開する
+                sideRight = !sideRight
+                availW = availableBubbleWidth(sideRight)
+            }
+            val wCap = minOf(dp(BUBBLE_MAX_WIDTH_DP), availW)
+            if (wCap >= minBubbleW) {
+                val w: Int
+                val h: Int
+                if (full) {
+                    val fullSize = measureBubbleWithLines(wCap, Int.MAX_VALUE)
+                    w = fullSize.first
+                    val maxH = (safe.height() * 0.62f).toInt().coerceAtLeast(1)
+                    h = minOf(fullSize.second, maxH)
+                    expandedDiag = " expandedFull=${fullSize.first}x${fullSize.second}"
+                } else {
+                    // 軽量経路（移動中）は直近の確定寸法を流用する
+                    w = bubbleWidthPx
+                    h = bubbleHeightPx
+                }
+                if (w > 0 && h > 0) {
+                    val x = if (sideRight) {
+                        (visual.right + gap).toInt()
+                    } else {
+                        (visual.left - gap - w).toInt()
+                    }
+                    val yBase = (visual.centerY() - h / 2f).toInt()
+                        .coerceIn(
+                            safe.top,
+                            (safe.bottom - h).coerceAtLeast(safe.top)
+                        )
+                    var r = Rect(x, yBase, x + w, yBase + h)
+                    if (Rect.intersects(r, visualRect)) {
+                        // 本体の下→上の順に、本体と重ならない縦位置を探す
+                        val belowY = (visual.bottom + gap).toInt()
+                        val aboveY = (visual.top - gap - h).toInt()
+                        for (cy in listOf(belowY, aboveY)) {
+                            val cr = Rect(x, cy, x + w, cy + h)
+                            if (cr.withinSafe() &&
+                                !Rect.intersects(cr, visualRect)
+                            ) {
+                                r = cr
+                                break
+                            }
+                        }
+                    }
+                    chosenBubble = r
+                    chosenBubbleLines = Int.MAX_VALUE
+                    chosenBubbleCapW = wCap
+                    bubblePlacedOnRight = sideRight
+                    bubbleHAlign = if (sideRight) {
+                        BubbleHAlign.LEFT
+                    } else {
+                        BubbleHAlign.RIGHT
+                    }
+                    expandedDiag += " expandedRect=$r"
+                }
+            }
+        }
+        if (bubbleReady && chosenBubble == null) {
             var usedCapW = bubbleCapW
             var side: Pair<Rect, Int>? = null
             var oppSizes: Map<Int, Pair<Int, Int>>? = null
@@ -2638,6 +3231,14 @@ class MascotService : Service() {
                     " chosenRect=${side?.first}"
             }
         }
+        // v3.8: 吹き出し展開中はステータス小窓を一時的に隠す（仕様書
+        // §57）。採用側（actualStatusAbove）は保持されるため、閉じれば
+        // 同じ側へ戻る。展開が続く限り配置計算のたびにここを通るので、
+        // 小窓は付かないままになる。
+        if (bubbleExpanded && chosenStatus != null) {
+            chosenStatus = null
+            statusDiag += " statusSuppressedByExpand=1"
+        }
         // 吹き出しとステータスが互いに交差する場合は、従来どおり
         // 吹き出しを保留にして非交差を保証する
         val decidedBubble = chosenBubble
@@ -2662,11 +3263,13 @@ class MascotService : Service() {
             // v3.7.0: 他アプリの操作要素へ被る場合も同様に保留する（§53）
             chosenStatus = null
         }
-        if (verifyBubble != null &&
+        if (verifyBubble != null && !bubbleExpanded &&
         (!verifyBubble.avoidsVisual() || !verifyBubble.avoidsObstacles())
     ) {
             // v3.6.2: 吹き出しも本体へは被らせない
             // v3.7.0: 他アプリの操作要素へも被らせない（§53）
+            // v3.8: 展開中だけはユーザーが開いた表示を優先し、この
+            // 安全網を免除する（仕様書 §57）
             chosenBubble = null
         }
         val keptBubble = chosenBubble
@@ -2720,13 +3323,21 @@ class MascotService : Service() {
                         }
                     }
                 }
-                // 保留が解けて表示期間中（消去タイマーが生きている）なら
-                // 付け直す。表示直前の追加は showSpeechBubble 側が行う
-                if (!bubbleAttached && bubbleParams != null && pendingHideBubble != null) {
+                // 保留が解けて表示期間中（吹き出しセッションが生きている）
+                // なら付け直す。表示直前の追加は syncBubbleView 側が行う
+                // v3.8: 表示期間の判定はタイマーの有無ではなくキュー
+                // セッションの有無で行う（見返し中・展開中はタイマーが
+                // 止まっているため。仕様書 §57）
+                if (!bubbleAttached && bubbleParams != null &&
+                    currentBubbleMessage() != null
+                ) {
                     try {
                         windowManager?.addView(bubbleView, bubbleParams)
                         bubbleAttached = true
                         bubbleView?.alpha = 1f
+                        // v3.8: レイアウト側で付け直された場合は出現
+                        // アニメーションを済んだものとして扱う
+                        bubbleAppearPending = false
                     } catch (e: Exception) {
                         Log.w("AuxLayout", "failed to add bubble window", e)
                     }
@@ -2796,12 +3407,13 @@ class MascotService : Service() {
         if (full) {
             logAuxLayoutCalc(
                 reason, visualRect, chosenStatus, chosenBubble,
-                missingVisualBounds, bubbleDiag, visual, safe, bubbleOnRight
+                missingVisualBounds, bubbleDiag + statusDiag + expandedDiag,
+                visual, safe, bubbleOnRight, layoutId
             )
             val view = rootView
             if (view != null) {
                 view.post {
-                    if (rootView === view) logAuxLayoutActual(reason)
+                    if (rootView === view) logAuxLayoutActual(reason, layoutId)
                 }
             }
         }
@@ -2851,7 +3463,8 @@ class MascotService : Service() {
         bubbleDiag: String = "",
         visual: RectF? = null,
         safe: Rect? = null,
-        bubbleOnRight: Boolean? = null
+        bubbleOnRight: Boolean? = null,
+        layoutId: Int = 0
     ) {
         fun fmtParams(p: WindowManager.LayoutParams?): String {
             if (p == null) return "null"
@@ -2862,7 +3475,8 @@ class MascotService : Service() {
         val overlapBubble = chosenBubble != null && Rect.intersects(chosenBubble, visualRect)
         Log.d(
             "AuxLayout",
-            "layout reason=$reason logical=($logicalX,$logicalY)" +
+            // v3.8: 配置IDを先頭に付け、適用後の実座標ログと対応付ける（§57）
+            "layout id=$layoutId reason=$reason logical=($logicalX,$logicalY)" +
                 " overlayParams=${fmtParams(overlayParams)}" +
                 " visualRect=$visualRect" +
                 " chosenStatus=$chosenStatus calcOverlapStatus=$overlapStatus" +
@@ -2899,7 +3513,7 @@ class MascotService : Service() {
      * （getLocationOnScreen）・実寸・スケールを、計算側の値（論理座標・
      * LayoutParams）と並べて出す。小窓が1つも付いていない場合は出さない。
      */
-    private fun logAuxLayoutActual(reason: String) {
+    private fun logAuxLayoutActual(reason: String, layoutId: Int = 0) {
         val root = rootView ?: return
         if (!root.isAttachedToWindow) return
         val statusShown = browserTextAttached && browserTextView != null
@@ -2912,7 +3526,9 @@ class MascotService : Service() {
             return
         }
         val sb = StringBuilder()
-        sb.append("actual reason=").append(reason)
+        // v3.8: 計算ログと同じ配置IDを付ける（仕様書 §57）
+        sb.append("actual id=").append(layoutId)
+            .append(" reason=").append(reason)
             .append(" rootActual=(").append(loc[0]).append(',').append(loc[1]).append(')')
             .append(" rootSize=").append(root.width).append('x').append(root.height)
             .append(" rootScale=").append(root.scaleX).append('/').append(root.scaleY)
@@ -3468,6 +4084,8 @@ class MascotService : Service() {
         // v3.5.7: フェードが畳まれたので、小窓のアンカー（描画矩形）は
         // 新素材だけの矩形へ戻す
         fadingOutAssetRes = 0
+        // v3.8: 素材が確定したらエフェクトの印も新しい描画領域へ追従（§57）
+        layoutEffectView()
         layoutAuxiliaryWindows("fadeEnd")
         prefetchNext()
     }
@@ -3560,6 +4178,8 @@ class MascotService : Service() {
         handler.postDelayed(fallback, fadeMs + 100L)
         // v3.5.7: フェード開始で描画矩形が新旧の和集合へ広がるため、
         // 小窓のアンカーを取り直す
+        // v3.8: エフェクトの印も和集合の描画領域へ追従させる（§57）
+        layoutEffectView()
         layoutAuxiliaryWindows("fadeStart")
     }
 
@@ -4597,10 +5217,19 @@ class MascotService : Service() {
             maxLines = BUBBLE_MAX_LINES
             ellipsize = TextUtils.TruncateAt.END
             setOnClickListener {
-                // 吹き出しタップ → 対象アプリを開き、吹き出しだけ消す
-                hideSpeechBubble()
-                openTargetApp()
+                // v3.8: 吹き出しタップ = 全文の展開／折りたたみ（仕様書 §57、
+                // bubble_display_spec の決定）。旧割当（タップで対象アプリを
+                // 開く）は廃止し、アプリ起動は本体タップが担う（従来どおり）。
+                toggleBubbleExpanded()
             }
+        }
+        // v3.8: 本文は ScrollView で包む。折りたたみ時は行数制限で高さが
+        // 決まるためスクロールは実質無効で、展開時だけ全文をスクロール
+        // して読める（窓の高さは配置計算が安全領域の62%までに抑える）。
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(bodyText)
         }
         val close = TextView(this).apply {
             text = "×"
@@ -4609,14 +5238,56 @@ class MascotService : Service() {
             gravity = Gravity.CENTER
             setPadding(dp(6), dp(4), dp(8), dp(6))
             setOnClickListener {
-                // × → 吹き出しだけ消す（本体・アプリには影響しない）
-                hideSpeechBubble()
+                // v3.8: × → 表示中のメッセージを閉じる。後続のメッセージが
+                // あれば次を出し、無ければセッションを終える（本体・アプリ
+                // には影響しない）
+                dismissCurrentBubble()
             }
         }
-        card.addView(bodyText)
+        // v3.8: 見返し操作行（前後ボタン＋件数）。吹き出しに2件以上の
+        // メッセージが溜まっているときだけ出す（仕様書 §57）
+        val prevBtn = TextView(this).apply {
+            text = "◀"
+            setTextColor(0xFF888888.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(2), dp(4), dp(6))
+            setOnClickListener { navigateBubble(-1) }
+        }
+        val countText = TextView(this).apply {
+            setTextColor(0xFF888888.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            setPadding(dp(2), dp(2), dp(2), dp(6))
+        }
+        val nextBtn = TextView(this).apply {
+            text = "▶"
+            setTextColor(0xFF888888.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(2), dp(10), dp(6))
+            setOnClickListener { navigateBubble(1) }
+        }
+        val navRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            addView(prevBtn)
+            addView(countText)
+            addView(nextBtn)
+        }
+        card.addView(scroll)
         card.addView(
             close,
             FrameLayout.LayoutParams(dp(32), dp(32), Gravity.TOP or Gravity.END)
+        )
+        card.addView(
+            navRow,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            )
         )
         frame.addView(
             card,
@@ -4627,6 +5298,11 @@ class MascotService : Service() {
         )
         bubbleView = frame
         bubbleText = bodyText
+        bubbleScrollView = scroll
+        bubbleNavRow = navRow
+        bubbleCountText = countText
+        bubblePrevButton = prevBtn
+        bubbleNextButton = nextBtn
     }
 
     /**
@@ -4656,10 +5332,11 @@ class MascotService : Service() {
      * 吹き出し窓を取り外し、吹き出し関連の状態を全てリセットする。
      * v2.6.2: 吹き出しは別窓のため、WindowManager から除去する。
      * 本体窓には触らないので、本体は動かない。
+     * v3.8: キュー・展開・タイマーのセッション状態もここで畳む
+     * （セッション終了の共通処理。仕様書 §57）。
      */
     private fun removeBubbleView() {
-        pendingHideBubble?.let { handler.removeCallbacks(it) }
-        pendingHideBubble = null
+        clearBubbleSession()
         bubbleView?.let {
             it.animate().cancel()
             if (bubbleAttached) {
@@ -4673,6 +5350,11 @@ class MascotService : Service() {
         bubbleParams = null
         bubbleView = null
         bubbleText = null
+        bubbleScrollView = null
+        bubbleNavRow = null
+        bubbleCountText = null
+        bubblePrevButton = null
+        bubbleNextButton = null
         bubblePlacement = BubblePlacement.NONE
         bubbleWidthPx = 0
         bubbleHeightPx = 0
@@ -4691,10 +5373,9 @@ class MascotService : Service() {
         updateTopFade()
     }
 
-    /** 吹き出しだけを消す（フェードアウト後にビュー除去）。本体は一切動かさない。 */
+    /** 吹き出しセッションを終える（フェードアウト後にビュー除去）。本体は一切動かさない。 */
     private fun hideSpeechBubble() {
-        pendingHideBubble?.let { handler.removeCallbacks(it) }
-        pendingHideBubble = null
+        disarmBubbleTimer()
         speechGeneration++
         val gen = speechGeneration
         val frame = bubbleView ?: return
@@ -4703,6 +5384,8 @@ class MascotService : Service() {
             removeBubbleView()
             return
         }
+        // v3.8: フェード中の到着は新規セッションとして扱う（enqueue 側）
+        bubbleFadingOut = true
         frame.animate().cancel()
         frame.animate()
             .alpha(0f)
@@ -4714,18 +5397,222 @@ class MascotService : Service() {
             .start()
     }
 
+    // ---------- v3.8: 吹き出しキュー管理（仕様書 §57） ----------
+
+    /** 表示中のメッセージ（セッションが無ければ null）。 */
+    private fun currentBubbleMessage(): BubbleMessage? =
+        bubbleMessages.getOrNull(bubbleIndex)
+
+    /** v3.8: 吹き出しセッションの状態を畳む（キュー・展開・タイマー）。 */
+    private fun clearBubbleSession() {
+        disarmBubbleTimer()
+        bubbleMessages.clear()
+        bubbleIndex = -1
+        bubbleExpanded = false
+        bubbleAppearPending = false
+        bubbleFadingOut = false
+    }
+
+    /** v3.8: 吹き出し連動のアニメーション状態を表示中メッセージへ揃える。 */
+    private fun applyCurrentBubbleToAnimState() {
+        val cur = currentBubbleMessage()
+        bubbleAnimActive = cur != null
+        bubbleCategoryRes = cur?.categoryRes
+    }
+
     /**
-     * 吹き出しを表示する。
-     * v3.0: 表示文は呼び出し側（handleSpeech）で確定済みのものを渡す。
-     * 本文のみ表示（v2.3）・タイトルフォールバック・文頭タグの除去（v3.0）は
-     * 全て handleSpeech 側で行う。吹き出し連動のアニメーション状態
-     * （bubbleAnimActive / bubbleCategoryRes）も handleSpeech が同期的に
-     * 設定済みで、吹き出しが消えるときに removeBubbleView が解除する。
+     * v3.8: 自動進行タイマーを止める。capture=true のときは、作動中
+     * だった分の残り時間を表示中メッセージへ書き戻す（見返し・展開・
+     * 割り込み・配置変更で残り時間がリセットされないための要）。
      */
-    private fun showSpeechBubble(text: String) {
+    private fun disarmBubbleTimer(capture: Boolean = false) {
+        bubbleTimer?.let { handler.removeCallbacks(it) }
+        bubbleTimer = null
+        if (capture && bubbleTimerMessageId >= 0) {
+            val cur = currentBubbleMessage()
+            if (cur != null && cur.id == bubbleTimerMessageId) {
+                cur.remainingMs =
+                    (bubbleTimerDeadlineMs - SystemClock.uptimeMillis())
+                        .coerceAtLeast(0)
+            }
+        }
+        bubbleTimerDeadlineMs = 0
+        bubbleTimerMessageId = -1
+    }
+
+    /**
+     * v3.8: 自動進行タイマーを現在の条件で張る。進むのは「末尾の
+     * メッセージを表示中」で「展開していない」ときだけ（処方の
+     * 「タイマーは末尾のメッセージにだけ効く」）。タイマーは
+     * メッセージIDに紐づけ、発火時にID・表示位置・展開状態を照合する。
+     * 計時は表示開始時点（この張り直しは残り時間ベースなので、
+     * 張り直し自体では残りは減らない）。
+     */
+    private fun armBubbleTimer() {
+        bubbleTimer?.let { handler.removeCallbacks(it) }
+        bubbleTimer = null
+        bubbleTimerDeadlineMs = 0
+        bubbleTimerMessageId = -1
+        val cur = currentBubbleMessage() ?: return
+        if (bubbleIndex != bubbleMessages.lastIndex) return
+        if (bubbleExpanded) return
+        val id = cur.id
+        val delay = cur.remainingMs.coerceAtLeast(0)
+        val r = Runnable {
+            if (bubbleTimerMessageId != id) return@Runnable
+            val now = currentBubbleMessage() ?: return@Runnable
+            if (now.id != id) return@Runnable
+            if (bubbleIndex != bubbleMessages.lastIndex || bubbleExpanded) {
+                return@Runnable
+            }
+            advanceBubble()
+        }
+        bubbleTimer = r
+        bubbleTimerMessageId = id
+        bubbleTimerDeadlineMs = SystemClock.uptimeMillis() + delay
+        handler.postDelayed(r, delay)
+    }
+
+    /** v3.8: 残り時間を保存してからタイマーを張り直す（イベント共通手順）。 */
+    private fun refreshBubbleTimer() {
+        disarmBubbleTimer(capture = true)
+        armBubbleTimer()
+    }
+
+    /**
+     * v3.8: 吹き出しキューへメッセージを追加する（仕様書 §57）。
+     * セッションが無ければ開始し、表示中のセッションへは末尾へ積む
+     * （到着順キュー）。interrupt=true（承認待ちの開始で本文がある場合）
+     * だけは、表示中メッセージの残り時間を保存したうえで割り込んで
+     * 即時表示し、割り込まれたメッセージは次に回す。
+     * 戻り値: このメッセージが即時に表示対象になったか（開始・割り込み）。
+     */
+    private fun enqueueBubbleMessage(
+        text: String,
+        categoryRes: Int?,
+        interrupt: Boolean
+    ): Boolean {
+        // v3.8: セッション終了のフェード中に来たメッセージは、旧
+        // セッション（タイマー停止済み）を引き継がず新規セッション
+        // として扱う。フェードの除去予約は、この後の syncBubbleView
+        // が世代を進めることで無効化される。
+        if (bubbleFadingOut) {
+            bubbleMessages.clear()
+            bubbleIndex = -1
+            bubbleExpanded = false
+            bubbleFadingOut = false
+        }
+        val msg = BubbleMessage(
+            bubbleNextMessageId++, text, categoryRes, bubbleDurationMsFor(text)
+        )
+        if (bubbleMessages.isEmpty()) {
+            bubbleMessages.add(msg)
+            bubbleIndex = 0
+            bubbleExpanded = false
+            bubbleAppearPending = true
+            applyCurrentBubbleToAnimState()
+            return true
+        }
+        if (interrupt) {
+            disarmBubbleTimer(capture = true)
+            // 表示中メッセージの位置へ挿入し、そのまま表示対象にする
+            // （割り込まれたメッセージは直後へずれ、次に表示される）
+            bubbleMessages.add(bubbleIndex, msg)
+            bubbleExpanded = false
+            applyCurrentBubbleToAnimState()
+            return true
+        }
+        bubbleMessages.add(msg)
+        // 表示中メッセージは変わらないため、タイマーにも触らない
+        return false
+    }
+
+    /** v3.8: 次のメッセージへ進む。後続が無ければセッションを終える。 */
+    private fun advanceBubble() {
+        disarmBubbleTimer()
+        if (bubbleIndex < bubbleMessages.lastIndex) {
+            bubbleIndex++
+            bubbleExpanded = false
+            applyCurrentBubbleToAnimState()
+            refreshAnimState()
+            syncBubbleView()
+            armBubbleTimer()
+        } else {
+            hideSpeechBubble()
+        }
+    }
+
+    /** v3.8: 前後のメッセージへ見返し移動する（範囲外は端で止まる）。 */
+    private fun navigateBubble(delta: Int) {
+        if (bubbleMessages.isEmpty()) return
+        val target = (bubbleIndex + delta)
+            .coerceIn(0, bubbleMessages.lastIndex)
+        if (target == bubbleIndex) return
+        disarmBubbleTimer(capture = true)
+        bubbleIndex = target
+        bubbleExpanded = false
+        applyCurrentBubbleToAnimState()
+        refreshAnimState()
+        syncBubbleView()
+        armBubbleTimer()
+    }
+
+    /**
+     * v3.8: ×ボタン。表示中のメッセージを閉じ、後続があれば次を出す。
+     * 無ければセッションを終える（従来の「吹き出しだけ消す」と等価）。
+     */
+    private fun dismissCurrentBubble() {
+        if (currentBubbleMessage() == null) return
+        if (bubbleIndex < bubbleMessages.lastIndex) {
+            disarmBubbleTimer()
+            bubbleIndex++
+            bubbleExpanded = false
+            applyCurrentBubbleToAnimState()
+            refreshAnimState()
+            syncBubbleView()
+            armBubbleTimer()
+        } else {
+            hideSpeechBubble()
+        }
+    }
+
+    /**
+     * v3.8: 吹き出し本文のタップで全文を展開／折りたたみする。
+     * 展開中は自動消去を止め（残り時間は保存される）、ステータス小窓は
+     * 配置計算側で一時的に隠れる。閉じたら残り時間から再開する。
+     * 展開中の新着はキューへ積まれるだけで、読んでいる表示は維持される
+     * （enqueue が表示中メッセージを動かさないため）。
+     */
+    private fun toggleBubbleExpanded() {
+        if (currentBubbleMessage() == null) return
+        if (bubbleExpanded) {
+            bubbleExpanded = false
+            syncBubbleView()
+            armBubbleTimer()
+        } else {
+            disarmBubbleTimer(capture = true)
+            bubbleExpanded = true
+            syncBubbleView()
+        }
+    }
+
+    /**
+     * v3.8: 吹き出しの表示をキュー状態へ同期する（旧 showSpeechBubble の
+     * 後継。仕様書 §57）。表示中メッセージの本文・件数行・展開状態を
+     * ビューへ反映し、配置は layoutAuxiliaryWindows へ委ねる。
+     * 出現アニメーションはセッション開始時だけにし、進行・見返しでは
+     * 文面の差し替えだけにする。タイマーは表示に同期してここで張る
+     * （表示開始時点から計時するため）。
+     * 表示文と連動状態（種別）は呼び出し側（handleSpeech →
+     * enqueueBubbleMessage）が確定済み。
+     */
+    private fun syncBubbleView() {
         handler.post {
+            val cur = currentBubbleMessage()
+            if (cur == null) return@post
             if (rootView == null) {
-                // 吹き出しを出せない場合は、連動するアニメーション状態も戻す
+                // 吹き出しを出せない場合は、セッションと連動状態も戻す
+                clearBubbleSession()
                 bubbleAnimActive = false
                 bubbleCategoryRes = null
                 refreshAnimState()
@@ -4734,11 +5621,32 @@ class MascotService : Service() {
             // v2.6.3: 配置計算の前に、本体窓の実位置で論理座標を再検証する
             // （回転等でずれた基準座標のまま吹き出しを出さないため。仕様書 §28）
             reconcileLogicalPositionWithWindow()
-            if (text.isBlank()) return@post
             val wm = windowManager ?: return@post
             ensureBubbleView()
             val frame = bubbleView ?: return@post
-            bubbleText?.text = text
+            // フェードアウト中の除去予約（hideSpeechBubble）を無効化する
+            speechGeneration++
+            bubbleFadingOut = false
+            bubbleText?.text = cur.text
+            // 展開状態の反映（行数の最終確定は配置計算側でも行う）
+            bubbleText?.maxLines =
+                if (bubbleExpanded) Int.MAX_VALUE else BUBBLE_MAX_LINES
+            bubbleText?.ellipsize =
+                if (bubbleExpanded) null else TextUtils.TruncateAt.END
+            // 件数行は2件以上のときだけ出し、本文の下余白を確保する
+            val multi = bubbleMessages.size > 1
+            bubbleNavRow?.visibility = if (multi) View.VISIBLE else View.GONE
+            if (multi) {
+                bubbleCountText?.text = "${bubbleIndex + 1} / ${bubbleMessages.size}"
+                bubblePrevButton?.alpha =
+                    if (bubbleIndex > 0) 1f else 0.35f
+                bubbleNextButton?.alpha =
+                    if (bubbleIndex < bubbleMessages.lastIndex) 1f else 0.35f
+            }
+            bubbleText?.setPadding(
+                dp(12), dp(12), dp(32), if (multi) dp(30) else dp(12)
+            )
+            bubbleScrollView?.isVerticalScrollBarEnabled = bubbleExpanded
             if (bubbleParams == null) {
                 // v2.6.2: 吹き出し専用ウィンドウのパラメータを用意する。
                 // 寸法・位置は layoutAuxiliaryWindows が実寸に合わせて
@@ -4761,7 +5669,7 @@ class MascotService : Service() {
             // 実寸を測って吹き出し窓の位置・寸法を確定する（本体窓には一切触らない）。
             // v3.5.7: 配置先が確保できない場合はレイアウト側で「保留」にし、
             // 窓を付けない（本体が動いて入るようになれば自動で付け直される）
-            layoutAuxiliaryWindows("bubbleShow")
+            layoutAuxiliaryWindows("bubbleSync")
             if (!bubbleAttached && !bubbleHeldByLayout) {
                 frame.alpha = 0f
                 try {
@@ -4774,34 +5682,39 @@ class MascotService : Service() {
                 }
             }
             if (bubbleAttached) {
-                // v3.2: 出現アニメーションの横基点は揃え方向に合わせる
-                // （右端揃えは右端、左端揃えは左端）。縦基点は従来どおり下端。
-                frame.pivotX = if (bubbleHAlign == BubbleHAlign.LEFT) {
-                    0f
+                if (bubbleAppearPending) {
+                    bubbleAppearPending = false
+                    // v3.2: 出現アニメーションの横基点は揃え方向に合わせる
+                    // （右端揃えは右端、左端揃えは左端）。縦基点は従来どおり下端。
+                    frame.pivotX = if (bubbleHAlign == BubbleHAlign.LEFT) {
+                        0f
+                    } else {
+                        bubbleWidthPx.toFloat()
+                    }
+                    frame.pivotY = bubbleHeightPx.toFloat()
+                    frame.animate().cancel()
+                    // 開始値は animator 起動前に設定する（起動後に変えると開始値として拾われない）
+                    frame.alpha = 0f
+                    frame.scaleX = 0.92f
+                    frame.scaleY = 0.92f
+                    frame.visibility = View.VISIBLE
+                    frame.animate()
+                        .alpha(1f).scaleX(1f).scaleY(1f)
+                        .setDuration(180L)
+                        .start()
                 } else {
-                    bubbleWidthPx.toFloat()
+                    // 進行・見返し・展開切替: アニメーションはせず即時に揃える
+                    frame.animate().cancel()
+                    frame.alpha = 1f
+                    frame.scaleX = 1f
+                    frame.scaleY = 1f
+                    frame.visibility = View.VISIBLE
                 }
-                frame.pivotY = bubbleHeightPx.toFloat()
-                frame.animate().cancel()
-                // 開始値は animator 起動前に設定する（起動後に変えると開始値として拾われない）
-                frame.alpha = 0f
-                frame.scaleX = 0.92f
-                frame.scaleY = 0.92f
-                frame.visibility = View.VISIBLE
-                frame.animate()
-                    .alpha(1f).scaleX(1f).scaleY(1f)
-                    .setDuration(180L)
-                    .start()
             }
-            // 世代番号で照合し、古いタイマーが新しい吹き出しを消さないようにする
-            speechGeneration++
-            val gen = speechGeneration
-            pendingHideBubble?.let { handler.removeCallbacks(it) }
-            val hide = Runnable {
-                if (gen == speechGeneration) hideSpeechBubble()
-            }
-            pendingHideBubble = hide
-            handler.postDelayed(hide, speechDurationMs())
+            // 読み始めは常に先頭から
+            bubbleScrollView?.scrollTo(0, 0)
+            // 表示に同期して自動進行タイマーを張る（表示開始時点から計時）
+            armBubbleTimer()
         }
     }
 
@@ -4814,19 +5727,56 @@ class MascotService : Service() {
     // clearWorkingStatus、存在ベース維持・解除条件3経路）は、アニメーション切替の
     // 駆動のためだけに残している。
 
-    private fun speechDurationMs(): Long {
+    /**
+     * v3.8: 吹き出しの表示時間を本文から決める（仕様書 §57、
+     * bubble_display_spec_20261118）。基本4秒＋10文字（書記素
+     * クラスタ）ごとに1秒、上限30秒。「10文字ごと」は10文字に
+     * 達するたびに1秒を加える数え方（9文字→4秒、10文字→5秒、
+     * 260文字以上→30秒）。アクセシビリティの推奨タイムアウトに
+     * よる延長は、従来（旧 speechDurationMs）と同じ考え方で基本
+     * 時間へ適用する。
+     */
+    private fun bubbleDurationMsFor(text: String): Long {
+        val clusters = countGraphemeClusters(text)
+        val steps = clusters / BUBBLE_CHARS_PER_SECOND_STEP
+        val base = BUBBLE_BASE_DURATION_MS + steps * 1000L
+        val capped = base.coerceAtMost(BUBBLE_MAX_DURATION_MS)
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val am = getSystemService(AccessibilityManager::class.java)
                 am?.getRecommendedTimeoutMillis(
-                    SPEECH_DURATION_MS.toInt(),
-                    AccessibilityManager.FLAG_CONTENT_TEXT or AccessibilityManager.FLAG_CONTENT_CONTROLS
-                )?.toLong() ?: SPEECH_DURATION_MS
+                    capped.toInt(),
+                    AccessibilityManager.FLAG_CONTENT_TEXT or
+                        AccessibilityManager.FLAG_CONTENT_CONTROLS
+                )?.toLong() ?: capped
             } else {
-                SPEECH_DURATION_MS
+                capped
             }
         } catch (_: Exception) {
-            SPEECH_DURATION_MS
+            capped
+        }
+    }
+
+    /**
+     * v3.8: 書記素クラスタ（利用者が1文字と感じる単位）の数を数える。
+     * BreakIterator の文字境界で数え、結合文字・絵文字のZWJ連結・
+     * サロゲートペアを1文字として扱う。改行も1文字として数える
+     * （表示時間の見積もり用途のため、厳密さより安定性を優先する）。
+     */
+    private fun countGraphemeClusters(text: String): Int {
+        if (text.isEmpty()) return 0
+        return try {
+            val it = java.text.BreakIterator.getCharacterInstance()
+            it.setText(text)
+            var count = 0
+            var next = it.next()
+            while (next != java.text.BreakIterator.DONE) {
+                count++
+                next = it.next()
+            }
+            count
+        } catch (_: Exception) {
+            text.length
         }
     }
 
@@ -4926,6 +5876,69 @@ class MascotService : Service() {
      *   一切手を入れていない（速度の受け渡しは追加のみ）。ACTION_CANCEL や
      *   ピンチ移行では速度を発火しない。
      */
+    /**
+     * v3.8: 状態エフェクトの印（仕様書 §57）。本体窓の子ビューとして
+     * 描画領域の右上に重ねる小さな円形バッジで、種別ごとに色と中身の
+     * 形を変える（承認待ち=琥珀に「!」、ブラウザ=青に再生三角、
+     * 作業中=緑に小さな点）。明滅・脈動は startEffectPattern 側の
+     * ValueAnimator が alpha / scaleX / scaleY を駆動する。
+     * タッチは受けない（コンテナ側のリスナーが全て処理する）。
+     */
+    inner class EffectMarkView(context: Context) : View(context) {
+        var kind: Int = EFFECT_NONE
+            set(value) {
+                field = value
+                invalidate()
+            }
+
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val markPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xFFFFFFFF.toInt()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (kind == EFFECT_NONE || width <= 0 || height <= 0) return
+            val cx = width / 2f
+            val cy = height / 2f
+            val r = minOf(width, height) / 2f
+            fillPaint.color = when (kind) {
+                EFFECT_APPROVAL -> 0xFFF59E0B.toInt()
+                EFFECT_BROWSER -> 0xFF3B82F6.toInt()
+                else -> 0xFF34C759.toInt()
+            }
+            canvas.drawCircle(cx, cy, r, fillPaint)
+            when (kind) {
+                EFFECT_APPROVAL -> {
+                    // 「!」: 縦棒＋点（小さな印でも読める形で描く）
+                    val barW = r * 0.24f
+                    canvas.drawRoundRect(
+                        cx - barW / 2, cy - r * 0.52f,
+                        cx + barW / 2, cy + r * 0.16f,
+                        barW / 2, barW / 2, markPaint
+                    )
+                    canvas.drawCircle(cx, cy + r * 0.48f, barW * 0.62f, markPaint)
+                }
+                EFFECT_BROWSER -> {
+                    // 再生三角
+                    val path = Path()
+                    path.moveTo(cx - r * 0.26f, cy - r * 0.42f)
+                    path.lineTo(cx - r * 0.26f, cy + r * 0.42f)
+                    path.lineTo(cx + r * 0.48f, cy)
+                    path.close()
+                    canvas.drawPath(path, markPaint)
+                }
+                else -> {
+                    // 作業中: 小さな点（控えめ）
+                    canvas.drawCircle(cx, cy, r * 0.3f, markPaint)
+                }
+            }
+        }
+    }
+
     inner class MascotTouchView(context: Context) : View(context) {
         var onTap: (() -> Unit)? = null
         var onDoubleTap: (() -> Unit)? = null
@@ -5495,6 +6508,10 @@ class MascotService : Service() {
         const val KIND_WORKING = 1
         const val KIND_NORMAL = 2
         const val KIND_UNKNOWN_TASK = 3
+        /** v3.8: 特殊タグの種別（parseSpecialTag の戻り値用。仕様書 §57）。 */
+        const val SPECIAL_APPROVAL_START = 10
+        const val SPECIAL_APPROVAL_END = 11
+        const val SPECIAL_DOWNLOAD = 12
 
         const val NOTIF_FGS_ID = 1001
         const val NOTIF_RECALL_ID = 1002
@@ -5508,10 +6525,20 @@ class MascotService : Service() {
         /**
          * v3.5.7: 吹き出しの標準表示時間を 12 秒 → 約5秒へ短縮した（本人の
          * 要望: 長文の吹き出しが画面に残り続けて本文が読めないため）。
-         * アクセシビリティが有効な場合は speechDurationMs が従来どおり
-         * 延長する（v2.3 の考え方を維持）。
+         * v3.8: 表示時間は bubble_display_spec_20261118 の決定により
+         * 「基本4秒＋10文字ごとに1秒・上限30秒」へ置き換えた
+         * （bubbleDurationMsFor が本文ごとに計算する。仕様書 §57）。
+         * アクセシビリティが有効な場合の延長は従来どおり維持する。
          */
-        private const val SPEECH_DURATION_MS = 5_000L
+        private const val BUBBLE_BASE_DURATION_MS = 4_000L
+        private const val BUBBLE_MAX_DURATION_MS = 30_000L
+        private const val BUBBLE_CHARS_PER_SECOND_STEP = 10
+
+        /** v3.8: 状態エフェクトの種別（仕様書 §57）。 */
+        private const val EFFECT_NONE = 0
+        private const val EFFECT_WORKING = 1
+        private const val EFFECT_BROWSER = 2
+        private const val EFFECT_APPROVAL = 3
 
         /** v2.3: 本体の出現・消滅フェード時間（速めにキビキビと）。 */
         private const val FADE_IN_MS = 180L

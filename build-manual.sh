@@ -1,8 +1,45 @@
 #!/bin/bash
-# みゅーちゃん常駐 手動ビルドスクリプト（v3.7.3対応）
+# みゅーちゃん常駐 手動ビルドスクリプト（v3.8.0対応）
 # 背景: このVMでは生TCP（GradleデーモンIPC）とJavaのHTTPS（依存解決）が
 # サンドボックスのネットワークポリシーで遮断されるため、Gradle assembleDebug が使えない。
 # そのため aapt2 / kotlinc / d8 / zipalign / apksigner を直接使う等価パイプラインでビルドする。
+#
+# v3.8.0での変更点:
+# - versionCode 50 / versionName 3.8.0
+# - 成果物は ~/workspace/your_files/myuchan_mascot_v380.apk（旧バージョンのファイルは残す）
+# - Codex先生の設計処方（codex_design_consult_v38_20261119.md）に基づく
+#   6項目の実装（仕様書 §57）。素材は無変更（コードのみ）。
+#   ①ステータス小窓の最上部被り対策: 配置IDつき診断ログ、ステータス
+#   候補の「安全領域へ寄せてから補正後の矩形で再判定」、実際に置けた
+#   側（採用側）の保存と次回初回判定での優先試行（吹き出し側も対称に）。
+#   ②吹き出し表示仕様: 表示時間を「基本4秒＋10文字（書記素クラスタ）
+#   ごとに1秒・上限30秒」へ変更し、到着順キュー化（自動進行は末尾
+#   表示中だけ、タイマーはメッセージIDに紐付け）。折りたたみ最大
+#   3行・末尾省略は維持し、タップで全文展開（小窓を一時的に隠し、
+#   自動消去を止めて閉じたら残り時間から再開）。前後ボタン＋件数で
+#   見返し可能にし、×は表示中メッセージを閉じる。承認待ち開始の
+#   本文ありは割り込み表示。
+#   ③横配置の長い吹き出しと小窓の衝突: 小窓を先に確定する従来の
+#   決定順を維持し、吹き出しは空き領域の測定で収め、成立しなければ
+#   反対側→（展開時は）上下退避の順で試す。
+#   ④状態エフェクト3種: 本体の描画領域に追従する小さな印（本体窓の
+#   子ビュー）を新設。優先度は承認待ち（琥珀・「!」・ゆっくり明滅＋
+#   脈動）＞ブラウザ（青・再生三角・二度点滅）＞作業中（緑・点・
+#   控えめな点滅）で、最優先の1種だけ表示。承認待ちは文頭タグ
+#   「#承認待ち <要求ID> [本文]」で開始し、「#承認終了 <要求ID>
+#   [本文]」で同じIDだけを解除する（吹き出し消去・120秒タイマー
+#   では解除しない）。
+#   ⑤ダウンロード完了の専用カテゴリ: 文頭タグ「#ダウンロード完了
+#   [ファイル名]」の完全一致で分類し、配達アニメ＋「ダウンロードが
+#   完了しました」の文面で吹き出しキューへ出す。ファイル名は表示
+#   データとして取り出すだけで、本文中・ファイル名中の語句では
+#   分類しない。作業中／ブラウザ状態は解除しない。
+#   ⑥潜在的な穴: 状態タイマー（120秒）を世代番号＋単調時計
+#   （elapsedRealtime）の期限管理にし、コールバックと前面ポーリング・
+#   復帰時の照合で期限そのものに満了を確定させる。分類できない削除の
+#   一括解除は共通処理へ集約。SpeechListener の存在確認に世代番号を
+#   持たせ適用直前に照合し、状態カードが残っていないことが確定した
+#   削除では定期存在確認もその場で止める。詳細は qc_v380.md。
 #
 # v3.7.3での変更点:
 # - versionCode 49 / versionName 3.7.3
@@ -523,7 +560,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 49 --version-name 3.7.3
+  --version-code 50 --version-name 3.8.0
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -551,9 +588,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v373.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v380.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v373.apk"
-cp "$OUT/myuchan_mascot_v373.apk" ~/workspace/your_files/myuchan_mascot_v373.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v373.apk
-echo "BUILD OK (v3.7.3)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v380.apk"
+cp "$OUT/myuchan_mascot_v380.apk" ~/workspace/your_files/myuchan_mascot_v380.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v380.apk
+echo "BUILD OK (v3.8.0)"

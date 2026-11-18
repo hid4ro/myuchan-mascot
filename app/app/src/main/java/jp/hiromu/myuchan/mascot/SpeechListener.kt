@@ -91,6 +91,16 @@ import android.util.Log
  * に一本化し、1枚のカードを classifyNotification の結果で1つの分類
  * だけに数える。削除経路も削除された通知の分類で分岐し、対応する
  * 状態だけを解除する。
+ *
+ * v3.8: 存在確認の世代管理と監視の後片付け（仕様書 §57）。
+ * - 削除イベントと定期確認に世代番号（stateScanGen）を持たせ、走査
+ *   結果をシグナルとして適用する直前に照合する。取得と適用の間に
+ *   別の削除・確認が割り込んでいたら、その結果は古いものとして
+ *   捨てる（現在のコールバックはメインスレッドで直列化されている
+ *   ため、世代がずれること自体は無い。照合は構造として置く）。
+ * - 削除経路で「状態カードが1枚も残っていない」ことが確定したら、
+ *   定期存在確認（45秒ループ）もその場で止める。従来はループ自身の
+ *   次回走査まで止まらなかった。
  */
 class SpeechListener : NotificationListenerService() {
 
@@ -137,9 +147,23 @@ class SpeechListener : NotificationListenerService() {
 
     private val aliveHandler = Handler(Looper.getMainLooper())
     private var aliveRecheckScheduled = false
+
+    /**
+     * v3.8: 存在確認の世代番号（仕様書 §57）。削除イベントと定期確認の
+     * たびに進める。取得した走査結果をシグナルとして適用する直前に
+     * 世代を照合し、その間に別の削除・確認が割り込んでいたら、その
+     * 結果は古いものとして捨てる。現在の実装ではリスナーのコール
+     * バックはメインスレッドで直列化されているため世代がずれることは
+     * 無いが、適用直前の照合を構造として置くことで、将来取得が非同期
+     * 化されても「遅れて返った確認結果で新しい状態を壊す」経路が
+     * 成立しないようにする。
+     */
+    private var stateScanGen = 0
     private val aliveRecheckRunnable = object : Runnable {
         override fun run() {
             aliveRecheckScheduled = false
+            // v3.8: 世代を採ってから取得し、適用直前に照合する（§57）
+            val gen = ++stateScanGen
             // v3.7.2: 取得失敗は不在と区別し、不在扱いせず次回を再予約
             // してループを続ける（§55）。シグナルは送らない。
             val actives = fetchActiveNotifications()
@@ -151,6 +175,13 @@ class SpeechListener : NotificationListenerService() {
             // 1つの分類だけに数えるため、ブラウザカードの存在で作業中
             // シグナルまで送ることはない。
             val cards = scanActiveStateCards(actives)
+            // v3.8: 取得と適用の間に別の削除・確認が割り込んでいたら、
+            // この結果は古いのでシグナルには使わない（§57）。ループの
+            // 継続判断は最新の走査が担うため、ここでは再予約だけする。
+            if (gen != stateScanGen) {
+                scheduleAliveRecheck()
+                return
+            }
             val browserText = cards.browserActionText
             if (browserText != null) {
                 MascotService.notifyBrowserAlive(this@SpeechListener, browserText)
@@ -342,6 +373,9 @@ class SpeechListener : NotificationListenerService() {
         val target = Prefs.targetPackage(this) ?: return
         if (sbn.packageName != target) return
         if (consumeSelfDismissed(sbn.key)) return
+        // v3.8: 存在確認の世代を進める（この削除より前に始まっていた
+        // 定期確認の結果は、この後の照合で古いものとして捨てられる。§57）
+        val gen = ++stateScanGen
         // v3.6.4: 削除された通知の文面を取り、投稿時と同じ分類関数で分ける
         val extras = sbn.notification?.extras
         val title = extras?.getCharSequence(Notification.EXTRA_TITLE)
@@ -361,6 +395,8 @@ class SpeechListener : NotificationListenerService() {
                 // v3.7.3: 残存確認も分類ベースの走査で数える（§56）。
                 val actives = fetchActiveNotifications() ?: return
                 val cards = scanActiveStateCards(actives)
+                // v3.8: 適用直前の世代照合（§57）
+                if (gen != stateScanGen) return
                 val browserText = cards.browserActionText
                 if (browserText != null) {
                     MascotService.notifyBrowserAlive(this, browserText)
@@ -371,6 +407,10 @@ class SpeechListener : NotificationListenerService() {
                     return
                 }
                 MascotService.notifyNotificationRemoved(this)
+                // v3.8: 状態カードが1枚も残っていないことが確定した
+                // ため、定期存在確認もここで止める（監視の所有物を
+                // 削除と一緒に解除する。仕様書 §57）
+                if (!cards.hasAnyStateCard) stopAliveRecheck()
             }
             kind == MascotService.KIND_BROWSER -> {
                 // ブラウザカードの削除: ブラウザ状態だけを対象にする。
@@ -380,11 +420,17 @@ class SpeechListener : NotificationListenerService() {
                 // v3.7.2: 残存確認の取得に失敗したら解除しない（§55）。
                 val actives = fetchActiveNotifications()
                 if (actives != null) {
-                    val rest = scanActiveStateCards(actives).browserActionText
+                    val cards = scanActiveStateCards(actives)
+                    // v3.8: 適用直前の世代照合（§57）
+                    if (gen != stateScanGen) return
+                    val rest = cards.browserActionText
                     if (rest != null) {
                         MascotService.notifyBrowserAlive(this, rest)
                     } else {
                         MascotService.notifyBrowserRemoved(this)
+                        // v3.8: 他の状態カードも残っていなければ
+                        // 定期存在確認を止める（§57）
+                        if (!cards.hasAnyStateCard) stopAliveRecheck()
                     }
                 }
             }
@@ -393,10 +439,16 @@ class SpeechListener : NotificationListenerService() {
                 // v3.7.2: 残存確認の取得に失敗したら解除しない（§55）。
                 val actives = fetchActiveNotifications()
                 if (actives != null) {
-                    if (scanActiveStateCards(actives).workingAlive) {
+                    val cards = scanActiveStateCards(actives)
+                    // v3.8: 適用直前の世代照合（§57）
+                    if (gen != stateScanGen) return
+                    if (cards.workingAlive) {
                         MascotService.notifyWorkingAlive(this)
                     } else {
                         MascotService.notifyWorkingRemoved(this)
+                        // v3.8: 他の状態カードも残っていなければ
+                        // 定期存在確認を止める（§57）
+                        if (!cards.hasAnyStateCard) stopAliveRecheck()
                     }
                 }
             }
