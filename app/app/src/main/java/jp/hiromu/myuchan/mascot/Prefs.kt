@@ -37,6 +37,7 @@ object Prefs {
     private const val KEY_AUTO_DISMISS_ENABLED = "auto_dismiss_enabled"
     private const val KEY_SIZE_MINIMIZED = "size_minimized"
     private const val KEY_HOME_CORNER = "home_corner"
+    private const val KEY_CORNER_ID = "corner_id"
     private const val KEY_CORNER_FLICK_ENABLED = "corner_flick_enabled"
     private const val KEY_TOP_FADE_ENABLED = "top_fade_enabled"
     private const val KEY_SCREEN_AVOIDANCE_ENABLED = "screen_avoidance_enabled"
@@ -153,6 +154,23 @@ object Prefs {
     fun setHomeCorner(context: Context, corner: Int) {
         prefs(context).edit()
             .putInt(KEY_HOME_CORNER, corner.coerceIn(CORNER_BOTTOM_RIGHT, CORNER_TOP_LEFT))
+            .apply()
+    }
+
+    /**
+     * v3.9.0: 四隅配置（仕様書 §64）での現在の隅ID。値域はホームコーナーと
+     * 同じ CORNER_* 定数（0=右下 / 1=左下 / 2=右上 / 3=左上）。
+     * 保存するのは隅IDだけで、実座標は画面サイズ・本体サイズ・キーボード
+     * 状態から毎回計算する（Codex先生の設計回答どおり）。未保存は -1 で、
+     * 初回は旧保存座標（pos_x_px / pos_y_px）から最寄りの隅へ変換する。
+     */
+    fun cornerId(context: Context): Int =
+        prefs(context).getInt(KEY_CORNER_ID, -1)
+            .takeIf { it in CORNER_BOTTOM_RIGHT..CORNER_TOP_LEFT } ?: -1
+
+    fun setCornerId(context: Context, corner: Int) {
+        prefs(context).edit()
+            .putInt(KEY_CORNER_ID, corner.coerceIn(CORNER_BOTTOM_RIGHT, CORNER_TOP_LEFT))
             .apply()
     }
 

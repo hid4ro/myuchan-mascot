@@ -11,8 +11,8 @@ android {
         applicationId = "jp.hiromu.myuchan.mascot"
         minSdk = 26
         targetSdk = 34
-        versionCode = 56
-        versionName = "3.8.6"
+        versionCode = 57
+        versionName = "3.9.0"
     }
 
     buildTypes {

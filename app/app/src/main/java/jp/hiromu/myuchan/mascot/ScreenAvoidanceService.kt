@@ -50,6 +50,14 @@ scheduleScan()
 
 override fun onAccessibilityEvent(event: AccessibilityEvent?) {
 if (event == null) return
+// v3.9.0: IMEウィンドウの矩形は画面回避トグルの ON/OFF と無関係に
+// 取得する（四隅配置のキーボード持ち上げ用。仕様書 §64）。読むのは
+// ウィンドウの矩形だけで、入力内容は一切読まない。
+if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+) {
+updateImeWindowRect()
+}
 when (event.eventType) {
 AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
 AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
@@ -63,10 +71,46 @@ override fun onInterrupt() {
 // 割り込み時は走査を止め、障害物を残さない
 handler.removeCallbacks(pendingScan)
 ScreenObstacleRepository.clear()
+ImeWindowRepository.clear()
+}
+
+/**
+* v3.9.0: windows API（FLAG_RETRIEVE_INTERACTIVE_WINDOWS）で
+* TYPE_INPUT_METHOD ウィンドウの矩形を取得し、ImeWindowRepository
+* へ渡す。IMEが表示されていなければクリアする。取得できない環境
+* （フラグ未許可等）では例外を握ってクリアに倒す（フォールバックが
+* 効かないだけで、四隅配置の他の部分には影響しない）。
+*/
+private fun updateImeWindowRect() {
+try {
+val wins = windows
+var imeRect: Rect? = null
+if (wins != null) {
+for (w in wins) {
+try {
+if (w.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+val b = Rect()
+w.getBoundsInScreen(b)
+if (b.width() > 0 && b.height() > 0) {
+imeRect = b
+break
+}
+}
+} catch (_: Exception) {
+// 個別ウィンドウの取得失敗は無視して続ける
+}
+}
+}
+ImeWindowRepository.update(imeRect)
+} catch (e: Exception) {
+Log.w(TAG, "ime window rect failed", e)
+ImeWindowRepository.clear()
+}
 }
 
 override fun onUnbind(intent: android.content.Intent?): Boolean {
 handler.removeCallbacks(pendingScan)
+ImeWindowRepository.clear()
 ScreenObstacleRepository.onServiceDisconnected()
 Log.d(TAG, "unbound")
 return super.onUnbind(intent)
@@ -74,6 +118,7 @@ return super.onUnbind(intent)
 
 override fun onDestroy() {
 handler.removeCallbacks(pendingScan)
+ImeWindowRepository.clear()
 ScreenObstacleRepository.onServiceDisconnected()
 super.onDestroy()
 }

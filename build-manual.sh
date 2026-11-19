@@ -1,12 +1,27 @@
 #!/bin/bash
-# みゅーちゃん常駐 手動ビルドスクリプト（v3.8.6対応）
+# みゅーちゃん常駐 手動ビルドスクリプト（v3.9.0対応）
 # 背景: このVMでは生TCP（GradleデーモンIPC）とJavaのHTTPS（依存解決）が
 # サンドボックスのネットワークポリシーで遮断されるため、Gradle assembleDebug が使えない。
 # そのため aapt2 / kotlinc / d8 / zipalign / apksigner を直接使う等価パイプラインでビルドする。
 #
+# v3.9.0での変更点:
+# - versionCode 57 / versionName 3.9.0
+# - 成果物は ~/workspace/your_files/myuchan_mascot_v390.apk（旧バージョンのファイルは残す）
+# - 四隅配置（本人の発案「エウレーカ」、Codex先生の設計回答に基づく。仕様書 §64）。
+#   素材は無変更（コードのみ）。保存する位置は隅IDだけにし、座標は安全領域・
+#   本体サイズ・キーボード状態から計算する。静止位置は四隅のみ、移動は端に
+#   沿った辺スライド（フリック1回で隣接する隅へ1辺、対角は2区間、ドラッグ
+#   終了時は最寄りの隅へ吸着）。ステータス小窓は本体と同じ段の反対端、
+#   吹き出しは上の隅なら下へ・下の隅なら上へ（幅は最長で安全領域いっぱい、
+#   窓は測定幅に合わせる）。キーボード表示中は下の隅がキーボード上端から
+#   本文3行分上に浮き、下段の小窓も同じ高さへ。IME取得は WindowInsets を
+#   第一経路、ユーザー補助経由の TYPE_INPUT_METHOD 矩形をフォールバックに
+#   用意し、観測は ImeLayout ログへ残す（実機での確定は未実施）。詳細は
+#   qc_v390.md。
+#
 # v3.8.6での変更点:
 # - versionCode 56 / versionName 3.8.6
-# - 成果物は ~/workspace/your_files/myuchan_mascot_v386.apk（旧バージョンのファイルは残す）
+# - 成果物は ~/workspace/your_files/myuchan_mascot_v390.apk（旧バージョンのファイルは残す）
 # - Codex完成品レビュー第6回（v3.8.5、修正後に再レビュー）への修正（仕様書 §63）。
 #   素材は無変更（コードのみ）。
 #   P2 再付着時に窓の本文と shown を付けるメッセージがずれる:
@@ -658,7 +673,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 56 --version-name 3.8.6
+  --version-code 57 --version-name 3.9.0
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -686,9 +701,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v386.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v390.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v386.apk"
-cp "$OUT/myuchan_mascot_v386.apk" ~/workspace/your_files/myuchan_mascot_v386.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v386.apk
-echo "BUILD OK (v3.8.6)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v390.apk"
+cp "$OUT/myuchan_mascot_v390.apk" ~/workspace/your_files/myuchan_mascot_v390.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v390.apk
+echo "BUILD OK (v3.9.0)"

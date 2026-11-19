@@ -645,6 +645,28 @@ class MascotService : Service() {
      *  保持し、掴み直し・退避・破棄のタイミングで取り消す。 */
     private var cornerSlideAnimator: ValueAnimator? = null
 
+    // --- v3.9.0: 四隅配置（仕様書 §64） ---
+    /** 現在の論理上の隅（Prefs.CORNER_*）。保存するのはこのIDだけで、
+     *  実座標は cornerPoint() が画面・本体サイズ・キーボード状態から
+     *  毎回計算する。-1 は未確定（showOverlay で決定する）。 */
+    private var cornerId: Int = -1
+    /** 辺スライドの残り区間（行き先座標のキュー）。1区間は片軸だけを
+     *  補間し、対角の移動は隣接する隅を経由する2区間にする。 */
+    private val slideSegments = java.util.ArrayDeque<Pair<Int, Int>>()
+    /** 辺スライド全体の最終的な行き先の隅。-1 はスライド中でない。 */
+    private var slideFinalCorner: Int = -1
+    /** WindowInsets（Type.ime）で最後に観測したIMEの表示状態と下端
+     *  インセットpx。FLAG_NOT_FOCUSABLE なオーバーレイへ届くかは
+     *  端末依存のため、届かない場合は ImeWindowRepository（ユーザー
+     *  補助経由）へフォールバックする。観測のたびに ImeLayout ログへ
+     *  残し、実機でどちらの経路が効いたか切り分けられるようにする。 */
+    private var imeInsetsVisible = false
+    private var imeInsetsBottomPx = 0
+    /** IME矩形（ユーザー補助経由）が変わったらメインスレッドで再配置する。 */
+    private val imeRepositoryListener: () -> Unit = {
+        handler.post { onImeRepositoryChanged() }
+    }
+
     // --- v3.6.1: 上部滞在時の半透明化（仕様書 §45） ---
     /** 半透明化のアルファ遷移アニメーター。適用先はキャラ表示スタック
      *  （mascotStack）の alpha のみで、レイヤー ImageView の alpha 類
@@ -916,6 +938,9 @@ class MascotService : Service() {
         handler.post(fgPollRunnable)
         // v3.7.0: 障害物矩形の変化で小窓を再配置する（仕様書 §53）
         ScreenObstacleRepository.setListener(obstacleListener)
+        // v3.9.0: IME矩形（ユーザー補助経由のフォールバック）の変化でも
+        // 再配置する（仕様書 §64）
+        ImeWindowRepository.setListener(imeRepositoryListener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -997,8 +1022,14 @@ class MascotService : Service() {
             ACTION_STOP -> stopCompletely()
             ACTION_RESET_POSITION -> {
                 Prefs.clearPosition(this)
+                // v3.9.0: リセット先はホームコーナーの隅（仕様書 §64）
+                cornerId = Prefs.homeCorner(this)
+                Prefs.setCornerId(this, cornerId)
                 if (rootView != null) {
-                    rootView?.post { moveOverlayTo(defaultX(), defaultY(), save = true) }
+                    rootView?.post {
+                        val cp = cornerPoint(cornerId)
+                        moveOverlayTo(cp.first, cp.second, save = true)
+                    }
                 }
             }
         }
@@ -1008,6 +1039,8 @@ class MascotService : Service() {
     override fun onDestroy() {
         // v3.7.0: 障害物リスナーを解除する（仕様書 §53）
         ScreenObstacleRepository.setListener(null)
+        // v3.9.0: IME矩形リスナーも解除する（仕様書 §64）
+        ImeWindowRepository.setListener(null)
         // v3.6.0: 隅フリックのスライド移動が残っていたら止める
         cancelCornerSlide()
         // v3.6.1: 半透明化の遷移も止める
@@ -1045,6 +1078,12 @@ class MascotService : Service() {
         if (rootView == null) return
         reconcileLogicalPositionWithWindow()
         clampOverlayPosition()
+        // v3.9.0: 回転・表示サイズ変更後も、同じ論理上の隅に置き直す
+        // （座標は新しい画面サイズから計算し直す。仕様書 §64）
+        if (positionInitialized && cornerId >= 0) {
+            val cp = cornerPoint(cornerId)
+            moveOverlayTo(cp.first, cp.second, save = true)
+        }
     }
 
     // ---------- 吹き出しの入口（v2.1で退避・抑制・停止の扱いを変更） ----------
@@ -2290,6 +2329,18 @@ class MascotService : Service() {
         // v3.5.5: 保存位置が読めた場合だけ初期化済みとする（未保存なら -1 の
         // ままにし、直後の container.post でホームコーナーへ配置して確定する）
         positionInitialized = logicalX >= 0 && logicalY >= 0
+        // v3.9.0: 隅IDを決定する（仕様書 §64）。保存済みの隅IDがあれば
+        // それを使い、無ければ旧保存座標から最寄りの隅へ変換する
+        // （初回のみ）。どちらも無ければホームコーナーにする。
+        cornerId = Prefs.cornerId(this)
+        if (cornerId < 0) {
+            cornerId = if (positionInitialized) {
+                nearestCornerFor(logicalX, logicalY)
+            } else {
+                Prefs.homeCorner(this)
+            }
+            Prefs.setCornerId(this, cornerId)
+        }
         baseWidthPx = dp(Prefs.effectiveSizeDp(this))
         baseHeightPx = mascotHeightPx(baseWidthPx)
         bubblePlacement = BubblePlacement.NONE
@@ -2374,6 +2425,25 @@ class MascotService : Service() {
             wm.addView(container, params)
             rootView = container
             isOverlayShown = true
+            // v3.9.0: IME（キーボード）の取得可否を確認する第一経路
+            // （仕様書 §64）。現行の本体窓は FLAG_NOT_FOCUSABLE 付き
+            // TYPE_APPLICATION_OVERLAY で、他アプリのIMEインセットが
+            // 届くかは端末・OS依存のため、観測結果は ImeLayout ログへ
+            // 残す。届かない場合は ImeWindowRepository（ユーザー補助
+            // 経由の TYPE_INPUT_METHOD 矩形）へフォールバックする。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                container.setOnApplyWindowInsetsListener { _, insets ->
+                    val ime = insets.getInsets(
+                        android.view.WindowInsets.Type.ime()
+                    )
+                    onImeInsetsChanged(
+                        insets.isVisible(android.view.WindowInsets.Type.ime()),
+                        ime.bottom
+                    )
+                    insets
+                }
+                container.requestApplyInsets()
+            }
         } catch (e: Exception) {
             // オーバーレイ権限がない場合は何もしない（設定画面から許可してもらう）
             // v3.6.4: 失敗の事実だけは記録する（挙動は従来どおり）
@@ -2421,13 +2491,11 @@ class MascotService : Service() {
         // v3.8: 状態エフェクトも現在の状態へ同期する（§57）
         refreshEffect()
         syncBrowserTextWindow()
-        // 初回（保存位置なし）は実測サイズで右下へ配置する
+        // v3.9.0: 初期配置は隅の座標へ（保存座標は隅の決定にだけ使い、
+        // 静止位置そのものは常に隅になる。仕様書 §64）
         container.post {
-            if (Prefs.posX(this) < 0) {
-                moveOverlayTo(defaultX(), defaultY(), save = true)
-            } else {
-                clampOverlayPosition()
-            }
+            val cp = cornerPoint(cornerId)
+            moveOverlayTo(cp.first, cp.second, save = true)
             // v3.6.4: 初期座標が確定したこの時点で、レイアウト確定後の
             // 小窓再配置を予約する（新規生成経路のカバー。仕様書 §48）
             requestAuxRelayoutAfterRestore()
@@ -2805,6 +2873,159 @@ class MascotService : Service() {
         return Rect(left, top, right, bottom)
     }
 
+    // ---------- v3.9.0: 四隅配置の幾何とキーボード（仕様書 §64） ----------
+    //
+    // Codex先生の設計回答（v390_codex_design_20261119.md）に基づく。
+    // 保存する位置は隅のIDだけにし、座標は現在の画面・本体サイズ・
+    // キーボード状態から計算する。「四隅」はシステムバー・カットアウト・
+    // ジェスチャー余白を除いた安全領域（safeAreaRect）の四隅とする。
+
+    /** 隅IDの分解: 左系の隅か。 */
+    private fun cornerIsLeft(corner: Int): Boolean =
+        corner == Prefs.CORNER_BOTTOM_LEFT || corner == Prefs.CORNER_TOP_LEFT
+
+    /** 隅IDの分解: 上系の隅か。 */
+    private fun cornerIsTop(corner: Int): Boolean =
+        corner == Prefs.CORNER_TOP_RIGHT || corner == Prefs.CORNER_TOP_LEFT
+
+    /** 左右・上下から隅IDを組み立てる。 */
+    private fun cornerOf(left: Boolean, top: Boolean): Int = when {
+        left && top -> Prefs.CORNER_TOP_LEFT
+        !left && top -> Prefs.CORNER_TOP_RIGHT
+        left && !top -> Prefs.CORNER_BOTTOM_LEFT
+        else -> Prefs.CORNER_BOTTOM_RIGHT
+    }
+
+    /**
+     * 現在の論理上の隅。未確定（cornerId < 0）の間は、論理座標の中心が
+     * 安全領域のどちらの半分にあるかで決める（座標が未初期化なら
+     * ホームコーナー）。
+     */
+    private fun currentCorner(): Int {
+        if (cornerId in Prefs.CORNER_BOTTOM_RIGHT..Prefs.CORNER_TOP_LEFT) {
+            return cornerId
+        }
+        if (!positionInitialized) return Prefs.homeCorner(this)
+        return nearestCornerFor(logicalX, logicalY)
+    }
+
+    /** 指定した左上座標（本体窓の左上）に最も近い隅。中心と安全領域の中心で判定する。 */
+    private fun nearestCornerFor(x: Int, y: Int): Int {
+        val safe = safeAreaRect()
+        val centerX = x + overlayWidthPx() / 2f
+        val centerY = y + overlayHeightPx() / 2f
+        return cornerOf(
+            centerX <= safe.exactCenterX(),
+            centerY <= (safe.top + safe.bottom) / 2f
+        )
+    }
+
+    /** 吹き出し本文1行の高さpx（キーボード持ち上げ量「本文3行分」の基準）。 */
+    private fun bubbleTextLineHeightPx(): Int {
+        val lh = bubbleText?.lineHeight ?: 0
+        if (lh > 0) return lh
+        // 吹き出しビューがまだ無い場合は本文の文字サイズ（14sp）から推定する
+        val textPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP, 14f, resources.displayMetrics
+        )
+        return (textPx * 1.35f).toInt().coerceAtLeast(1)
+    }
+
+    /**
+     * 現在有効なIMEの上端（画面座標の y）。取れなければ null。
+     * 第一経路は WindowInsets（Type.ime）の下端インセット、届かない
+     * 場合はユーザー補助経由の TYPE_INPUT_METHOD 矩形へフォール
+     * バックする（サービスが接続中のときだけ有効）。
+     */
+    private fun currentImeTopPx(): Int? {
+        if (imeInsetsVisible && imeInsetsBottomPx > 0) {
+            return (screenHeightPx() - imeInsetsBottomPx)
+                .coerceIn(0, screenHeightPx())
+        }
+        if (ScreenObstacleRepository.serviceConnected) {
+            val r = ImeWindowRepository.snapshot()
+            if (r != null && r.height() > 0) return r.top
+        }
+        return null
+    }
+
+    /**
+     * 下の隅を持ち上げる量px。キーボード表示中は、本体の下端が
+     * キーボード上端から吹き出し本文3行分だけ上に来るようにする
+     * （本人の指定「キーボードの上端からテキスト3行分ほど上」）。
+     * IMEの上端が取れない場合は 0（持ち上げない）。
+     */
+    private fun imeLiftPx(): Int {
+        val imeTop = currentImeTopPx() ?: return 0
+        val safe = safeAreaRect()
+        val targetBottom = imeTop - bubbleTextLineHeightPx() * IME_FLOAT_LINES
+        return (safe.bottom - targetBottom).coerceAtLeast(0)
+    }
+
+    /**
+     * 隅IDから本体窓の左上座標を計算する。下の隅はキーボード表示中に
+     * imeLiftPx() だけ持ち上がる（論理上の隅は左下・右下のまま）。
+     */
+    private fun cornerPoint(corner: Int): Pair<Int, Int> {
+        val safe = safeAreaRect()
+        val w = overlayWidthPx()
+        val h = overlayHeightPx()
+        val x = if (cornerIsLeft(corner)) {
+            safe.left
+        } else {
+            (safe.right - w).coerceAtLeast(safe.left)
+        }
+        var y = if (cornerIsTop(corner)) {
+            safe.top
+        } else {
+            (safe.bottom - h).coerceAtLeast(safe.top)
+        }
+        if (!cornerIsTop(corner)) {
+            val lift = imeLiftPx()
+            if (lift > 0) y = (y - lift).coerceAtLeast(safe.top)
+        }
+        return x to y
+    }
+
+    /** WindowInsets でIMEを観測したときの処理。変化があった場合だけ再配置する。 */
+    private fun onImeInsetsChanged(visible: Boolean, bottomPx: Int) {
+        if (visible == imeInsetsVisible && bottomPx == imeInsetsBottomPx) return
+        imeInsetsVisible = visible
+        imeInsetsBottomPx = bottomPx
+        Log.d(
+            "ImeLayout",
+            "source=insets visible=$visible bottomPx=$bottomPx topPx=${currentImeTopPx()}"
+        )
+        refreshImeDrivenLayout("insets")
+    }
+
+    /** ユーザー補助経由のIME矩形が変わったときの処理（メインスレッドで呼ばれる）。 */
+    private fun onImeRepositoryChanged() {
+        Log.d(
+            "ImeLayout",
+            "source=a11y rect=${ImeWindowRepository.snapshot()} topPx=${currentImeTopPx()}"
+        )
+        refreshImeDrivenLayout("a11y")
+    }
+
+    /**
+     * IMEの開閉に追随して再配置する。下の隅では本体ごと持ち上げ／
+     * 戻し（左右の辺に沿った上下移動になる）、上の隅では吹き出しの
+     * 可用高さだけが変わるため小窓の再配置だけを行う。
+     */
+    private fun refreshImeDrivenLayout(reason: String) {
+        if (rootView == null || !positionInitialized) return
+        val corner = currentCorner()
+        if (!cornerIsTop(corner)) {
+            val cp = cornerPoint(corner)
+            if (cp.first != logicalX || cp.second != logicalY) {
+                moveOverlayTo(cp.first, cp.second, save = true)
+                return
+            }
+        }
+        layoutAuxiliaryWindows("ime-$reason")
+    }
+
     /**
      * v3.6.8: 本体が移動中か（ドラッグ中、または隅スライドの
      * アニメーション実行中）。移動中は layoutAuxiliaryWindows を
@@ -2978,95 +3199,7 @@ class MascotService : Service() {
         noteMissingVisualBounds(currentAssetRes)
         if (stateFadeInProgress) noteMissingVisualBounds(fadingOutAssetRes)
 
-        // --- v3.6.8: 半分基準ルールの判定（仕様書 §52） ---
-        // 本体の表示矩形の中心と、安全領域の中心との比較だけで決める。
-        // 吹き出しは横に出す: 中心が左半分にあれば本体の右側、右半分に
-        // あれば左側。ステータスは縦に出す: 中心が上半分にあれば本体の
-        // 下、下半分にあれば上。本体の移動範囲（上限のしきい値等）自体
-        // は変更せず、変えるのは小窓の配置決定だけ。判定は独立関数
-        // （bubbleSideOnRight / statusGoesAbove）に切り出してある。
-        // v3.8.2: 展開中の配置保持（仕様書 §59、Codexレビュー第2回
-        // P2）。展開が始まった最初の配置計算で、その時点のステータス
-        // 採用側を保持する。展開中は仮配置で採用側を書き換えない
-        // （下のステータス配置ブロック）ため保持値は展開前の実配置の
-        // まま残り、展開が終わった最初の配置計算では、保持した配置を
-        // 採用側へ戻してから側判定する（復帰先は展開開始時に保持した
-        // 配置から決まる。展開中に変更された小窓位置は使わない）。
-        if (bubbleExpanded) {
-            if (!expandHoldActive) {
-                expandHoldActive = true
-                expandHeldStatusAbove = actualStatusAbove
-            }
-        } else if (expandHoldActive) {
-            expandHoldActive = false
-            actualStatusAbove = expandHeldStatusAbove
-            // v3.8.3: 閉じた直後の配置では、保持した側を明示的に
-            // 最初に試す（仕様書 §60、Codexレビュー第3回 P2）。
-            // 採用側の復元だけでは statusGoesAbove が半分基準の
-            // 決定を優先し、保持した側が最初の候補にならない。
-            // v3.8.4: 優先は一回限りで終わらせず、安全に置ける間は
-            // 維持する（仕様書 §61、レビュー第4回 P2）。
-            statusRestoredAbove = expandHeldStatusAbove
-            expandHeldStatusAbove = null
-        }
-        // v3.8: 側判定には前回の採用側を渡し、保持が解けた直後の初回
-        // でも採用側を先に試せるようにする（仕様書 §57）
-        val bubbleOnRight = bubbleSideOnRight(visual, safe, actualBubbleOnRight)
-        val statusAbove = statusGoesAbove(visual, safe, actualStatusAbove)
-
-        // --- ブラウザ文小窓の寸法（full のときだけ実測し直す） ---
-        if (wantStatus && full) measureBrowserText()
-        val statusReady = wantStatus && browserTextWidthPx > 0 && browserTextHeightPx > 0
-        val statusW = browserTextWidthPx
-        val statusH = browserTextHeightPx
-
-        // --- v3.7.1: 吹き出しの最低幅（仕様書 §54、Codex先生の第8弾
-        // レビューの処方） ---
-        // 従来は優先側・反対側とも、空き幅がほぼ無くても coerceAtLeast(1)
-        // で測定して採用していたため、本体と同じ側の画面端に幅数pxの
-        // 帯状の吹き出しが出て読めない実害があった（左右対称に発生）。
-        // 候補側の空き幅が BUBBLE_MIN_READABLE_WIDTH_DP 未満なら、その
-        // 側は候補にしない。両側とも不足なら吹き出しは保留にする。
-        val minBubbleW = dp(BUBBLE_MIN_READABLE_WIDTH_DP)
-
-        /** v3.7.1: 指定した側の空き幅px（左右で共通化した計算。§54）。 */
-        fun availableBubbleWidth(onRight: Boolean): Int =
-            if (onRight) {
-                (safe.right - visual.right - gap).toInt()
-            } else {
-                (visual.left - gap - safe.left).toInt()
-            }.coerceAtLeast(0)
-
-        val prefAvailW = availableBubbleWidth(bubbleOnRight)
-        val oppAvailW = availableBubbleWidth(!bubbleOnRight)
-
-        // --- 吹き出しの寸法（行数ごとの実測。full のときだけ測る） ---
-        val bubbleSizes = HashMap<Int, Pair<Int, Int>>()
-        var bubbleCapW = 0
-        if (wantBubble && full && prefAvailW >= minBubbleW) {
-            // v3.6.8: 横幅は、吹き出しを出す側（半分基準で決定済み）の
-            // 空き幅に合わせて従来の測定で決める（§52）
-            // v3.7.1: 優先側の空き幅が最低幅未満のときは測定自体を
-            // 行わず、配置決定側で反対側だけを試す（§54）
-            bubbleCapW = minOf(dp(BUBBLE_MAX_WIDTH_DP), prefAvailW)
-            // 出現アニメーションの横基点はキャラ側の端に合わせる
-            // （本体の右側に出すなら吹き出しの左端、左側に出すなら右端）
-            bubbleHAlign = if (bubbleOnRight) {
-                BubbleHAlign.LEFT
-            } else {
-                BubbleHAlign.RIGHT
-            }
-            for (lines in 1..BUBBLE_MAX_LINES) {
-                bubbleSizes[lines] = measureBubbleWithLines(bubbleCapW, lines)
-            }
-        } else if (wantBubble && bubbleWidthPx > 0 && bubbleHeightPx > 0 && bubbleLines > 0) {
-            // 軽量経路（ドラッグ中）: 直近の確定寸法だけを使う
-            bubbleSizes[bubbleLines] = bubbleWidthPx to bubbleHeightPx
-        }
-        // v3.7.1: full 経路では優先側が最低幅未満で未測定でも、反対側の
-        // 測定・試行のために配置決定へ進む（§54）
-        val bubbleReady = wantBubble && (full || bubbleSizes.isNotEmpty())
-
+        // 最終検証で使う述語（v3.6.2〜v3.7.0 の定義を v3.9.0 でも維持）
         fun Rect.withinSafe(): Boolean =
         left >= safe.left && top >= safe.top &&
         right <= safe.right && bottom <= safe.bottom
@@ -3078,393 +3211,184 @@ class MascotService : Service() {
         fun Rect.avoidsObstacles(): Boolean =
             obstacles.none { Rect.intersects(this, it) }
 
-        /**
-         * v3.6.8: 吹き出しの配置（半分基準ルール、仕様書 §52）。
-         * 本体の横に出す。出す側（onRight）と寸法表（sizes）は引数で
-         * 受け、優先側で置けない場合に反対側を1回だけ試すフォール
-         * バックを呼び出し側で組めるようにしている。横幅はその側の
-         * 空き幅に合わせた測定（sizes）から、安全領域の高さに収まる
-         * 最大の行数を選ぶ。縦位置は本体の中心に合わせ、安全領域内に
-         * 収まるようクランプする。行数を最小にしても高さが収まら
-         * ない、または幅が空き幅を超えて安全領域に収まらない場合は
-         * null を返し、その側では吹き出しを出さない。
-         */
-        fun bubbleSideRect(
-            onRight: Boolean,
-            sizes: Map<Int, Pair<Int, Int>>,
-            avoidStatus: Rect? = null
-        ): Pair<Rect, Int>? {
-            // 行数の候補は大きい順（full 経路では全行数が、軽量経路では
-            // 直近の確定行数だけが sizes に入っている）
-            // v3.8.1: 確定済みのステータス矩形（avoidStatus）との非交差も
-            // 候補ごとの判定に含める（仕様書 §58、P2-1）。行数の大きい
-            // 候補が小窓に触れる場合は、行数を減らした候補がそのまま
-            // ここで通る（退避の第1段）。
-            for (lines in sizes.keys.sortedDescending()) {
-                val (w, h) = sizes[lines] ?: continue
-                if (w <= 0 || h <= 0 || h > safe.height()) continue
-                val x = if (onRight) {
-                    (visual.right + gap).toInt()
-                } else {
-                    (visual.left - gap - w).toInt()
-                }
-                val y = (visual.centerY() - h / 2f).toInt()
-                    .coerceIn(safe.top, (safe.bottom - h).coerceAtLeast(safe.top))
-                val r = Rect(x, y, x + w, y + h)
-                if (r.withinSafe() && r.avoidsVisual() && r.avoidsObstacles() &&
-                    (avoidStatus == null || !Rect.intersects(r, avoidStatus))
-                ) {
-                    return r to lines
-                }
-            }
-            return null
+        // --- v3.9.0: 四隅配置ルール（仕様書 §64、Codex先生の設計回答） ---
+        // 静止位置が四隅に限定されるため、小窓の位置も隅の状態から
+        // 決定的に決まる:
+        // - ステータス小窓: 本体と同じ段（上段／下段）の反対端に置く
+        // - 吹き出し: 上の隅なら段の下へ、下の隅なら段の上へ出す。
+        //   横は本体のいる側の端へ揃え、幅は本文に合わせ、最長で安全
+        //   領域の左右いっぱいまで（窓自体も測定幅に合わせる）
+        // 収まらない小窓は従来どおり保留にする（左右反転・上下退避の
+        // ような代替配置はしない。狭い画面では、まず吹き出しの行数を
+        // 減らし、それでも読める寸法を確保できない窓は保留にする）。
+        // 辺スライド中は補助窓を隠し、吹き出しの計時は止める（残り
+        // 時間は減らない。到着した隅で再配置される）。
+        val cornerForLayout = if (dragPhase == DragPhase.DRAGGING) {
+            nearestCornerFor(logicalX, logicalY)
+        } else {
+            currentCorner()
         }
+        val cornerLeft = cornerIsLeft(cornerForLayout)
+        val cornerTop = cornerIsTop(cornerForLayout)
+        // ログ・出現アニメーション互換: 吹き出しが右寄せか
+        val bubbleOnRight = !cornerLeft
+        bubbleHAlign = if (cornerLeft) BubbleHAlign.LEFT else BubbleHAlign.RIGHT
 
-        /**
-         * v3.8.1: 吹き出しの上下退避候補（仕様書 §58、P2-1 の第3段）。
-         * 横位置は bubbleSideRect と同じ側規則のまま、縦位置だけを
-         * 本体の下／上へずらし、左右の候補では収まらなかった場合に
-         * 上下の空き領域を探す。検証条件（安全領域への包含・本体・
-         * 障害物・確定済みステータス矩形との非交差）は他の候補と同一。
-         * 縦の試行順は展開配置と同じく下→上。
-         */
-        fun bubbleVerticalRect(
-            onRight: Boolean,
-            sizes: Map<Int, Pair<Int, Int>>,
-            avoidStatus: Rect?
-        ): Pair<Rect, Int>? {
-            for (lines in sizes.keys.sortedDescending()) {
-                val (w, h) = sizes[lines] ?: continue
-                if (w <= 0 || h <= 0 || h > safe.height()) continue
-                val x = if (onRight) {
-                    (visual.right + gap).toInt()
-                } else {
-                    (visual.left - gap - w).toInt()
-                }
-                val yCandidates = listOf(
-                    (visual.bottom + gap).toInt(),
-                    (visual.top - gap - h).toInt()
-                )
-                for (y in yCandidates) {
-                    val r = Rect(x, y, x + w, y + h)
-                    if (r.withinSafe() && r.avoidsVisual() &&
-                        r.avoidsObstacles() &&
-                        (avoidStatus == null || !Rect.intersects(r, avoidStatus))
-                    ) {
-                        return r to lines
-                    }
-                }
-            }
-            return null
-        }
+        // --- ステータス小窓の寸法（full のときだけ実測し直す） ---
+        if (wantStatus && full) measureBrowserText()
+        val statusReady = wantStatus && browserTextWidthPx > 0 && browserTextHeightPx > 0
+        val statusW = browserTextWidthPx
+        val statusH = browserTextHeightPx
 
-        /**
-         * v3.6.8: ステータスの配置（半分基準ルール、仕様書 §52）。
-         * 本体の縦に出す。上下（above）は引数で受け、優先側で置けない
-         * 場合に反対側を1回だけ試すフォールバックを呼び出し側で組める
-         * ようにしている。横位置は本体に揃え（左半分なら左端揃え、
-         * 右半分なら右端揃え。v3.6.1 の考え方を維持する）、安全領域
-         * 内にクランプする。安全領域への包含と本体との非交差は、
-         * 呼び出し側と後段の最終検証（安全網）で担保する。
-         */
-        fun statusRuleRect(above: Boolean): Rect? {
-            if (!statusReady) return null
-            val maxX = (safe.right - statusW).toFloat().coerceAtLeast(safe.left.toFloat())
-            val rawX = if (visual.centerX() <= safe.exactCenterX()) {
-                visual.left
-            } else {
-                visual.right - statusW
-            }
-            val x = rawX.coerceIn(safe.left.toFloat(), maxX)
-            val y = if (above) {
-                visual.top - gap - statusH
-            } else {
-                visual.bottom + gap
-            }
-            return Rect(x.toInt(), y.toInt(), (x + statusW).toInt(), (y + statusH).toInt())
+        val minBubbleW = dp(BUBBLE_MIN_READABLE_WIDTH_DP)
+        // 本体窓の矩形（段の基準。段は描画矩形ではなく窓全体で揃える）
+        val frameRect = Rect(
+            logicalX, logicalY,
+            logicalX + overlayWidthPx(), logicalY + overlayHeightPx()
+        )
+        // 吹き出しが使える下限（上の隅ではキーボードの占有領域を避ける）
+        val imeTopForBubble = currentImeTopPx()
+        val bubbleBottomLimit = if (cornerTop && imeTopForBubble != null) {
+            minOf(safe.bottom, imeTopForBubble)
+        } else {
+            safe.bottom
         }
 
         var chosenBubble: Rect? = null
         var chosenBubbleLines = 0
-        var chosenBubbleCapW = bubbleCapW
+        var chosenBubbleCapW = 0
         var chosenStatus: Rect? = null
-
-        // --- v3.6.8: 配置の決定（半分基準ルール＋反対側フォールバック） ---
-        // 吹き出しとステータスは、それぞれ独立にルールどおりの位置を
-        // 計算する。半分基準は「優先方向」の決定に使い、優先側に置け
-        // ない（検証NG）時は、同じ軸の中（吹き出しは横、ステータスは
-        // 縦）でだけ反対側を1回試す。それでも無理なら保留にする
-        // （Codex先生の第6弾レビュー、仕様書 §52）。最終検証（安全
-        // 領域への包含・本体の表示矩形との非交差）は後段の安全網でも
-        // 担保する。
-        // v3.8: ステータス候補は「安全領域へ寄せてから、補正後の矩形で
-        // 交差を再判定する」方式にした（仕様書 §57、Codex処方項目1）。
-        // 従来は候補が安全領域を少しでもはみ出すと即座に反対側／保留へ
-        // 回していたため、画面最上部などでは「置けるのに保留」になる
-        // 余地があった。候補の作り方（statusRuleRect）は従来どおりで、
-        // 判定だけを補正後ベースに統一する。実際に置けた側は採用側
-        // （actualStatusAbove）として記録し、次回の初回判定で先に試す。
         var statusDiag = ""
-        fun tryStatusSide(above: Boolean): Rect? {
-            val raw = statusRuleRect(above) ?: return null
-            val r = Rect(raw)
-            // 安全領域へ寄せる（はみ出した分だけ内側へずらす）
-            if (r.left < safe.left) r.offset(safe.left - r.left, 0)
-            if (r.right > safe.right) r.offset(safe.right - r.right, 0)
-            if (r.top < safe.top) r.offset(0, safe.top - r.top)
-            if (r.bottom > safe.bottom) r.offset(0, safe.bottom - r.bottom)
-            // 補正後の矩形で交差を再判定する
-            val ok = r.withinSafe() && r.avoidsVisual() && r.avoidsObstacles()
-            statusDiag += " statusTry(above=$above,raw=$raw,clamped=$r,ok=$ok)"
-            return if (ok) r else null
-        }
-        if (statusReady) {
-            // v3.8.3: 展開を閉じた直後の配置では、保持していた側を
-            // 最初の候補にする（仕様書 §60、Codexレビュー第3回
-            // P2）。安全に収まらない場合だけ反対側を試す。
-            // v3.8.4: 保持した側の優先は一回で消費せず、安全に
-            // 置ける間は維持する（仕様書 §61、レビュー第4回 P2）。
-            // 一回限りだと、閉じた直後は保持した側へ戻っても、次の
-            // 配置計算で半分基準が反対側を選び、本体位置と空き領域
-            // が同じまま小窓だけが反対側へ移ってしまう。候補の順序
-            // は「保持した側（あれば）→半分基準の決定→反対側」で、
-            // 保持した側に置けた回は方向保持（auxStatusAbove）も
-            // 保持した側へ揃える。保持した側に安全に置けず反対側へ
-            // 置けた時点で優先は解け、以後は従来の半分基準へ戻る。
-            // どちらにも置けない（保留）間は優先を解かない。
-            val restored = statusRestoredAbove
-            val sideOrder = LinkedHashSet<Boolean>()
-            if (restored != null) sideOrder.add(restored)
-            sideOrder.add(statusAbove)
-            sideOrder.add(!statusAbove)
-            var s: Rect? = null
-            var placedSide: Boolean? = null
-            for (side in sideOrder) {
-                s = tryStatusSide(side)
-                if (s != null) {
-                    placedSide = side
-                    break
-                }
-            }
-            if (restored != null && placedSide != null) {
-                if (placedSide == restored) {
-                    auxStatusAbove = restored
-                } else {
-                    statusRestoredAbove = null
-                }
-            }
-            chosenStatus = s
-            if (s != null && !bubbleExpanded) {
-                // 実際に置けた側を採用側として記録する
-                // v3.8.2: 展開中はステータス小窓が隠れており（後段で
-                // chosenStatus は抑制される）、この配置は表示されない
-                // 仮配置なので採用側へは記録しない（仕様書 §59、
-                // レビュー第2回 P2。吹き出し側の採用側が展開中に
-                // 書き換わらないのと対称にする）
-                actualStatusAbove = s.centerY().toFloat() < visual.centerY()
-            }
-        }
-        // v3.7.1: 吹き出し配置の診断情報（仕様書 §54）。優先側の採否
-        // 理由と実際に置いた側を AuxLayout ログへ残し、将来の切り分け
-        // （方向判定の問題か、幅測定の問題か）に使う
         var bubbleDiag = ""
-        var bubblePlacedOnRight: Boolean? = null
-        // v3.8: 吹き出し展開中の配置（仕様書 §57）。全文表示のため、
-        // 横は出す側の空き幅（上限は設定上の最大幅）、縦は安全領域の
-        // 62%までを使い、本体との重なりは縦ずらしで避ける。どの縦位置
-        // でも本体に被る場合は、ユーザーの操作で開いた表示を優先して
-        // そのまま置く（後段の安全網は展開中だけ本体交差を免除する）。
         var expandedDiag = ""
-        if (bubbleExpanded && wantBubble) {
-            var sideRight = actualBubbleOnRight ?: bubbleOnRight
-            var availW = availableBubbleWidth(sideRight)
-            if (availW < minBubbleW &&
-                availableBubbleWidth(!sideRight) >= minBubbleW
-            ) {
-                // 採用側が狭すぎる場合は反対側で展開する
-                sideRight = !sideRight
-                availW = availableBubbleWidth(sideRight)
-            }
-            val wCap = minOf(dp(BUBBLE_MAX_WIDTH_DP), availW)
-            if (wCap >= minBubbleW) {
-                val w: Int
-                val h: Int
-                if (full) {
-                    val fullSize = measureBubbleWithLines(wCap, Int.MAX_VALUE)
-                    w = fullSize.first
-                    val maxH = (safe.height() * 0.62f).toInt().coerceAtLeast(1)
-                    h = minOf(fullSize.second, maxH)
-                    expandedDiag = " expandedFull=${fullSize.first}x${fullSize.second}"
+        var bubblePlacedOnRight: Boolean? = null
+
+        val sliding = cornerSlideAnimator != null
+        if (!sliding) {
+            // --- ステータス: 本体と同じ段の反対端 ---
+            if (statusReady) {
+                val sx = if (cornerLeft) safe.right - statusW else safe.left
+                val sy = if (cornerTop) {
+                    frameRect.top
                 } else {
-                    // 軽量経路（移動中）は直近の確定寸法を流用する
-                    w = bubbleWidthPx
-                    h = bubbleHeightPx
+                    frameRect.bottom - statusH
                 }
-                if (w > 0 && h > 0) {
-                    val x = if (sideRight) {
-                        (visual.right + gap).toInt()
-                    } else {
-                        (visual.left - gap - w).toInt()
-                    }
-                    val yBase = (visual.centerY() - h / 2f).toInt()
-                        .coerceIn(
-                            safe.top,
-                            (safe.bottom - h).coerceAtLeast(safe.top)
-                        )
-                    var r = Rect(x, yBase, x + w, yBase + h)
-                    if (Rect.intersects(r, visualRect)) {
-                        // 本体の下→上の順に、本体と重ならない縦位置を探す
-                        val belowY = (visual.bottom + gap).toInt()
-                        val aboveY = (visual.top - gap - h).toInt()
-                        for (cy in listOf(belowY, aboveY)) {
-                            val cr = Rect(x, cy, x + w, cy + h)
-                            if (cr.withinSafe() &&
-                                !Rect.intersects(cr, visualRect)
+                val r = Rect(sx, sy, sx + statusW, sy + statusH)
+                val ok = r.withinSafe() && r.avoidsVisual() && r.avoidsObstacles()
+                statusDiag = " statusCorner(corner=$cornerForLayout,rect=$r,ok=$ok)"
+                if (ok) chosenStatus = r
+            }
+            // --- 吹き出し: 段の外側へ ---
+            if (wantBubble) {
+                // 段の外側の境界（本体と小窓のうち、外側に近い方の端）
+                val rowOuterEdge = if (cornerTop) {
+                    maxOf(frameRect.bottom, chosenStatus?.bottom ?: frameRect.bottom)
+                } else {
+                    minOf(frameRect.top, chosenStatus?.top ?: frameRect.top)
+                }
+                val availH = if (cornerTop) {
+                    bubbleBottomLimit - (rowOuterEdge + gap)
+                } else {
+                    (rowOuterEdge - gap) - safe.top
+                }
+                // 横幅の上限は安全領域の左右いっぱい（窓は測定幅に合わせる）
+                val capW = safe.width()
+                if (capW >= minBubbleW && availH > 0) {
+                    if (bubbleExpanded) {
+                        // 展開時: 指定方向に収まる高さで全文をスクロール
+                        // できるようにする（小窓は後段で隠される）
+                        val fullSize = if (full) {
+                            measureBubbleWithLines(capW, Int.MAX_VALUE)
+                        } else {
+                            bubbleWidthPx to bubbleHeightPx
+                        }
+                        val w = fullSize.first
+                        val h = minOf(fullSize.second, availH)
+                        if (w > 0 && h > 0) {
+                            val x = if (cornerLeft) safe.left else safe.right - w
+                            val y = if (cornerTop) {
+                                rowOuterEdge + gap
+                            } else {
+                                rowOuterEdge - gap - h
+                            }
+                            val r = Rect(x, y, x + w, y + h)
+                            if (r.withinSafe() && r.avoidsObstacles() &&
+                                (chosenStatus == null ||
+                                    !Rect.intersects(r, chosenStatus))
                             ) {
-                                r = cr
+                                chosenBubble = r
+                                chosenBubbleLines = Int.MAX_VALUE
+                                chosenBubbleCapW = capW
+                                bubblePlacedOnRight = !cornerLeft
+                            }
+                            expandedDiag = " expandedCorner(full=" +
+                                "${fullSize.first}x${fullSize.second}," +
+                                "availH=$availH,rect=$r)"
+                        }
+                    } else if (full) {
+                        // 行数を大きい順に試し、段の外側の空き高さに
+                        // 収まる最大の行数を選ぶ（最大3行の範囲で縮める）
+                        for (lines in BUBBLE_MAX_LINES downTo 1) {
+                            val (w, h) = measureBubbleWithLines(capW, lines)
+                            if (w <= 0 || h <= 0 || h > availH) continue
+                            val x = if (cornerLeft) safe.left else safe.right - w
+                            val y = if (cornerTop) {
+                                rowOuterEdge + gap
+                            } else {
+                                rowOuterEdge - gap - h
+                            }
+                            val r = Rect(x, y, x + w, y + h)
+                            if (r.withinSafe() && r.avoidsVisual() &&
+                                r.avoidsObstacles() &&
+                                (chosenStatus == null ||
+                                    !Rect.intersects(r, chosenStatus))
+                            ) {
+                                chosenBubble = r
+                                chosenBubbleLines = lines
+                                chosenBubbleCapW = capW
+                                bubblePlacedOnRight = !cornerLeft
                                 break
                             }
                         }
+                        bubbleDiag = "bubbleCorner corner=$cornerForLayout" +
+                            " availH=$availH capW=$capW chosen=$chosenBubble"
+                    } else if (bubbleWidthPx > 0 && bubbleHeightPx > 0 &&
+                        bubbleLines > 0
+                    ) {
+                        // 軽量経路（ドラッグ中）: 直近の確定寸法で同じ規則
+                        val w = bubbleWidthPx
+                        val h = bubbleHeightPx
+                        if (h <= availH) {
+                            val x = if (cornerLeft) safe.left else safe.right - w
+                            val y = if (cornerTop) {
+                                rowOuterEdge + gap
+                            } else {
+                                rowOuterEdge - gap - h
+                            }
+                            val r = Rect(x, y, x + w, y + h)
+                            if (r.withinSafe() && r.avoidsVisual() &&
+                                r.avoidsObstacles() &&
+                                (chosenStatus == null ||
+                                    !Rect.intersects(r, chosenStatus))
+                            ) {
+                                chosenBubble = r
+                                chosenBubbleLines = bubbleLines
+                                chosenBubbleCapW = capW
+                                bubblePlacedOnRight = !cornerLeft
+                            }
+                        }
                     }
-                    chosenBubble = r
-                    chosenBubbleLines = Int.MAX_VALUE
-                    chosenBubbleCapW = wCap
-                    bubblePlacedOnRight = sideRight
-                    bubbleHAlign = if (sideRight) {
-                        BubbleHAlign.LEFT
-                    } else {
-                        BubbleHAlign.RIGHT
-                    }
-                    expandedDiag += " expandedRect=$r"
-                }
-            }
-        }
-        if (bubbleReady && chosenBubble == null) {
-            var usedCapW = bubbleCapW
-            var side: Pair<Rect, Int>? = null
-            var oppSizes: Map<Int, Pair<Int, Int>>? = null
-            var fallbackResult = "notTried"
-            val prefResult: String
-            if (prefAvailW < minBubbleW) {
-                // v3.7.1: 優先側の空き幅が最低幅未満なら、その側は
-                // 候補にしない（帯状表示の禁止。§54）
-                prefResult = "tooNarrow"
-            } else if (bubbleSizes.isEmpty()) {
-                prefResult = "notMeasured"
-            } else {
-                // v3.8.1: 確定済みステータス矩形を候補判定へ渡す（§58、P2-1）
-                side = bubbleSideRect(bubbleOnRight, bubbleSizes, chosenStatus)
-                prefResult = if (side != null) "accepted" else "noFit"
-                if (side != null) bubblePlacedOnRight = bubbleOnRight
-            }
-            // v3.8.1: 反対側の測定幅キャップ（上下退避でも使う。§58）
-            var oppCapW = 0
-            if (side == null) {
-                // 優先側に置けないため、反対側を1回だけ試す
-                if (oppAvailW < minBubbleW) {
-                    // v3.7.1: 反対側も最低幅未満なら試さない（§54）
-                    fallbackResult = "tooNarrow"
-                } else if (full) {
-                    // 反対側の空き幅で測り直す
-                    oppCapW = minOf(dp(BUBBLE_MAX_WIDTH_DP), oppAvailW)
-                    val measured = HashMap<Int, Pair<Int, Int>>()
-                    for (lines in 1..BUBBLE_MAX_LINES) {
-                        measured[lines] = measureBubbleWithLines(oppCapW, lines)
-                    }
-                    oppSizes = measured
-                    side = bubbleSideRect(!bubbleOnRight, measured, chosenStatus)
-                    if (side != null) usedCapW = oppCapW
-                    fallbackResult = if (side != null) "accepted" else "noFit"
                 } else {
-                    // 軽量経路: 確定寸法のまま反対側を試す
-                    side = bubbleSideRect(!bubbleOnRight, bubbleSizes, chosenStatus)
-                    fallbackResult = if (side != null) "accepted" else "noFit"
-                }
-                if (side != null) {
-                    bubblePlacedOnRight = !bubbleOnRight
-                    // 出現アニメーションの横基点は、実際に置いた側の
-                    // キャラ側の端に合わせる
-                    bubbleHAlign = if (bubbleOnRight) {
-                        BubbleHAlign.RIGHT
-                    } else {
-                        BubbleHAlign.LEFT
-                    }
+                    bubbleDiag = "bubbleCorner corner=$cornerForLayout" +
+                        " availH=$availH capW=$capW noSpace"
                 }
             }
-            if (side == null) {
-                // v3.8.1: 退避の第3段（仕様書 §58、P2-1）。左右の候補が
-                // どちらも成立しない場合は、上下の空き領域を試す。
-                // 優先側→反対側の順で、各側の測定寸法を使う。
-                var vSide: Boolean? = null
-                var vRes: Pair<Rect, Int>? = null
-                if (bubbleSizes.isNotEmpty()) {
-                    vRes = bubbleVerticalRect(bubbleOnRight, bubbleSizes, chosenStatus)
-                    if (vRes != null) vSide = bubbleOnRight
-                }
-                if (vRes == null) {
-                    val oSizes = oppSizes ?: if (full && oppAvailW >= minBubbleW) {
-                        if (oppCapW == 0) {
-                            oppCapW = minOf(dp(BUBBLE_MAX_WIDTH_DP), oppAvailW)
-                        }
-                        val m2 = HashMap<Int, Pair<Int, Int>>()
-                        for (lines in 1..BUBBLE_MAX_LINES) {
-                            m2[lines] = measureBubbleWithLines(oppCapW, lines)
-                        }
-                        oppSizes = m2
-                        m2
-                    } else {
-                        bubbleSizes
-                    }
-                    if (oSizes.isNotEmpty()) {
-                        vRes = bubbleVerticalRect(!bubbleOnRight, oSizes, chosenStatus)
-                        if (vRes != null) vSide = !bubbleOnRight
-                    }
-                }
-                if (vRes != null && vSide != null) {
-                    side = vRes
-                    bubblePlacedOnRight = vSide
-                    usedCapW = if (vSide == bubbleOnRight) {
-                        bubbleCapW
-                    } else if (oppCapW > 0) {
-                        oppCapW
-                    } else {
-                        bubbleCapW
-                    }
-                    if (vSide != bubbleOnRight) {
-                        bubbleHAlign = if (bubbleOnRight) {
-                            BubbleHAlign.RIGHT
-                        } else {
-                            BubbleHAlign.LEFT
-                        }
-                    }
-                    fallbackResult = "vertical"
-                }
-            }
-            if (side != null) {
-                chosenBubble = side.first
-                chosenBubbleLines = side.second
-                chosenBubbleCapW = usedCapW
-            }
-            if (full) {
-                fun fmtSizes(sizes: Map<Int, Pair<Int, Int>>): String =
-                    sizes.entries.sortedBy { it.key }.joinToString(
-                        prefix = "{", postfix = "}"
-                    ) { "${it.key}:${it.value.first}x${it.value.second}" }
-                bubbleDiag = "bubbleDiag preferredSide=" +
-                    (if (bubbleOnRight) "RIGHT" else "LEFT") +
-                    " prefAvailW=$prefAvailW oppAvailW=$oppAvailW" +
-                    " minW=$minBubbleW" +
-                    " prefSizes=${fmtSizes(bubbleSizes)}" +
-                    " prefResult=$prefResult" +
-                    " fallbackResult=$fallbackResult" +
-                    (oppSizes?.let { " oppSizes=${fmtSizes(it)}" } ?: "") +
-                    " chosenSide=" +
-                    (bubblePlacedOnRight?.let {
-                        if (it) "RIGHT" else "LEFT"
-                    } ?: "none") +
-                    " chosenRect=${side?.first}"
-            }
+        } else {
+            // 辺スライド中は補助窓を隠す（保留に倒し、計時も止める）
+            statusDiag = " statusSliding=1"
+            bubbleDiag = "bubbleSliding=1"
         }
+
         // v3.8: 吹き出し展開中はステータス小窓を一時的に隠す（仕様書
         // §57）。採用側（actualStatusAbove）は保持されるため、閉じれば
         // 同じ側へ戻る。展開が続く限り配置計算のたびにここを通るので、
@@ -4859,8 +4783,14 @@ class MascotService : Service() {
         layoutMascot(Prefs.effectiveSizeDp(this))
         // サイズ変更で画面外にはみ出す場合は内側へ戻し、位置を保存する
         mascotStack?.post {
-            clampOverlayPosition()
-            saveCurrentPosition()
+            // v3.9.0: サイズ変更後は隅の座標へ合わせ直す（仕様書 §64）
+            if (positionInitialized) {
+                val cp = cornerPoint(currentCorner())
+                moveOverlayTo(cp.first, cp.second, save = true)
+            } else {
+                clampOverlayPosition()
+                saveCurrentPosition()
+            }
         }
     }
 
@@ -4906,6 +4836,11 @@ class MascotService : Service() {
         Prefs.setMascotSizeDp(this, gesture.currentSizeDp)
         clampOverlayPosition()
         saveCurrentPosition()
+        // v3.9.0: サイズが変わると隅の座標も変わるため、合わせ直す（§64）
+        if (positionInitialized) {
+            val cp = cornerPoint(currentCorner())
+            moveOverlayTo(cp.first, cp.second, save = true)
+        }
         Toast.makeText(this, "サイズ: ${gesture.currentSizeDp}dp", Toast.LENGTH_SHORT).show()
     }
 
@@ -4947,6 +4882,11 @@ class MascotService : Service() {
         Prefs.setMascotSizeDp(this, gesture.currentSizeDp)
         clampOverlayPosition()
         saveCurrentPosition()
+        // v3.9.0: サイズが変わると隅の座標も変わるため、合わせ直す（§64）
+        if (positionInitialized) {
+            val cp = cornerPoint(currentCorner())
+            moveOverlayTo(cp.first, cp.second, save = true)
+        }
         Toast.makeText(this, "サイズ: ${gesture.currentSizeDp}dp", Toast.LENGTH_SHORT).show()
     }
 
@@ -5131,9 +5071,16 @@ class MascotService : Service() {
         }
         saveCurrentPosition()
         // v3.5.9: 通常のドラッグ終了処理（離しモーション・位置保存）が済んで
-        // から隅フリックを判定する。不発なら何も起きない（通常終了のまま）。
-        if (wasDragging && releaseVelocity != null) {
-            handleCornerFlick(releaseVelocity.first, releaseVelocity.second)
+        // から隅フリックを判定する。
+        // v3.9.0: フリックが発動しなかった場合は、最寄りの隅へ辺スライドで
+        // 吸着させる（自由ドラッグでも辺の途中が確定しないようにする。
+        // 仕様書 §64）。すでに隅にいる場合は slideToCorner が保存だけで済む。
+        if (wasDragging) {
+            val flickMoved = releaseVelocity != null &&
+                handleCornerFlick(releaseVelocity.first, releaseVelocity.second)
+            if (!flickMoved) {
+                slideToCorner(nearestCornerFor(logicalX, logicalY))
+            }
         }
         // v3.6.1: ドラッグ終了（離しモーション中は RELEASE のため不透明の
         // まま。スライドが始まった場合もスライド中は不透明を保つ）
@@ -5142,62 +5089,87 @@ class MascotService : Service() {
 
     /**
      * v3.6.0: 隅フリックの判定と発動（本人の意図に基づく作り直し。仕様書 §44）。
-     * v3.5.9 では「隅へフリックすると、その隅に割り当てた動作が発動する」
-     * 方式だったが、本人が実機で確認し「隅フリックとは、フリックした方向の
-     * 隅へマスコットがすぐ移動するジェスチャの意味だった」と明言したため、
-     * 移動式へ変更した（§43 は廃止）。
-     * ドラッグを離した瞬間に、次の全てを満たした場合だけ発動する
-     * （誤発防止が最優先。1つでも欠ければ通常のドラッグ終了として扱う）:
+     * v3.9.0: 四隅配置（仕様書 §64、Codex先生の設計回答）に合わせて
+     * 作り替えた。フリック1回で隣接する隅へ1辺だけ移動する。入力は
+     * 上下左右の主軸で判定し、ほぼ対角（副軸が主軸の
+     * FLICK_MAIN_AXIS_RATIO 倍を超える）なら発動しない。
+     * ドラッグを離した瞬間に、次の全てを満たした場合だけ発動する:
      * 1. 設定で隅フリックが有効。
      * 2. リリース速度の大きさが FLICK_MIN_SPEED_DP_PER_SEC（500dp/s）以上。
-     *    速度は直近 VELOCITY_WINDOW_MS（100ms）の移動だけから算出されるため、
-     *    隅まで運んでから指を止めて離した場合は速度が残らず発動しない。
-     * 3. 速度の向きが、いずれかの隅への対角方向から60°以内。行き先の隅は
-     *    速度の符号（左右・上下）で決める。v3.5.9 にあった「実描画矩形の角が
-     *    隅ゾーンに入っていること」という位置条件は廃止し、現在位置によらず
-     *    フリック方向だけで発動するのが本人の意図である。
-     * 発動したら、その隅（ホームコーナーと同じ画面端マージン: 左右8dp・
-     * 上下24dp）へ FLICK_SLIDE_DURATION_MS かけてスライド移動し、到達位置を
-     * 保存する（次回表示位置に反映される）。
+     * 3. 主軸が副軸より明確に大きい（ほぼ対角でない）。
+     * 発動したら true を返す（呼び出し側は通常の吸着を行わない）。
      */
-    private fun handleCornerFlick(vxPxPerSec: Float, vyPxPerSec: Float) {
-        if (!Prefs.isCornerFlickEnabled(this)) return
-        if (rootView == null || Prefs.isHidden(this)) return
-        if (!positionInitialized) return
+    private fun handleCornerFlick(vxPxPerSec: Float, vyPxPerSec: Float): Boolean {
+        if (!Prefs.isCornerFlickEnabled(this)) return false
+        if (rootView == null || Prefs.isHidden(this)) return false
+        if (!positionInitialized) return false
         val speed = kotlin.math.hypot(vxPxPerSec, vyPxPerSec)
         val minSpeedPx = FLICK_MIN_SPEED_DP_PER_SEC * resources.displayMetrics.density
-        if (speed < minSpeedPx) return
-        val toRight = vxPxPerSec >= 0f
-        val toBottom = vyPxPerSec >= 0f
-        val towardCos = (kotlin.math.abs(vxPxPerSec) + kotlin.math.abs(vyPxPerSec)) /
-            (speed * kotlin.math.sqrt(2f))
-        if (towardCos < FLICK_DIRECTION_MIN_COS) return
-        val targetX = if (toRight) {
-            (screenWidthPx() - overlayWidthPx() - dp(8)).coerceAtLeast(0)
+        if (speed < minSpeedPx) return false
+        val ax = kotlin.math.abs(vxPxPerSec)
+        val ay = kotlin.math.abs(vyPxPerSec)
+        val main = maxOf(ax, ay)
+        val sub = minOf(ax, ay)
+        if (sub > main * FLICK_MAIN_AXIS_RATIO) return false
+        val cur = currentCorner()
+        val target = if (ax >= ay) {
+            // 横フリック: 同じ段のまま左右の隅へ
+            cornerOf(vxPxPerSec < 0f, cornerIsTop(cur))
         } else {
-            dp(8)
+            // 縦フリック: 同じ列のまま上下の隅へ
+            cornerOf(cornerIsLeft(cur), vyPxPerSec < 0f)
         }
-        val targetY = if (toBottom) {
-            (screenHeightPx() - overlayHeightPx() - dp(24)).coerceAtLeast(0)
-        } else {
-            dp(24)
-        }
-        slideMascotToCorner(targetX, targetY)
+        if (target == cur) return false
+        slideToCorner(target)
+        return true
     }
 
     /**
-     * v3.6.0: 隅フリックのスライド移動。現在位置から目標の隅まで
-     * FLICK_SLIDE_DURATION_MS のイージング付きアニメーションで論理座標を
-     * 補間し、到達したら目標位置で確定して保存する。途中で掴み直された
-     * 場合（onDragStarted）や退避・破棄時は cancelCornerSlide で止める
-     * （その場合はその時点の位置が通常のドラッグ終了として扱われる）。
+     * v3.9.0: 指定した隅へ、画面の端に沿った辺スライドで移動する
+     * （仕様書 §64）。対角の隅が行き先の場合は、隣接する隅を経由する
+     * 2区間にする（先に現在の段を横へ進み、次に縦へ進む）。1区間では
+     * 片方の軸だけを補間する。スライド中は補助窓を隠し（配置計算が
+     * cornerSlideAnimator を見て保留に倒す）、吹き出しの残り時間は
+     * 減らない。到着したら隅IDを保存し、到着した隅で小窓を再配置する。
+     * 途中で掴み直された場合や退避・破棄時は cancelCornerSlide で
+     * 止める（その場合はドラッグ終了時の吸着が隅を確定させる）。
      */
-    private fun slideMascotToCorner(targetX: Int, targetY: Int) {
+    private fun slideToCorner(targetCorner: Int) {
         cancelCornerSlide()
+        // 論理上の隅は先に確定させる（配置計算・保存が従う）
+        cornerId = targetCorner
+        Prefs.setCornerId(this, targetCorner)
+        val target = cornerPoint(targetCorner)
+        val curX = logicalX
+        val curY = logicalY
+        slideSegments.clear()
+        if (curX != target.first && curY != target.second) {
+            // 対角は2区間: 先に現在の段（横方向）、次に縦方向
+            slideSegments.add(target.first to curY)
+        }
+        slideSegments.add(target)
+        slideFinalCorner = targetCorner
+        if (curX == target.first && curY == target.second) {
+            slideSegments.clear()
+            finishSlideToCorner()
+            return
+        }
+        startNextSlideSegment()
+        // v3.6.1: スライド中は不透明を保つ
+        updateTopFade()
+    }
+
+    /** 辺スライドの次の1区間を開始する。区間が尽きたら到着処理へ。 */
+    private fun startNextSlideSegment() {
+        val next = slideSegments.pollFirst()
+        if (next == null) {
+            finishSlideToCorner()
+            return
+        }
         val startX = logicalX
         val startY = logicalY
-        if (startX == targetX && startY == targetY) {
-            saveCurrentPosition()
+        if (startX == next.first && startY == next.second) {
+            startNextSlideSegment()
             return
         }
         val animator = ValueAnimator.ofFloat(0f, 1f)
@@ -5206,17 +5178,16 @@ class MascotService : Service() {
         animator.addUpdateListener { anim ->
             if (cornerSlideAnimator !== anim) return@addUpdateListener
             val f = anim.animatedValue as Float
-            logicalX = (startX + (targetX - startX) * f).roundToInt()
-            logicalY = (startY + (targetY - startY) * f).roundToInt()
+            // 1区間では片方の軸だけが変わる（辺に沿ったスライド）
+            logicalX = (startX + (next.first - startX) * f).roundToInt()
+            logicalY = (startY + (next.second - startY) * f).roundToInt()
             clampOverlayPosition()
         }
         animator.addListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
                 if (cornerSlideAnimator !== animation) return
                 cornerSlideAnimator = null
-                moveOverlayTo(targetX, targetY, save = true)
-                // v3.6.6: 到達確定後の座標で小窓を最終再配置する（§50）
-                scheduleCornerAuxRelayout()
+                startNextSlideSegment()
             }
 
             override fun onAnimationCancel(animation: Animator) {
@@ -5225,19 +5196,36 @@ class MascotService : Service() {
         })
         cornerSlideAnimator = animator
         animator.start()
-        // v3.6.1: スライド中は不透明を保ち、到達後の再評価は到達位置の
-        // 反映（moveOverlayTo → applyWindowGeometry）に任せる
-        updateTopFade()
+    }
+
+    /** 辺スライドの到着処理。隅の座標で確定して保存し、小窓を最終再配置する。 */
+    private fun finishSlideToCorner() {
+        val target = slideFinalCorner
+        slideFinalCorner = -1
+        slideSegments.clear()
+        if (target >= 0) {
+            cornerId = target
+            Prefs.setCornerId(this, target)
+            // 到着時点の画面・キーボード状態で座標を計算し直して確定する
+            val cp = cornerPoint(target)
+            moveOverlayTo(cp.first, cp.second, save = true)
+        }
+        // v3.6.6: 到達確定後の座標で小窓を最終再配置する（§50）
+        scheduleCornerAuxRelayout()
     }
 
     /** v3.6.0: 進行中の隅フリックスライドを取り消す。 */
     private fun cancelCornerSlide() {
         // v3.6.6: 到達後の最終再配置の予約が残っていたら無効化する（§50）
         cornerAuxRelayoutGen++
+        // v3.9.0: 辺スライドの残り区間と最終行き先も破棄する（§64）
+        slideSegments.clear()
+        slideFinalCorner = -1
         val animator = cornerSlideAnimator
         cornerSlideAnimator = null
         animator?.cancel()
     }
+
 
     // ---------- v3.6.1: 上部滞在時の半透明化（仕様書 §45） ----------
     //
@@ -7406,6 +7394,14 @@ class MascotService : Service() {
 
         /** v3.6.0: フリックした隅へ到達するまでのスライド時間（ms）。 */
         private const val FLICK_SLIDE_DURATION_MS = 180L
+
+        /** v3.9.0: フリックの主軸判定（仕様書 §64）。副軸が主軸の
+         *  この割合を超えたら「ほぼ対角」として発動しない。 */
+        private const val FLICK_MAIN_AXIS_RATIO = 0.8f
+
+        /** v3.9.0: キーボード表示中、下の隅をキーボード上端から
+         *  吹き出し本文の行数分だけ持ち上げる（本人の指定。§64）。 */
+        private const val IME_FLOAT_LINES = 3
 
         // ---------- v3.6.1: 上部滞在時の半透明化（仕様書 §45） ----------
         /** 上部ゾーンの範囲（実画面の高さに対する割合）。実描画矩形の
