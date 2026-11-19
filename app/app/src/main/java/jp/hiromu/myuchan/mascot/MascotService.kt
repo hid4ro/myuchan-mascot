@@ -523,6 +523,9 @@ class MascotService : Service() {
      */
     private var logicalX = -1
     private var logicalY = -1
+    private var bodyWindowBounds: Rect? = null
+    private val bodyScreenLocation = IntArray(2)
+    private val bodyWindowLocation = IntArray(2)
     /** v3.5.5: 論理座標が有効な位置を保持しているか（showOverlay で Prefs から
      *  読み込めた場合と、moveOverlayTo で配置した場合に true になる）。 */
     private var positionInitialized = false
@@ -1404,7 +1407,11 @@ class MascotService : Service() {
         val visual = mascotVisualBoundsOnScreen()
         val localRight = visual.right - mascotScreenX()
         val localTop = visual.top - mascotScreenY()
-        val size = (frameW * 0.17f).toInt().coerceIn(dp(12), dp(30))
+        val size = if (view.kind == EFFECT_WORKING) {
+            (frameW * 0.14f).roundToInt().coerceIn(dp(8), dp(24))
+        } else {
+            (frameW * 0.17f).toInt().coerceIn(dp(12), dp(30))
+        }
         // 中心を描画領域の右上隅の少し内側に置く
         val cx = localRight - size * 0.18f
         val cy = localTop + size * 0.18f
@@ -1425,7 +1432,7 @@ class MascotService : Service() {
      * v3.8: 種別ごとの明滅・脈動パターンを開始する。
      * - 承認待ち: 最も明瞭な、ゆっくりした明滅（1.8秒周期）＋わずかな脈動
      * - ブラウザ作業中: 二度点滅してから灯り続ける（1.5秒周期）
-     * - 作業中: 短い光をまれに走らせるだけ（2.6秒周期、控えめ）
+     * - 作業中: 3本の波形バーを順に明るくする（2.6秒周期）
      */
     private fun startEffectPattern(kind: Int) {
         effectAnimator?.cancel()
@@ -1463,9 +1470,10 @@ class MascotService : Service() {
                         view.scaleY = 1f
                     }
                     else -> {
-                        view.alpha = if (t < 0.07f) 1f else 0.4f
+                        view.alpha = 1f
                         view.scaleX = 1f
                         view.scaleY = 1f
+                        view.setWorkingPhase(t)
                     }
                 }
             }
@@ -1645,6 +1653,7 @@ class MascotService : Service() {
             }
         }
         rootView = null
+        bodyWindowBounds = null
         animWrap = null
         mascotStack = null
         layerViews = arrayOf(null, null)
@@ -2247,6 +2256,38 @@ class MascotService : Service() {
 
     // ---------- オーバーレイ ----------
 
+    private fun WindowManager.LayoutParams.useScreenCoordinates() {
+        gravity = Gravity.TOP or Gravity.LEFT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // 安全領域の余白は配置側で反映する。WMによる窓ごとの余白加算を避ける。
+            setFitInsetsTypes(0)
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+    }
+
+    /** View内のスケールや平行移動の影響を差し引き、窓の画面上の原点を得る。 */
+    private fun observeBodyWindowBounds(view: View) {
+        view.viewTreeObserver.addOnPreDrawListener {
+            if (rootView === view && view.isAttachedToWindow &&
+                view.width > 0 && view.height > 0
+            ) {
+                view.getLocationOnScreen(bodyScreenLocation)
+                view.getLocationInWindow(bodyWindowLocation)
+                val x = bodyScreenLocation[0] - bodyWindowLocation[0]
+                val y = bodyScreenLocation[1] - bodyWindowLocation[1]
+                val bounds = bodyWindowBounds
+                if (bounds == null || bounds.left != x || bounds.top != y ||
+                    bounds.width() != view.width || bounds.height() != view.height
+                ) {
+                    bodyWindowBounds = Rect(x, y, x + view.width, y + view.height)
+                    layoutAuxiliaryWindows("body-frame")
+                }
+            }
+            true
+        }
+    }
+
     private fun showOverlay() {
         val wm = getSystemService(WindowManager::class.java) ?: return
         windowManager = wm
@@ -2351,7 +2392,7 @@ class MascotService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.LEFT
+            useScreenCoordinates()
             // v2.5.2: ウィンドウ自体の不透明度を明示する（alpha 衛生。デフォルト1f を固定する）
             alpha = 1f
             // v2.2: OSのウィンドウ遷移アニメーションで本体がスライドして見えないようにする
@@ -2389,7 +2430,9 @@ class MascotService : Service() {
             return
         }
         rootView = container
+        bodyWindowBounds = null
         isOverlayShown = true
+        observeBodyWindowBounds(container)
         // IMEの観測は窓の追加結果と分ける。登録に失敗しても本体窓の参照を保持する。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
@@ -2527,12 +2570,20 @@ class MascotService : Service() {
         val frameH = overlayHeightPx()
         val extraLeft = extraLeftPx()
         val extraTop = extraTopPx()
-        params.width = frameW + extraLeft
-        params.height = frameH + extraTop + extraBottomPx()
-        if (positionInitialized) {
-            params.x = logicalX - extraLeft
-            params.y = logicalY - extraTop
+        val windowW = frameW + extraLeft
+        val windowH = frameH + extraTop + extraBottomPx()
+        val x = if (positionInitialized) logicalX - extraLeft else params.x
+        val y = if (positionInitialized) logicalY - extraTop else params.y
+        if (params.width != windowW || params.height != windowH ||
+            params.x != x || params.y != y
+        ) {
+            // 座標反映前の実測枠を使って小窓を出さない。
+            bodyWindowBounds = null
         }
+        params.width = windowW
+        params.height = windowH
+        params.x = x
+        params.y = y
         // マスコット（wrap）を窓内の正しい位置へ置く（v2.6.2 ではオフセット 0）
         animWrap?.let { wrap ->
             val lp = (wrap.layoutParams as? FrameLayout.LayoutParams)
@@ -2977,7 +3028,8 @@ class MascotService : Service() {
         browserTextView?.text?.isNotBlank() == true
         if (!wantBubble && !wantStatus) return
         val moving = isAuxMoving() || pinchOrResizeActive
-        val full = !moving
+        val bodyBounds = bodyWindowBounds
+        val full = !moving && bodyBounds != null
         val gap = dp(BUBBLE_GAP_DP)
         val safe = safeAreaRect()
         // v3.6.3: アンカー／排除矩形は、表示中1素材の外接矩形ではなく
@@ -2986,6 +3038,12 @@ class MascotService : Service() {
         // 縮まないため、再アンカーのタイミングに依存せず非重複を
         // 保証できる（§47）。
         val visual = auxVisualBoundsOnScreen()
+        if (bodyBounds != null) {
+            visual.offset(
+                (bodyBounds.left - mascotScreenX()).toFloat(),
+                (bodyBounds.top - mascotScreenY()).toFloat()
+            )
+        }
         // v3.6.2: 描画矩形を外側へ丸めた整数矩形。小窓候補の「本体と
         // 絶対に重ならない」検証は、すべてこの矩形に対して行う。従来は
         // 候補の作り方（上下・左右に gap を空けて置く）から間接的に
@@ -3069,18 +3127,13 @@ class MascotService : Service() {
             dp(BROWSER_TEXT_MAX_WIDTH_DP), safe.width() - overlayWidthPx() - gap
         )
         val statusView = browserTextView
-        val statusReady = wantStatus && !bubbleExpanded && !moving && statusView != null &&
+        val statusReady = wantStatus && !bubbleExpanded && full && statusView != null &&
             statusWidthLimit >= statusView.paddingLeft + statusView.paddingRight + dp(24)
         if (statusReady) measureBrowserText(statusWidthLimit)
         val statusW = browserTextWidthPx
         val statusH = browserTextHeightPx
 
         val minBubbleW = dp(BUBBLE_MIN_READABLE_WIDTH_DP)
-        // 本体窓の矩形（段の基準。段は描画矩形ではなく窓全体で揃える）
-        val frameRect = Rect(
-            logicalX, logicalY,
-            logicalX + overlayWidthPx(), logicalY + overlayHeightPx()
-        )
         // 吹き出しが使える下限（上の隅ではキーボードの占有領域を避ける）
         val imeTopForBubble = currentImeTopPx()
         val bubbleBottomLimit = if (cornerTop && imeTopForBubble != null) {
@@ -3097,7 +3150,8 @@ class MascotService : Service() {
         var bubbleDiag = ""
         var expandedDiag = ""
 
-        if (!moving) {
+        if (!moving && bodyBounds != null) {
+            val frameRect = bodyBounds
             // --- ステータス: 本体と同じ段の反対端 ---
             if (statusReady) {
                 val sx = if (cornerLeft) safe.right - statusW else safe.left
@@ -3117,9 +3171,9 @@ class MascotService : Service() {
             if (wantBubble) {
                 // 段の外側の境界（本体と小窓のうち、外側に近い方の端）
                 val rowOuterEdge = if (cornerTop) {
-                    maxOf(frameRect.bottom, chosenStatus?.bottom ?: frameRect.bottom)
+                    maxOf(frameRect.bottom, visualRect.bottom, chosenStatus?.bottom ?: frameRect.bottom)
                 } else {
-                    minOf(frameRect.top, chosenStatus?.top ?: frameRect.top)
+                    minOf(frameRect.top, visualRect.top, chosenStatus?.top ?: frameRect.top)
                 }
                 val availH = if (cornerTop) {
                     bubbleBottomLimit - (rowOuterEdge + gap)
@@ -3185,8 +3239,9 @@ class MascotService : Service() {
             }
         } else {
             // 辺スライド中は補助窓を隠す（保留に倒し、計時も止める）
-            statusDiag = " statusSliding=1"
-            bubbleDiag = "bubbleSliding=1"
+            val hold = if (moving) "moving" else "awaiting-body-frame"
+            statusDiag = " statusHold=$hold"
+            bubbleDiag = "bubbleHold=$hold"
         }
 
         if (wantStatus && bubbleExpanded) statusDiag += " statusSuppressedByExpand=1"
@@ -3463,6 +3518,7 @@ class MascotService : Service() {
             // v3.8: 配置IDを先頭に付け、適用後の実座標ログと対応付ける（§57）
             "layout id=$layoutId reason=$reason logical=($logicalX,$logicalY)" +
                 " overlayParams=${fmtParams(overlayParams)}" +
+                " bodyWindowBounds=$bodyWindowBounds" +
                 " visualRect=$visualRect" +
                 " chosenStatus=$chosenStatus calcOverlapStatus=$overlapStatus" +
                 " chosenBubble=$chosenBubble calcOverlapBubble=$overlapBubble" +
@@ -4264,7 +4320,7 @@ class MascotService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.LEFT
+            useScreenCoordinates()
             alpha = 1f
             windowAnimations = 0
         }
@@ -5828,7 +5884,7 @@ class MascotService : Service() {
                         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                     PixelFormat.TRANSLUCENT
                 ).apply {
-                    gravity = Gravity.TOP or Gravity.LEFT
+                    useScreenCoordinates()
                     // 本体窓と同じくウィンドウ自体の不透明度を明示する
                     alpha = 1f
                     // OSのウィンドウ遷移アニメーションで吹き出しがスライドしないようにする
@@ -6069,7 +6125,7 @@ class MascotService : Service() {
      * v3.8: 状態エフェクトの印（仕様書 §57）。本体窓の子ビューとして
      * 描画領域の右上に重ねる小さな円形バッジで、種別ごとに色と中身の
      * 形を変える（承認待ち=琥珀に「!」、ブラウザ=青に再生三角、
-     * 作業中=緑に小さな点）。明滅・脈動は startEffectPattern 側の
+     * 作業中=青緑の波形バー）。明滅・脈動は startEffectPattern 側の
      * ValueAnimator が alpha / scaleX / scaleY を駆動する。
      * タッチは受けない（コンテナ側のリスナーが全て処理する）。
      */
@@ -6088,17 +6144,47 @@ class MascotService : Service() {
             color = 0xFFFFFFFF.toInt()
         }
 
+        private var workingPhase = 0f
+        private val workingOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xB31A2929.toInt()
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val workingBars = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF70D7C0.toInt()
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        fun setWorkingPhase(phase: Float) {
+            workingPhase = phase
+            invalidate()
+        }
+
+        private fun drawWorkingBars(canvas: Canvas, cx: Float, cy: Float, size: Float) {
+            workingBars.strokeWidth = (size * 0.13f).coerceAtLeast(1f)
+            workingOutline.strokeWidth = workingBars.strokeWidth + (size * 0.07f).coerceAtLeast(1f)
+            for (bar in 0..2) {
+                val x = cx + (bar - 1) * size * 0.26f
+                val halfHeight = size * if (bar == 1) 0.25f else 0.14f
+                val phase = (workingPhase - bar * 0.18f) * 2 * Math.PI
+                workingBars.alpha = (185 + 70 * (0.5 + 0.5 * Math.cos(phase))).toInt()
+                canvas.drawLine(x, cy - halfHeight, x, cy + halfHeight, workingOutline)
+                canvas.drawLine(x, cy - halfHeight, x, cy + halfHeight, workingBars)
+            }
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (kind == EFFECT_NONE || width <= 0 || height <= 0) return
             val cx = width / 2f
             val cy = height / 2f
             val r = minOf(width, height) / 2f
-            fillPaint.color = when (kind) {
-                EFFECT_APPROVAL -> 0xFFF59E0B.toInt()
-                EFFECT_BROWSER -> 0xFF3B82F6.toInt()
-                else -> 0xFF34C759.toInt()
+            if (kind == EFFECT_WORKING) {
+                drawWorkingBars(canvas, cx, cy, r * 2)
+                return
             }
+            fillPaint.color = if (kind == EFFECT_APPROVAL) 0xFFF59E0B.toInt() else 0xFF3B82F6.toInt()
             canvas.drawCircle(cx, cy, r, fillPaint)
             when (kind) {
                 EFFECT_APPROVAL -> {
@@ -6119,10 +6205,6 @@ class MascotService : Service() {
                     path.lineTo(cx + r * 0.48f, cy)
                     path.close()
                     canvas.drawPath(path, markPaint)
-                }
-                else -> {
-                    // 作業中: 小さな点（控えめ）
-                    canvas.drawCircle(cx, cy, r * 0.3f, markPaint)
                 }
             }
         }
