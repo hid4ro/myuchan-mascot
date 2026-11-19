@@ -7,10 +7,9 @@ import android.graphics.Rect
  * Codex先生の四隅配置の設計回答）。
  *
  * 四隅配置では、キーボード表示中に下の隅を持ち上げるため、IMEの上端が
- * 必要になる。第一の取得経路は MascotService 側の WindowInsets
- * （WindowInsets.Type.ime()）だが、FLAG_NOT_FOCUSABLE な
- * TYPE_APPLICATION_OVERLAY へ他アプリのIMEインセットが届くかは端末・
- * OS依存で、実機でしか確定できない。届かない端末向けのフォールバック
+ * 必要になる。第一の取得経路は MascotService が画面全体の
+ * WindowMetrics から読む WindowInsets.Type.ime()。有効な上端を
+ * 得られない場合のフォールバック
  * として、ユーザーが有効にした既存のユーザー補助サービス
  * （ScreenAvoidanceService）が windows API（FLAG_RETRIEVE_INTERACTIVE_
  * WINDOWS）で TYPE_INPUT_METHOD ウィンドウの矩形を取得し、ここへ渡す。
