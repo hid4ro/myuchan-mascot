@@ -2364,27 +2364,6 @@ class MascotService : Service() {
         applyMascotSize()
         try {
             wm.addView(container, params)
-            rootView = container
-            isOverlayShown = true
-            // v3.9.0: IME（キーボード）の取得可否を確認する第一経路
-            // （仕様書 §64）。現行の本体窓は FLAG_NOT_FOCUSABLE 付き
-            // TYPE_APPLICATION_OVERLAY で、他アプリのIMEインセットが
-            // 届くかは端末・OS依存のため、観測結果は ImeLayout ログへ
-            // 残す。届かない場合は ImeWindowRepository（ユーザー補助
-            // 経由の TYPE_INPUT_METHOD 矩形）へフォールバックする。
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                container.setOnApplyWindowInsetsListener { _, insets ->
-                    val ime = insets.getInsets(
-                        android.view.WindowInsets.Type.ime()
-                    )
-                    onImeInsetsChanged(
-                        insets.isVisible(android.view.WindowInsets.Type.ime()),
-                        ime.bottom
-                    )
-                    insets
-                }
-                container.requestApplyInsets()
-            }
         } catch (e: Exception) {
             // オーバーレイ権限がない場合は何もしない（設定画面から許可してもらう）
             // v3.6.4: 失敗の事実だけは記録する（挙動は従来どおり）
@@ -2408,6 +2387,23 @@ class MascotService : Service() {
             bubbleParams = null
             bubbleAttached = false
             return
+        }
+        rootView = container
+        isOverlayShown = true
+        // IMEの観測は窓の追加結果と分ける。登録に失敗しても本体窓の参照を保持する。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                container.setOnApplyWindowInsetsListener { view, insets ->
+                    if (rootView === view) {
+                        val type = android.view.WindowInsets.Type.ime()
+                        onImeInsetsChanged(insets.isVisible(type), insets.getInsets(type).bottom)
+                    }
+                    insets
+                }
+                container.requestApplyInsets()
+            } catch (e: RuntimeException) {
+                Log.w("ImeLayout", "Unable to observe overlay insets", e)
+            }
         }
         // v3.0: 現在の状態プールを解決し、最初の素材を確定表示する（初回は
         // フェードなし）。初回だけは従来どおり同期デコードし、以降の切替・
@@ -2437,6 +2433,7 @@ class MascotService : Service() {
         // v3.9.0: 初期配置は隅の座標へ（保存座標は隅の決定にだけ使い、
         // 静止位置そのものは常に隅になる。仕様書 §64）
         container.post {
+            if (rootView !== container || !isOverlayShown) return@post
             val cp = cornerPoint(cornerId)
             moveOverlayTo(cp.first, cp.second)
             // v3.6.4: 初期座標が確定したこの時点で、レイアウト確定後の
@@ -2743,47 +2740,39 @@ class MascotService : Service() {
     }
 
     /**
-    * 小窓を置ける安全領域（画面座標）。実画面からシステムバー・
-    * カットアウトのインセットを除き、さらに AUX_SAFE_MARGIN_DP の
-    * 余白を取る。インセットは本体窓の rootWindowInsets から読む
-    * （取れない場合はステータスバー高さだけを上端の控えとする）。
-    */
-    private fun safeAreaRect(): Rect {
+     * 画面全体を基準とする安全領域。本体窓へ配信されたインセットはその窓の
+     * 位置で変わるため、隅の座標計算に使うと位置更新が次の再配置を誘発する。
+     */
+    private fun safeAreaRect(): Rect = lastInsetSafeArea ?: measureSafeAreaRect()
+
+    private fun measureSafeAreaRect(): Rect {
         val size = realScreenSize()
-        var insetLeft = 0
-        var insetTop = 0
-        var insetRight = 0
-        var insetBottom = 0
-        val insets = try {
-            rootView?.rootWindowInsets
-        } catch (_: Exception) {
+        val displayInsets = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            windowManager?.maximumWindowMetrics?.windowInsets?.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.systemBars() or
+                    android.view.WindowInsets.Type.displayCutout() or
+                    android.view.WindowInsets.Type.systemGestures()
+            )
+        } else {
             null
         }
-        if (insets != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val ins = insets.getInsets(
-                android.view.WindowInsets.Type.systemBars() or
-                android.view.WindowInsets.Type.displayCutout() or
-                android.view.WindowInsets.Type.systemGestures()
-            )
-                insetLeft = ins.left
-                insetTop = ins.top
-                insetRight = ins.right
-                insetBottom = ins.bottom
-            } else {
-                @Suppress("DEPRECATION")
-                insetLeft = insets.systemWindowInsetLeft
-                @Suppress("DEPRECATION")
-                insetTop = insets.systemWindowInsetTop
-                @Suppress("DEPRECATION")
-                insetRight = insets.systemWindowInsetRight
-                @Suppress("DEPRECATION")
-                insetBottom = insets.systemWindowInsetBottom
-            }
+        // API 29 以下では現在の可視インセットでなく、全画面の安定インセットを使う。
+        @Suppress("DEPRECATION")
+        val legacyInsets = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            rootView?.rootWindowInsets
+        } else {
+            null
         }
-        if (insetTop == 0) {
+        @Suppress("DEPRECATION")
+        val insetLeft = displayInsets?.left ?: legacyInsets?.stableInsetLeft ?: 0
+        @Suppress("DEPRECATION")
+        val insetRight = displayInsets?.right ?: legacyInsets?.stableInsetRight ?: 0
+        @Suppress("DEPRECATION")
+        val insetBottom = displayInsets?.bottom ?: legacyInsets?.stableInsetBottom ?: 0
+        @Suppress("DEPRECATION")
+        val insetTop = displayInsets?.top ?: legacyInsets?.stableInsetTop ?: run {
             val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
-            if (resId > 0) insetTop = resources.getDimensionPixelSize(resId)
+            if (resId > 0) resources.getDimensionPixelSize(resId) else 0
         }
         val m = dp(AUX_SAFE_MARGIN_DP)
         val left = (insetLeft + m).coerceIn(0, size.x)
@@ -2921,8 +2910,10 @@ class MascotService : Service() {
     /** WindowInsets でIMEを観測したときの処理。変化があった場合だけ再配置する。 */
     private fun onImeInsetsChanged(visible: Boolean, bottomPx: Int) {
         val changed = visible != imeInsetsVisible || bottomPx != imeInsetsBottomPx
-        val safe = safeAreaRect()
-        if (!changed && safe == lastInsetSafeArea) return
+        val safe = measureSafeAreaRect()
+        val safeChanged = safe != lastInsetSafeArea
+        if (!changed && !safeChanged) return
+        if (safeChanged) Log.d("AuxLayout", "safeArea=$safe corner=${currentCorner()}")
         lastInsetSafeArea = safe
         imeInsetsVisible = visible
         imeInsetsBottomPx = bottomPx
@@ -2950,7 +2941,7 @@ class MascotService : Service() {
      * 可用高さだけが変わるため小窓の再配置だけを行う。
      */
     private fun refreshImeDrivenLayout(reason: String) {
-        if (rootView == null || !positionInitialized) return
+        if (rootView == null || !isOverlayShown || !positionInitialized) return
         if (isAuxMoving() || pinchOrResizeActive) return
         val corner = currentCorner()
         val cp = cornerPoint(corner)
@@ -4875,19 +4866,20 @@ class MascotService : Service() {
     private fun finishSlideToCorner() {
         val target = slideFinalCorner
         if (target < 0) return
-        // IME が移動中に変化した場合も、残った差分を片軸ずつ移動する。
-        enqueueCornerSegments(cornerPoint(target), horizontalFirst = true)
-        if (slideSegments.isNotEmpty()) {
-            startNextSlideSegment()
-            return
-        }
+        // 到着時には移動を確定する。途中でIMEや画面領域が変わっても、
+        // 目標との差を再びアニメーション区間へ追加しない。
         slideFinalCorner = -1
         slideHorizontal = null
         if (cornerId != target) {
             cornerId = target
             Prefs.setCornerId(this, target)
         }
-        layoutAuxiliaryWindows("corner-arrived")
+        val cp = cornerPoint(target)
+        if (cp.first == logicalX && cp.second == logicalY) {
+            layoutAuxiliaryWindows("corner-arrived")
+        } else {
+            moveOverlayTo(cp.first, cp.second)
+        }
         scheduleCornerAuxRelayout()
     }
 
