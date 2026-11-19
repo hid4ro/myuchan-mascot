@@ -20,7 +20,6 @@ import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Point
 import android.graphics.Rect
@@ -48,6 +47,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
@@ -414,7 +414,10 @@ class MascotService : Service() {
 
     private var windowManager: WindowManager? = null
     private var rootView: FrameLayout? = null
+    private var artworkContainer: FrameLayout? = null
     private var animWrap: FrameLayout? = null
+    private val artworkEnvelope = RectF()
+    private val transformedArtwork = RectF()
     private var overlayParams: WindowManager.LayoutParams? = null
 
     // --- v2.5: アニメーション表示（表示ウィンドウ側。タッチは受けない） ---
@@ -657,13 +660,13 @@ class MascotService : Service() {
      *  実座標は cornerPoint() が画面・本体サイズ・キーボード状態から
      *  毎回計算する。-1 は未確定（showOverlay で決定する）。 */
     private var cornerId: Int = -1
-    /** 辺スライドの残り区間（行き先座標のキュー）。1区間は片軸だけを
-     *  補間し、対角の移動は隣接する隅を経由する2区間にする。 */
+    /** スライドの残り区間。対角フリックは1区間で両軸を補間する。 */
     private val slideSegments = java.util.ArrayDeque<Pair<Int, Int>>()
     /** 辺スライド全体の最終的な行き先の隅。-1 はスライド中でない。 */
     private var slideFinalCorner: Int = -1
-    private var slideHorizontal: Boolean? = null
-    private var dragHorizontal: Boolean? = null
+    private enum class SlideAxis { HORIZONTAL, VERTICAL, DIAGONAL }
+    private var slideAxis: SlideAxis? = null
+    private var dragAxis: SlideAxis? = null
     /** 画面座標でのIME上端。表示されていない、または取得できなければ null。 */
     private var imeTopPx: Int? = null
     private val imeLineHeightPaint = Paint()
@@ -1111,7 +1114,7 @@ class MascotService : Service() {
         var special: SpecialTag? = null
         if (!isBrowser && !isStatus) {
             val effText = if (body.isNotBlank()) body else title
-            special = parseSpecialTag(effText)
+            special = parseNotificationSpecial(title, body)
             val sp = special
             if (sp != null) {
                 when (sp.kind) {
@@ -1443,8 +1446,8 @@ class MascotService : Service() {
     /**
      * v3.8: 種別ごとの明滅・脈動パターンを開始する。
      * - 承認待ち: 最も明瞭な、ゆっくりした明滅（1.8秒周期）＋わずかな脈動
-     * - ブラウザ作業中: 二度点滅してから灯り続ける（1.5秒周期）
-     * - 作業中: 3本の波形バーを順に明るくする（2.6秒周期）
+     * - ブラウザ作業中: 細いリングの弧を回す
+     * - 作業中: 3本のバーの高さを変える（1.2秒周期）
      */
     private fun startEffectPattern(kind: Int) {
         effectAnimator?.cancel()
@@ -1452,13 +1455,14 @@ class MascotService : Service() {
         val view = effectView ?: return
         val duration = when (kind) {
             EFFECT_APPROVAL -> 1800L
-            EFFECT_BROWSER -> 1500L
-            else -> 2600L
+            EFFECT_BROWSER -> 1000L
+            else -> 1200L
         }
         val animator = ValueAnimator.ofFloat(0f, 1f).apply {
             this.duration = duration
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.RESTART
+            if (kind != EFFECT_APPROVAL) interpolator = LinearInterpolator()
             addUpdateListener { anim ->
                 val t = anim.animatedValue as Float
                 when (kind) {
@@ -1471,21 +1475,11 @@ class MascotService : Service() {
                         view.scaleX = s
                         view.scaleY = s
                     }
-                    EFFECT_BROWSER -> {
-                        view.alpha = when {
-                            t < 0.10f -> 0.25f
-                            t < 0.22f -> 1f
-                            t < 0.34f -> 0.25f
-                            else -> 1f
-                        }
-                        view.scaleX = 1f
-                        view.scaleY = 1f
-                    }
                     else -> {
                         view.alpha = 1f
                         view.scaleX = 1f
                         view.scaleY = 1f
-                        view.setWorkingPhase(t)
+                        view.setAnimationPhase(t, anim.currentPlayTime / duration)
                     }
                 }
             }
@@ -1668,6 +1662,7 @@ class MascotService : Service() {
         }
         rootView = null
         bodyWindowBounds = null
+        artworkContainer = null
         animWrap = null
         mascotStack = null
         layerViews = arrayOf(null, null)
@@ -2293,6 +2288,7 @@ class MascotService : Service() {
             ) {
                 view.getLocationOnScreen(bodyScreenLocation)
                 view.getLocationInWindow(bodyWindowLocation)
+                containUpperBounce()
                 val x = bodyScreenLocation[0] - bodyWindowLocation[0]
                 val y = bodyScreenLocation[1] - bodyWindowLocation[1]
                 val bounds = bodyWindowBounds
@@ -2364,12 +2360,17 @@ class MascotService : Service() {
         }
 
         // アニメーション用ラッパー（呼吸・傾き・ホップはラッパー、素材枠は潰れ・拡大）
-        val wrap = FrameLayout(this)
+        // 上隅では、合成された動きを描画直前に窓内へ収める。
+        val artwork = FrameLayout(this).apply {
+            pivotY = 0f
+            clipChildren = false
+        }
+        val wrap = FrameLayout(this).apply { clipChildren = false }
         // v3.0: 2レイヤーのスタック。レイヤーと状態の対応は固定せず、アニメーション
         // エンジンが任意の素材をどちらかへ載せ、重ねクロスフェードで切り替える。
         // 素材は全て統一キャンバス（780x779）で同アスペクト・同倍率のため、
         // FIT_CENTER の倍率と隅への窓内オフセットは全素材で共通。
-        val stack = FrameLayout(this)
+        val stack = FrameLayout(this).apply { clipChildren = false }
         val layerA = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             visibility = View.GONE
@@ -2387,7 +2388,9 @@ class MascotService : Service() {
         mascotStack = stack
         wrap.addView(stack)
         animWrap = wrap
-        container.addView(wrap)
+        artwork.addView(wrap)
+        artworkContainer = artwork
+        container.addView(artwork)
         // v3.8: 状態エフェクトの印を本体窓の子として置く（仕様書 §57）。
         // 判定ビューより背面に置き、タッチは受けない。表示の同期は
         // refreshEffect が担う（素材確定後に位置を追従させる）。
@@ -2428,6 +2431,7 @@ class MascotService : Service() {
             // v3.6.4: 失敗の事実だけは記録する（挙動は従来どおり）
             Log.w("MascotService", "addView failed in showOverlay", e)
             rootView = null
+            artworkContainer = null
             animWrap = null
             mascotStack = null
             layerViews = arrayOf(null, null)
@@ -2462,7 +2466,7 @@ class MascotService : Service() {
         pendingPoolKey = null
         pendingPool = emptyList()
         dragPhase = DragPhase.NONE
-        dragHorizontal = null
+        dragAxis = null
         pinchOrResizeActive = false
         animGen++
         val firstRes = initPool.random()
@@ -2740,6 +2744,8 @@ class MascotService : Service() {
         artworkOffsetY = artworkEdgeOffset(
             bounds.top, bounds.bottom, h, cornerIsTop(corner), 1f + h * 0.015f
         )
+        artworkEnvelope.set(bounds)
+        artworkEnvelope.offset(artworkOffsetX, artworkOffsetY)
         for (layer in layerViews) {
             layer ?: continue
             layer.translationX = artworkOffsetX
@@ -3043,6 +3049,14 @@ class MascotService : Service() {
     private fun isAuxMoving(): Boolean =
         dragPhase == DragPhase.DRAGGING || cornerSlideAnimator != null
 
+    private fun statusInnerEdge(
+        cornerLeft: Boolean, body: Rect, visual: Rect, safe: Rect, gap: Int
+    ): Int = if (cornerLeft) {
+        maxOf(body.right + gap, visual.right, safe.left)
+    } else {
+        minOf(body.left - gap, visual.left, safe.right)
+    }
+
     /** 四隅の規則から小窓を配置する。移動中は小窓と計時を一時保留する。 */
     private fun layoutAuxiliaryWindows(reason: String = "unspecified") {
         if (rootView == null) return
@@ -3133,7 +3147,7 @@ class MascotService : Service() {
         // --- v3.9.0: 四隅配置ルール（仕様書 §64、Codex先生の設計回答） ---
         // 静止位置が四隅に限定されるため、小窓の位置も隅の状態から
         // 決定的に決まる:
-        // - ステータス小窓: 本体と同じ段（上段／下段）の反対端に置く
+        // - ステータス小窓: 本体と同じ段で、画面内側の隣に置く
         // - 吹き出し: 上の隅なら段の下へ、下の隅なら段の上へ出す。
         //   横は本体のいる側の端へ揃え、幅は本文に合わせ、最長で安全
         //   領域の左右いっぱいまで（窓自体も測定幅に合わせる）
@@ -3149,8 +3163,12 @@ class MascotService : Service() {
         val bubbleOnRight = !cornerLeft
         bubbleHAlign = if (cornerLeft) BubbleHAlign.LEFT else BubbleHAlign.RIGHT
 
-        val statusWidthLimit = minOf(
-            dp(BROWSER_TEXT_MAX_WIDTH_DP), safe.width() - overlayWidthPx() - gap
+        val statusInnerEdge = bodyBounds?.let {
+            statusInnerEdge(cornerLeft, it, visualRect, safe, gap)
+        }
+        val statusWidthLimit = if (statusInnerEdge == null) 0 else minOf(
+            dp(BROWSER_TEXT_MAX_WIDTH_DP),
+            if (cornerLeft) safe.right - statusInnerEdge else statusInnerEdge - safe.left
         )
         val statusView = browserTextView
         val statusReady = wantStatus && !bubbleExpanded && full && statusView != null &&
@@ -3178,9 +3196,9 @@ class MascotService : Service() {
 
         if (!moving && bodyBounds != null) {
             val frameRect = bodyBounds
-            // --- ステータス: 本体と同じ段の反対端 ---
-            if (statusReady) {
-                val sx = if (cornerLeft) safe.right - statusW else safe.left
+            // --- ステータス: 本体と同じ段で画面内側の隣 ---
+            if (statusReady && statusInnerEdge != null) {
+                val sx = if (cornerLeft) statusInnerEdge else statusInnerEdge - statusW
                 val rowY = if (cornerTop) frameRect.top else frameRect.bottom - statusH
                 // 本体より内側の余白を持つ補助窓は、同じ段の範囲で内側へ寄せる。
                 val sy = rowY.coerceIn(safe.top, (safe.bottom - statusH).coerceAtLeast(safe.top))
@@ -3188,7 +3206,7 @@ class MascotService : Service() {
                 val ok = r.withinSafe() && !Rect.intersects(r, frameRect) &&
                     r.avoidsVisual() && r.avoidsObstacles() &&
                     (imeTopForBubble == null || r.bottom <= imeTopForBubble)
-                statusDiag = " statusCorner(corner=$cornerForLayout,rect=$r,ok=$ok)"
+                statusDiag = " statusCorner(corner=$cornerForLayout,anchor=$statusInnerEdge,rect=$r,ok=$ok)"
                 if (ok) chosenStatus = r
             }
             // --- 吹き出し: 段の外側へ ---
@@ -4608,13 +4626,14 @@ class MascotService : Service() {
 
     private fun dragOverlayBy(dx: Int, dy: Int) {
         if (overlayParams == null || !positionInitialized) return
-        val horizontal = dragHorizontal ?: (kotlin.math.abs(dx) >= kotlin.math.abs(dy))
-        dragHorizontal = horizontal
+        val axis = dragAxis ?: slideAxisFor(dx.toFloat(), dy.toFloat())
+        dragAxis = axis
         val topLeft = cornerPoint(Prefs.CORNER_TOP_LEFT)
         val bottomRight = cornerPoint(Prefs.CORNER_BOTTOM_RIGHT)
-        if (horizontal) {
+        if (axis != SlideAxis.VERTICAL) {
             logicalX = (logicalX + dx).coerceIn(topLeft.first, bottomRight.first)
-        } else {
+        }
+        if (axis != SlideAxis.HORIZONTAL) {
             logicalY = (logicalY + dy).coerceIn(topLeft.second, bottomRight.second)
         }
         clampOverlayPosition()
@@ -4744,6 +4763,31 @@ class MascotService : Service() {
         stopBreathing()
     }
 
+    /** 上隅の跳ね・伸縮・傾きを合成し、耳が窓の上辺を越えるフレームだけ補正する。 */
+    private fun containUpperBounce() {
+        val container = artworkContainer ?: return
+        val wrap = animWrap ?: return
+        val stack = mascotStack ?: return
+        val upper = cornerIsTop(currentCorner()) || cornerIsTop(slideFinalCorner) ||
+            (dragPhase == DragPhase.DRAGGING && logicalY <= safeAreas().body.top)
+        var scale = 1f
+        var shift = 0f
+        if (upper && container.height > 0 && (!wrap.matrix.isIdentity || !stack.matrix.isIdentity)) {
+            val bounds = transformedArtwork
+            bounds.set(artworkEnvelope)
+            stack.matrix.mapRect(bounds)
+            bounds.offset(stack.left.toFloat(), stack.top.toFloat())
+            wrap.matrix.mapRect(bounds)
+            bounds.offset(wrap.left.toFloat(), wrap.top.toFloat())
+            if (bounds.top < 0f) {
+                scale = (container.height / bounds.height()).coerceAtMost(1f)
+                shift = -bounds.top * scale
+            }
+        }
+        container.scaleY = scale
+        container.translationY = shift
+    }
+
     /** 押下: 潰れる（squash）。適用先は素材枠（中の単一 ImageView ごと変形させる）。 */
     private fun onPressedDown() {
         val view = mascotStack ?: return
@@ -4778,8 +4822,8 @@ class MascotService : Service() {
         updateTopFade()
         // v3.5.9: 前回ドラッグのリリース速度が残っていたら捨てる（防御）
         lastDragVelocityValid = false
-        // 移動中に掴み直しても、移動していた辺をそのまま使う。
-        dragHorizontal = slideHorizontal
+        // 移動中に掴み直したら、辺／対角の方向を引き継ぐ。
+        dragAxis = slideAxis
         cancelCornerSlide()
         layoutAuxiliaryWindows("drag-start")
         dragSwayPhaseRad = 0f
@@ -4853,27 +4897,30 @@ class MascotService : Service() {
             val flickMoved = releaseVelocity != null &&
                 handleCornerFlick(releaseVelocity.first, releaseVelocity.second)
             if (!flickMoved) {
-                slideToCorner(nearestTravelCorner(), dragHorizontal ?: true)
+                slideToCorner(
+                    nearestTravelCorner(),
+                    horizontalFirst = dragAxis != SlideAxis.VERTICAL,
+                    directDiagonal = dragAxis == SlideAxis.DIAGONAL
+                )
             }
         }
-        dragHorizontal = null
+        dragAxis = null
         // v3.6.1: ドラッグ終了（離しモーション中は RELEASE のため不透明の
         // まま。スライドが始まった場合もスライド中は不透明を保つ）
         updateTopFade()
     }
 
-    /**
-     * v3.6.0: 隅フリックの判定と発動（本人の意図に基づく作り直し。仕様書 §44）。
-     * v3.9.0: 四隅配置（仕様書 §64、Codex先生の設計回答）に合わせて
-     * 作り替えた。フリック1回で隣接する隅へ1辺だけ移動する。入力は
-     * 上下左右の主軸で判定し、ほぼ対角（副軸が主軸の
-     * FLICK_MAIN_AXIS_RATIO 倍を超える）なら発動しない。
-     * ドラッグを離した瞬間に、次の全てを満たした場合だけ発動する:
-     * 1. 設定で隅フリックが有効。
-     * 2. リリース速度の大きさが FLICK_MIN_SPEED_DP_PER_SEC（500dp/s）以上。
-     * 3. 主軸が副軸より明確に大きい（ほぼ対角でない）。
-     * 発動したら true を返す（呼び出し側は通常の吸着を行わない）。
-     */
+    private fun slideAxisFor(dx: Float, dy: Float): SlideAxis {
+        val ax = kotlin.math.abs(dx)
+        val ay = kotlin.math.abs(dy)
+        return when {
+            minOf(ax, ay) > maxOf(ax, ay) * FLICK_MAIN_AXIS_RATIO -> SlideAxis.DIAGONAL
+            ax >= ay -> SlideAxis.HORIZONTAL
+            else -> SlideAxis.VERTICAL
+        }
+    }
+
+    /** 速いフリックは主軸の隣、ほぼ対角なら速度ベクトルが指す隅へ送る。 */
     private fun handleCornerFlick(vxPxPerSec: Float, vyPxPerSec: Float): Boolean {
         if (!Prefs.isCornerFlickEnabled(this)) return false
         if (rootView == null || Prefs.isHidden(this)) return false
@@ -4881,28 +4928,27 @@ class MascotService : Service() {
         val speed = kotlin.math.hypot(vxPxPerSec, vyPxPerSec)
         val minSpeedPx = FLICK_MIN_SPEED_DP_PER_SEC * resources.displayMetrics.density
         if (speed < minSpeedPx) return false
-        val ax = kotlin.math.abs(vxPxPerSec)
-        val ay = kotlin.math.abs(vyPxPerSec)
-        val main = maxOf(ax, ay)
-        val sub = minOf(ax, ay)
-        if (sub > main * FLICK_MAIN_AXIS_RATIO) return false
-        val horizontal = ax >= ay
-        if (dragHorizontal != null && dragHorizontal != horizontal) return false
+        val axis = slideAxisFor(vxPxPerSec, vyPxPerSec)
+        if (axis != SlideAxis.DIAGONAL && dragAxis != null &&
+            dragAxis != SlideAxis.DIAGONAL && dragAxis != axis
+        ) return false
         val nearest = nearestTravelCorner()
-        val target = if (horizontal) {
-            cornerOf(vxPxPerSec < 0f, cornerIsTop(nearest))
-        } else {
-            cornerOf(cornerIsLeft(nearest), vyPxPerSec < 0f)
+        val target = when (axis) {
+            SlideAxis.HORIZONTAL -> cornerOf(vxPxPerSec < 0f, cornerIsTop(nearest))
+            SlideAxis.VERTICAL -> cornerOf(cornerIsLeft(nearest), vyPxPerSec < 0f)
+            SlideAxis.DIAGONAL -> cornerOf(vxPxPerSec < 0f, vyPxPerSec < 0f)
         }
-        slideToCorner(target, horizontal)
+        slideToCorner(
+            target,
+            horizontalFirst = axis != SlideAxis.VERTICAL,
+            directDiagonal = axis == SlideAxis.DIAGONAL
+        )
         return true
     }
 
     /**
-     * v3.9.0: 指定した隅へ、画面の端に沿った辺スライドで移動する
-     * （仕様書 §64）。対角の隅が行き先の場合は、隣接する隅を経由する
-     * 2区間にする（先に現在の段を横へ進み、次に縦へ進む）。1区間では
-     * 片方の軸だけを補間する。スライド中は補助窓を隠し（配置計算が
+     * 指定した隅へ移動する。通常は辺に沿い、対角の操作時は両軸を
+     * 同時に補間する。スライド中は補助窓を隠し（配置計算が
      * cornerSlideAnimator を見て保留に倒す）、吹き出しの残り時間は
      * 減らない。到着したら隅IDを保存し、到着した隅で小窓を再配置する。
      * 途中で掴み直された場合や退避・破棄時は cancelCornerSlide で
@@ -4910,17 +4956,20 @@ class MascotService : Service() {
      */
     private fun slideToCorner(
         targetCorner: Int,
-        horizontalFirst: Boolean = slideHorizontal ?: true
+        horizontalFirst: Boolean = slideAxis != SlideAxis.VERTICAL,
+        directDiagonal: Boolean = false
     ) {
         cancelCornerSlide()
         slideFinalCorner = targetCorner
-        enqueueCornerSegments(cornerPoint(targetCorner), horizontalFirst)
+        enqueueCornerSegments(cornerPoint(targetCorner), horizontalFirst, directDiagonal)
         startNextSlideSegment()
         updateTopFade()
     }
 
-    private fun enqueueCornerSegments(target: Pair<Int, Int>, horizontalFirst: Boolean) {
-        if (logicalX != target.first && logicalY != target.second) {
+    private fun enqueueCornerSegments(
+        target: Pair<Int, Int>, horizontalFirst: Boolean, directDiagonal: Boolean
+    ) {
+        if (!directDiagonal && logicalX != target.first && logicalY != target.second) {
             slideSegments.add(
                 if (horizontalFirst) target.first to logicalY else logicalX to target.second
             )
@@ -4947,7 +4996,7 @@ class MascotService : Service() {
         animator.addUpdateListener { anim ->
             if (cornerSlideAnimator !== anim) return@addUpdateListener
             val f = anim.animatedValue as Float
-            // 1区間では片方の軸だけが変わる（辺に沿ったスライド）
+            // 対角の区間は同じ進捗で両軸を補間する。
             logicalX = (startX + (next.first - startX) * f).roundToInt()
             logicalY = (startY + (next.second - startY) * f).roundToInt()
             clampOverlayPosition()
@@ -4963,7 +5012,11 @@ class MascotService : Service() {
                 if (cornerSlideAnimator === animation) cornerSlideAnimator = null
             }
         })
-        slideHorizontal = startY == next.second
+        slideAxis = when {
+            startY == next.second -> SlideAxis.HORIZONTAL
+            startX == next.first -> SlideAxis.VERTICAL
+            else -> SlideAxis.DIAGONAL
+        }
         cornerSlideAnimator = animator
         layoutAuxiliaryWindows("corner-slide-start")
         animator.start()
@@ -4976,7 +5029,7 @@ class MascotService : Service() {
         // 到着時には移動を確定する。途中でIMEや画面領域が変わっても、
         // 目標との差を再びアニメーション区間へ追加しない。
         slideFinalCorner = -1
-        slideHorizontal = null
+        slideAxis = null
         if (cornerId != target) {
             cornerId = target
             Prefs.setCornerId(this, target)
@@ -5000,7 +5053,7 @@ class MascotService : Service() {
         // v3.9.0: 辺スライドの残り区間と最終行き先も破棄する（§64）
         slideSegments.clear()
         slideFinalCorner = -1
-        slideHorizontal = null
+        slideAxis = null
         val animator = cornerSlideAnimator
         cornerSlideAnimator = null
         animator?.cancel()
@@ -5379,7 +5432,7 @@ class MascotService : Service() {
         frame.addView(
             card,
             FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             )
         )
@@ -5402,12 +5455,20 @@ class MascotService : Service() {
      */
     private fun measureBubbleWithLines(maxWidthPx: Int, lines: Int): Pair<Int, Int> {
         val frame = bubbleView ?: return 0 to 0
-        bubbleText?.maxLines = lines
-        val wSpec = View.MeasureSpec.makeMeasureSpec(
-            maxWidthPx.coerceAtLeast(1), View.MeasureSpec.AT_MOST
-        )
+        val text = bubbleText
+        text?.maxLines = lines
+        val width = maxWidthPx.coerceAtLeast(1)
         val hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-        frame.measure(wSpec, hSpec)
+        frame.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST), hSpec)
+        val layout = text?.layout
+        if (lines != Int.MAX_VALUE && layout != null && layout.lineCount > 0 &&
+            (layout.lineCount > lines ||
+                layout.getLineEnd(layout.lineCount - 1) < layout.text.length ||
+                (0 until layout.lineCount).any { layout.getEllipsisCount(it) > 0 })
+        ) {
+            // 自然幅で省略される場合は、行数を減らす前に安全領域の幅を使い切る。
+            frame.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), hSpec)
+        }
         return frame.measuredWidth to frame.measuredHeight
     }
 
@@ -6177,10 +6238,8 @@ class MascotService : Service() {
      */
     /**
      * v3.8: 状態エフェクトの印（仕様書 §57）。本体窓の子ビューとして
-     * 描画領域の右上に重ねる小さな円形バッジで、種別ごとに色と中身の
-     * 形を変える（承認待ち=琥珀に「!」、ブラウザ=青に再生三角、
-     * 作業中=青緑の波形バー）。明滅・脈動は startEffectPattern 側の
-     * ValueAnimator が alpha / scaleX / scaleY を駆動する。
+     * 描画領域の右上に重ねる小さな印。承認は琥珀の「!」、
+     * ブラウザは回転リング、作業中は青緑のイコライザ。
      * タッチは受けない（コンテナ側のリスナーが全て処理する）。
      */
     inner class EffectMarkView(context: Context) : View(context) {
@@ -6198,7 +6257,8 @@ class MascotService : Service() {
             color = 0xFFFFFFFF.toInt()
         }
 
-        private var workingPhase = 0f
+        private var phase = 0f
+        private var cycle = 0L
         private val workingOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xB31A2929.toInt()
             style = Paint.Style.STROKE
@@ -6209,10 +6269,28 @@ class MascotService : Service() {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
         }
+        private val spinnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
 
-        fun setWorkingPhase(phase: Float) {
-            workingPhase = phase
+        fun setAnimationPhase(phase: Float, cycle: Long) {
+            this.phase = phase
+            this.cycle = cycle
             invalidate()
+        }
+
+        private fun workingBarHeight(bar: Int): Float {
+            val angle = (phase * (bar + 1) - bar * 0.18f) * 2.0 * Math.PI
+            val beat = (0.5 + 0.5 * kotlin.math.sin(angle)).toFloat()
+            // 4周に1度、山が左から右へ流れる。各バーの山は周期の両端でゼロ。
+            val wave = if (cycle % 4 == 3L) {
+                (1f - kotlin.math.abs(phase - (0.25f + 0.25f * bar)) / 0.20f)
+                    .coerceAtLeast(0f)
+            } else {
+                0f
+            }
+            return 0.10f + 0.14f * beat + 0.10f * wave
         }
 
         private fun drawWorkingBars(canvas: Canvas, cx: Float, cy: Float, size: Float) {
@@ -6220,12 +6298,22 @@ class MascotService : Service() {
             workingOutline.strokeWidth = workingBars.strokeWidth + (size * 0.07f).coerceAtLeast(1f)
             for (bar in 0..2) {
                 val x = cx + (bar - 1) * size * 0.26f
-                val halfHeight = size * if (bar == 1) 0.25f else 0.14f
-                val phase = (workingPhase - bar * 0.18f) * 2 * Math.PI
-                workingBars.alpha = (185 + 70 * (0.5 + 0.5 * Math.cos(phase))).toInt()
+                val halfHeight = size * workingBarHeight(bar)
                 canvas.drawLine(x, cy - halfHeight, x, cy + halfHeight, workingOutline)
                 canvas.drawLine(x, cy - halfHeight, x, cy + halfHeight, workingBars)
             }
+        }
+
+        private fun drawBrowserSpinner(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+            spinnerPaint.strokeWidth = (r * 0.19f).coerceAtLeast(1f)
+            val radius = r * 0.71f
+            spinnerPaint.color = 0x663B82F6
+            canvas.drawCircle(cx, cy, radius, spinnerPaint)
+            spinnerPaint.color = 0xFF60A5FA.toInt()
+            canvas.drawArc(
+                cx - radius, cy - radius, cx + radius, cy + radius,
+                phase * 360f - 90f, 105f, false, spinnerPaint
+            )
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -6234,14 +6322,12 @@ class MascotService : Service() {
             val cx = width / 2f
             val cy = height / 2f
             val r = minOf(width, height) / 2f
-            if (kind == EFFECT_WORKING) {
-                drawWorkingBars(canvas, cx, cy, r * 2)
-                return
-            }
-            fillPaint.color = if (kind == EFFECT_APPROVAL) 0xFFF59E0B.toInt() else 0xFF3B82F6.toInt()
-            canvas.drawCircle(cx, cy, r, fillPaint)
             when (kind) {
+                EFFECT_WORKING -> drawWorkingBars(canvas, cx, cy, r * 2)
+                EFFECT_BROWSER -> drawBrowserSpinner(canvas, cx, cy, r)
                 EFFECT_APPROVAL -> {
+                    fillPaint.color = 0xFFF59E0B.toInt()
+                    canvas.drawCircle(cx, cy, r, fillPaint)
                     // 「!」: 縦棒＋点（小さな印でも読める形で描く）
                     val barW = r * 0.24f
                     canvas.drawRoundRect(
@@ -6250,15 +6336,6 @@ class MascotService : Service() {
                         barW / 2, barW / 2, markPaint
                     )
                     canvas.drawCircle(cx, cy + r * 0.48f, barW * 0.62f, markPaint)
-                }
-                EFFECT_BROWSER -> {
-                    // 再生三角
-                    val path = Path()
-                    path.moveTo(cx - r * 0.26f, cy - r * 0.42f)
-                    path.lineTo(cx - r * 0.26f, cy + r * 0.42f)
-                    path.lineTo(cx + r * 0.48f, cy)
-                    path.close()
-                    canvas.drawPath(path, markPaint)
                 }
             }
         }
@@ -7205,8 +7282,7 @@ class MascotService : Service() {
         /** v3.6.0: フリックした隅へ到達するまでのスライド時間（ms）。 */
         private const val FLICK_SLIDE_DURATION_MS = 180L
 
-        /** v3.9.0: フリックの主軸判定（仕様書 §64）。副軸が主軸の
-         *  この割合を超えたら「ほぼ対角」として発動しない。 */
+        /** 副軸が主軸のこの割合を超えたら対角操作として扱う。 */
         private const val FLICK_MAIN_AXIS_RATIO = 0.8f
 
         /** v3.9.0: キーボード表示中、下の隅をキーボード上端から
@@ -7337,15 +7413,7 @@ class MascotService : Service() {
                     }
                     val after = rest.trimStart(' ', '　', '\n')
                     return when (kind) {
-                        SPECIAL_DOWNLOAD -> {
-                            val name = after.trim()
-                            val display = if (name.isEmpty()) {
-                                "ダウンロードが完了しました"
-                            } else {
-                                "ダウンロードが完了しました\n$name"
-                            }
-                            SpecialTag(kind, name, display)
-                        }
+                        SPECIAL_DOWNLOAD -> downloadSpecial(after.trim())
                         else -> {
                             // 先頭トークンが要求ID、残りが表示本文。
                             // 要求IDのない承認タグは無効入力として
@@ -7374,6 +7442,21 @@ class MascotService : Service() {
                 }
             }
             return null
+        }
+
+        private fun downloadSpecial(name: String): SpecialTag {
+            val headline = "ダウンロードが完了しました"
+            return SpecialTag(
+                SPECIAL_DOWNLOAD, name, if (name.isEmpty()) headline else "$headline\n$name"
+            )
+        }
+
+        /** Museの通知は文頭ラベルとファイル名がタイトル・本文に分かれることがある。 */
+        private fun parseNotificationSpecial(title: String, body: String): SpecialTag? {
+            if (body.isBlank()) return parseSpecialTag(title.trim())
+            return parseSpecialTag(body.trim()) ?: parseSpecialTag(title.trim())
+                ?.takeIf { it.kind == SPECIAL_DOWNLOAD }
+                ?.let { if (it.payload.isEmpty()) downloadSpecial(body.trim()) else it }
         }
 
         /**
@@ -7548,10 +7631,8 @@ class MascotService : Service() {
          * 投稿・存在確認・削除の全経路でこの分類を共有する。
          */
         fun classifyNotification(title: String, body: String): Int {
-            // 判定する文面はサービス側の実効テキスト（本文優先、空なら
-            // タイトル）と揃える
-            val effText = if (body.isNotBlank()) body else title
-            if (parseSpecialTag(effText) != null) return KIND_SPECIAL
+            // 文頭タグとダウンロード通知はサービス側と同じ入口で判定する。
+            if (parseNotificationSpecial(title, body) != null) return KIND_SPECIAL
             if (isBrowserNotification(title, body)) return KIND_BROWSER
             if (isStatusNotification(title, body)) return KIND_WORKING
             if (looksLikeTaskCard(title, body)) return KIND_UNKNOWN_TASK
