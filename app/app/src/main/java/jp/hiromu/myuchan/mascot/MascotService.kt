@@ -879,7 +879,7 @@ class MascotService : Service() {
     // 演出をバネ方式（tickDragTilt、適用先はキャラ表示スタック）へ置き換えた
     // ため削除した。
     /** 反応ホップのアニメーター（停止できるようフィールド化）。 */
-    private var hopAnimator: ObjectAnimator? = null
+    private var hopAnimator: ValueAnimator? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -1610,6 +1610,7 @@ class MascotService : Service() {
     private fun removeOverlayView() {
         overlayFadingOut = false
         isOverlayShown = false
+        cancelReactHop()
         // v3.6.4: 復帰後の再配置の予約が残っていたら取り消す
         cancelAuxRelayoutRequest()
         cancelCornerSlide()
@@ -1682,6 +1683,7 @@ class MascotService : Service() {
         overlayFadingOut = true
         isOverlayShown = false
         val gen = ++overlayTransitionGen
+        cancelReactHop()
         stopBreathing()
         // 吹き出し・パネルは従来どおり即時に片付ける（フェード対象は本体だけ）。
         // v2.6.2: 吹き出しは別窓のため、畳んでも本体窓の枠は変わらない。
@@ -2351,7 +2353,7 @@ class MascotService : Service() {
         // v3.0: 2レイヤーのスタック。レイヤーと状態の対応は固定せず、アニメーション
         // エンジンが任意の素材をどちらかへ載せ、重ねクロスフェードで切り替える。
         // 素材は全て統一キャンバス（780x779）で同アスペクト・同倍率のため、
-        // FIT_CENTER 写像は全素材で恒等になり、切替で表示枠もキャラ位置も変わらない。
+        // FIT_CENTER の倍率は全素材で共通。素材ごとの透明余白は窓内で補正する。
         val stack = FrameLayout(this)
         val layerA = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -2697,42 +2699,65 @@ class MascotService : Service() {
     // は従来どおり残す。同時表示の衝突時の「吹き出し保留」は現行
     // どおり（先生の優先順位変更案は挙動変更のため今回は見送り）。
 
-    /**
-    * キャラの実描画矩形（画面座標）。素材ごとの不透明外接矩形（正規化
-    * 座標、companion の VISUAL_BOUNDS）に、レイヤー ImageView の
-    * FIT_CENTER 変換（表示枠内での倍率とセンタリング余白）を適用して
-    * 求める。素材はすべて統一キャンバス（780x779）で、表示枠も同
-    * アスペクトのため変換はほぼ恒等だが、式としては一般形で計算する。
-    * クロスフェード中は新旧2素材の和集合。素材が未確定（res=0）や
-    * 表に無い場合は表示枠全体へフォールバックする。
-    */
-    private fun mascotVisualBoundsOnScreen(): RectF {
-        val frameX = mascotScreenX().toFloat()
-        val frameY = mascotScreenY().toFloat()
+    /** 透明余白の補正量。端に元から余白がない素材は動かさない。 */
+    private fun artworkEdgeOffset(
+        start: Float, end: Float, frameSize: Int, towardStart: Boolean, guardPx: Float
+    ): Float = if (towardStart) {
+        -(start - guardPx).coerceAtLeast(0f)
+    } else {
+        (frameSize - end - guardPx).coerceAtLeast(0f)
+    }
+
+    /** FIT_CENTER で描く素材の全フレームの輪郭（オフセット適用前の窓内座標）。 */
+    private fun mascotArtworkBounds(resId: Int): RectF? {
+        val b = VISUAL_BOUNDS[resId] ?: return null
         val frameW = overlayWidthPx()
         val frameH = overlayHeightPx()
         val scale = minOf(frameW / 780f, frameH / 779f)
         val drawnW = 780f * scale
         val drawnH = 779f * scale
-        val offX = frameX + (frameW - drawnW) / 2f
-        val offY = frameY + (frameH - drawnH) / 2f
-        var result: RectF? = null
-        fun include(resId: Int) {
-            val b = VISUAL_BOUNDS[resId] ?: return
-            val r = RectF(
+        val offX = (frameW - drawnW) / 2f
+        val offY = (frameH - drawnH) / 2f
+        return RectF(
             offX + b[0] * drawnW, offY + b[1] * drawnH,
             offX + b[2] * drawnW, offY + b[3] * drawnH
         )
-            val cur = result
-            if (cur == null) {
-                result = r
-            } else {
-                cur.union(r)
-            }
+    }
+
+    private fun offsetArtworkToCorner(bounds: RectF) {
+        val w = overlayWidthPx()
+        val h = overlayHeightPx()
+        val corner = currentCorner()
+        // 1px は輪郭データの丸め・補間用。割合分は押下時の拡大と解放時の反動用。
+        bounds.offset(
+            artworkEdgeOffset(bounds.left, bounds.right, w, cornerIsLeft(corner), 1f + w * 0.035f),
+            artworkEdgeOffset(bounds.top, bounds.bottom, h, cornerIsTop(corner), 1f + h * 0.015f)
+        )
+    }
+
+    /** 補正は ImageView だけに適用し、本体窓の座標・寸法・移動は変更しない。 */
+    private fun layoutMascotArtwork() {
+        fun align(layerIndex: Int, resId: Int) {
+            val layer = layerViews[layerIndex] ?: return
+            // 静止画フォールバックでは従来の呼吸演出用に素材の余白を残す。
+            val bounds = if (layer.drawable is AnimatedImageDrawable) mascotArtworkBounds(resId) else null
+            val left = bounds?.left ?: 0f
+            val top = bounds?.top ?: 0f
+            bounds?.let(::offsetArtworkToCorner)
+            layer.translationX = (bounds?.left ?: 0f) - left
+            layer.translationY = (bounds?.top ?: 0f) - top
         }
-        include(currentAssetRes)
-        if (stateFadeInProgress) include(fadingOutAssetRes)
-        return result ?: RectF(frameX, frameY, frameX + frameW, frameY + frameH)
+        align(currentLayerIdx, currentAssetRes)
+        align(1 - currentLayerIdx, fadingOutAssetRes)
+    }
+
+    /** 現在描画している素材の矩形。クロスフェード中は新旧2素材の和集合。 */
+    private fun mascotVisualBoundsOnScreen(): RectF {
+        return visualBoundsOnScreen(includePool = false) ?: RectF(
+            mascotScreenX().toFloat(), mascotScreenY().toFloat(),
+            (mascotScreenX() + overlayWidthPx()).toFloat(),
+            (mascotScreenY() + overlayHeightPx()).toFloat()
+        )
     }
 
     /**
@@ -2761,23 +2786,18 @@ class MascotService : Service() {
     * フォールバックする。
     */
     private fun auxVisualBoundsOnScreen(): RectF {
-        val frameX = mascotScreenX().toFloat()
-        val frameY = mascotScreenY().toFloat()
-        val frameW = overlayWidthPx()
-        val frameH = overlayHeightPx()
-        val scale = minOf(frameW / 780f, frameH / 779f)
-        val drawnW = 780f * scale
-        val drawnH = 779f * scale
-        val offX = frameX + (frameW - drawnW) / 2f
-        val offY = frameY + (frameH - drawnH) / 2f
+        return visualBoundsOnScreen(includePool = true) ?: mascotVisualBoundsOnScreen()
+    }
+
+    private fun visualBoundsOnScreen(includePool: Boolean): RectF? {
         var result: RectF? = null
-        fun include(resId: Int) {
-            if (resId == 0) return
-            val b = VISUAL_BOUNDS[resId] ?: return
-            val r = RectF(
-            offX + b[0] * drawnW, offY + b[1] * drawnH,
-            offX + b[2] * drawnW, offY + b[3] * drawnH
-        )
+        fun include(resId: Int, layer: ImageView? = null) {
+            val r = mascotArtworkBounds(resId) ?: return
+            if (layer != null) {
+                r.offset(layer.translationX, layer.translationY)
+            } else {
+                offsetArtworkToCorner(r)
+            }
             val cur = result
             if (cur == null) {
                 result = r
@@ -2785,10 +2805,10 @@ class MascotService : Service() {
                 cur.union(r)
             }
         }
-        for (resId in animPool) include(resId)
-        include(currentAssetRes)
-        if (stateFadeInProgress) include(fadingOutAssetRes)
-        return result ?: mascotVisualBoundsOnScreen()
+        if (includePool) for (resId in animPool) include(resId)
+        include(currentAssetRes, layerViews[currentLayerIdx])
+        if (stateFadeInProgress) include(fadingOutAssetRes, layerViews[1 - currentLayerIdx])
+        return result?.apply { offset(mascotScreenX().toFloat(), mascotScreenY().toFloat()) }
     }
 
     /** 画面全体のインセットから得た本体用・補助窓用の領域。 */
@@ -4216,8 +4236,6 @@ class MascotService : Service() {
         animate: Boolean = true,
         fadeMs: Long = STATE_FADE_MS
     ) {
-        val incomingIdx = 1 - settledLayerIdx
-        val incoming = layerViews[incomingIdx] ?: return
         // 1) 進行中フェードを畳む（cancel → 終端固定が同期的に走る）
         stateFadeAnimator?.cancel()
         stateFadeAnimator = null
@@ -4225,6 +4243,8 @@ class MascotService : Service() {
         stateFadeFallback = null
         // 2) 現在の確定状態へ強制固定する
         pinSettledLayer(settledLayerIdx)
+        val incomingIdx = 1 - settledLayerIdx
+        val incoming = layerViews[incomingIdx] ?: return
         // 3) 新しい素材をもう一方のレイヤーへ載せる（この時点で表示素材として確定）
         incoming.setImageDrawable(drawable)
         // v3.5.7: フェードの間、小窓のアンカーは新旧素材の描画矩形の
@@ -4232,9 +4252,14 @@ class MascotService : Service() {
         fadingOutAssetRes = currentAssetRes
         currentAssetRes = resId
         currentLayerIdx = incomingIdx
+        // デコード失敗から動画素材へ戻る場合、静止画用の上下動を持ち越さない。
+        if (drawable is AnimatedImageDrawable && breathingAnimator != null) stopBreathing()
+        layoutMascotArtwork()
+        layoutGestureView()
         if (!animate) {
             fadingOutAssetRes = 0
             pinSettledLayer(incomingIdx)
+            layoutEffectView()
             layoutAuxiliaryWindows("assetSet")
             prefetchNext()
             return
@@ -4488,8 +4513,11 @@ class MascotService : Service() {
         val h = overlayHeightPx()
         val newWidth = ((rect[2] - rect[0]) * w).toInt().coerceAtLeast(1)
         val newHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
-        val newLeft = extraLeftPx() + (rect[0] * w).toInt()
-        val newTop = extraTopPx() + (rect[1] * h).toInt()
+        val layer = layerViews[currentLayerIdx]
+        val newLeft = extraLeftPx() + (rect[0] * w + (layer?.translationX ?: 0f))
+            .toInt().coerceIn(0, w - newWidth)
+        val newTop = extraTopPx() + (rect[1] * h + (layer?.translationY ?: 0f))
+            .toInt().coerceIn(0, h - newHeight)
         val lp = (view.layoutParams as? FrameLayout.LayoutParams)
             ?: FrameLayout.LayoutParams(dp(48), dp(48))
         // v3.5.5: 矩形が前回と同一なら再設定をスキップする（ドラッグの全 MOVE で
@@ -4611,6 +4639,7 @@ class MascotService : Service() {
         baseWidthPx = w
         baseHeightPx = mascotHeightPx(w)
         stack.layoutParams = FrameLayout.LayoutParams(w, baseHeightPx)
+        layoutMascotArtwork()
         touchView?.currentSizeDp = dpVal
         if (positionInitialized) {
             val cp = cornerPoint(currentCorner())
@@ -4649,8 +4678,9 @@ class MascotService : Service() {
      */
     private fun startBreathing() {
         val wrap = animWrap ?: return
+        if (hopAnimator != null) return
         stopBreathing()
-        if (assetsAnimated) return
+        if (assetsAnimated || layerViews[currentLayerIdx]?.drawable is AnimatedImageDrawable) return
         val working = isWorkingPool()
         val duration = if (working) 550L else 2600L
         val bobPx = if (working) dp(5).toFloat() else dp(3).toFloat()
@@ -4689,23 +4719,42 @@ class MascotService : Service() {
     /** 通知が届いたときの反応: 呼吸を止めて短く跳ね、終わったら状態に合った呼吸へ戻る。 */
     private fun playReactHop() {
         val wrap = animWrap ?: return
+        cancelReactHop()
         stopBreathing()
-        hopAnimator?.cancel()
-        val hop = ObjectAnimator.ofFloat(
-            wrap, View.TRANSLATION_Y, 0f, -dp(14).toFloat(), 0f, -dp(8).toFloat(), 0f
-        ).apply { duration = 900L }
+        var inward = false
+        val hop = ValueAnimator.ofFloat(0f, dp(14).toFloat(), 0f, dp(8).toFloat(), 0f)
+        hop.duration = 900L
+        hop.addUpdateListener { animator ->
+            if (hopAnimator !== animator) return@addUpdateListener
+            val rise = animator.animatedValue as Float
+            inward = inward || cornerIsTop(currentCorner()) || cornerIsTop(slideFinalCorner)
+            if (inward) {
+                // 上端では下へ沈んで戻る。底辺を軸に縮めるので、
+                // 余白がほぼない素材も耳・足ともに窓内に収まる。
+                val height = overlayHeightPx().toFloat()
+                val dip = minOf(rise, height * 0.16f)
+                wrap.scaleY = 1f - dip / height
+                wrap.translationY = dip / 2f
+            } else {
+                wrap.translationY = -rise
+            }
+        }
         hop.addListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
-                if (hopAnimator === animation) hopAnimator = null
-                if (rootView != null) startBreathing()
-            }
-
-            override fun onAnimationCancel(animation: Animator) {
-                if (hopAnimator === animation) hopAnimator = null
+                if (hopAnimator !== animation) return
+                hopAnimator = null
+                startBreathing()
             }
         })
         hopAnimator = hop
         hop.start()
+    }
+
+    private fun cancelReactHop() {
+        val hop = hopAnimator ?: return
+        hopAnimator = null
+        hop.cancel()
+        stopBreathing()
     }
 
     /** 押下: 潰れる（squash）。適用先は素材枠（中の単一 ImageView ごと変形させる）。 */
@@ -4944,6 +4993,9 @@ class MascotService : Service() {
         if (cornerId != target) {
             cornerId = target
             Prefs.setCornerId(this, target)
+            layoutMascotArtwork()
+            layoutGestureView()
+            layoutEffectView()
         }
         val cp = cornerPoint(target)
         if (cp.first == logicalX && cp.second == logicalY) {
