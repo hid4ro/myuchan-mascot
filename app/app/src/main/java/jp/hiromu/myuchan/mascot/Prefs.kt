@@ -104,14 +104,6 @@ object Prefs {
     /** 保存済み位置Y(px)。未保存なら -1。 */
     fun posY(context: Context): Int = prefs(context).getInt(KEY_POS_Y, -1)
 
-    fun setPosition(context: Context, xPx: Int, yPx: Int) {
-        prefs(context).edit().putInt(KEY_POS_X, xPx).putInt(KEY_POS_Y, yPx).apply()
-    }
-
-    fun clearPosition(context: Context) {
-        prefs(context).edit().remove(KEY_POS_X).remove(KEY_POS_Y).apply()
-    }
-
     /** 退避中（オーバーレイ非表示・呼び戻し通知表示中）かどうか。 */
     fun isHidden(context: Context): Boolean = prefs(context).getBoolean(KEY_HIDDEN, false)
 
@@ -171,6 +163,8 @@ object Prefs {
     fun setCornerId(context: Context, corner: Int) {
         prefs(context).edit()
             .putInt(KEY_CORNER_ID, corner.coerceIn(CORNER_BOTTOM_RIGHT, CORNER_TOP_LEFT))
+            .remove(KEY_POS_X)
+            .remove(KEY_POS_Y)
             .apply()
     }
 

@@ -44,6 +44,7 @@ override fun onServiceConnected() {
 super.onServiceConnected()
 ScreenObstacleRepository.onServiceConnected()
 Log.d(TAG, "connected")
+updateImeWindowRect()
 // 接続直後に1回走査しておく（トグル OFF なら scan 側で空に保つ）
 scheduleScan()
 }
