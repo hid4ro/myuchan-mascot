@@ -258,7 +258,15 @@ class SpeechListener : NotificationListenerService() {
         // 無条件に送られ、分類不能のタスク通知がサービス側で通常
         // メッセージとして処理されていた（状態の両解除＋吹き出し表示）。
         val kind = MascotService.classifyNotification(title, body)
-        MascotService.showSpeech(this, title, body, kind)
+        if (kind == MascotService.KIND_BROWSER_COMPLETED) {
+            deliverBrowserCompletion(sbn)
+        } else {
+            if (kind == MascotService.KIND_BROWSER && MascotService.isBrowserProgress(body)) {
+                // 実行中通知で通知枠の再利用を判定し、通知キーによる履歴だけを解く。
+                completedBrowserTasks.remove(browserNotificationKey(sbn))
+            }
+            MascotService.showSpeech(this, title, body, kind)
+        }
         // v2.4 機能2: 内容を取り込んだ後でのみ消去する（順序が重要。
         // ステータスの維持はサービス側の状態として保持されるため、
         // ここで通知を消しても作業中表示は終わらない）
@@ -278,12 +286,8 @@ class SpeechListener : NotificationListenerService() {
                 // カードが残る間は定期存在確認の対象にする（§55）
                 ensureAliveRecheck()
             }
-            MascotService.KIND_SPECIAL -> {
-                // v3.8.1: 特殊タグ（承認待ち／承認終了／ダウンロード
-                // 完了）は制御系（仕様書 §58）。自動消去せず、状態
-                // カードとしての存在確認の対象にもしない。サービス側
-                // でタグ処理（承認状態・エフェクト・専用カテゴリの
-                // 吹き出し）だけが行われる。
+            MascotService.KIND_BROWSER_COMPLETED, MascotService.KIND_SPECIAL -> {
+                // 成功・制御通知は通知欄に残す。実行中カードにも数えない。
             }
             else -> {
                 // ブラウザ／ステータス: 状態カードが出ている間は定期
@@ -311,6 +315,38 @@ class SpeechListener : NotificationListenerService() {
                     " titleLen=${title.length} bodyLen=${body.length}"
             )
         }
+    }
+
+    private fun deliverBrowserCompletion(sbn: StatusBarNotification) {
+        val taskId = browserTaskId(sbn)
+        val key = if (taskId == null) browserNotificationKey(sbn) else "task:${sbn.packageName}:$taskId"
+        // 承認待ちで演出を見送った成功もここで消費し、後から再通知で再生しない。
+        if (!completedBrowserTasks.add(key)) return
+        if (completedBrowserTasks.size > MAX_COMPLETED_BROWSER_TASKS) {
+            completedBrowserTasks.remove(completedBrowserTasks.first())
+        }
+        val cards = fetchActiveNotifications()?.let { actives ->
+            scanActiveStateCards(actives, completed = sbn, completedTaskId = taskId)
+        }
+        if (cards != null && !cards.hasAnyStateCard) stopAliveRecheck()
+        MascotService.notifyBrowserCompleted(this, cards?.let { it.browserActionText.orEmpty() })
+    }
+
+    private fun browserNotificationKey(sbn: StatusBarNotification): String = "notification:${sbn.key}"
+
+    private fun browserTaskId(sbn: StatusBarNotification): String? {
+        val extras = sbn.notification?.extras ?: return null
+        for (field in listOf("task_id", "taskId")) {
+            @Suppress("DEPRECATION")
+            val value = extras.get(field)
+            val id = when (value) {
+                is String -> value.trim().takeIf { it.isNotEmpty() }
+                is Int, is Long -> value.toString()
+                else -> null
+            }
+            if (id != null) return id
+        }
+        return null
     }
 
     /**
@@ -523,7 +559,9 @@ class SpeechListener : NotificationListenerService() {
      * （取得失敗と不在を区別するため。§55）。
      */
     private fun scanActiveStateCards(
-        actives: Array<StatusBarNotification>
+        actives: Array<StatusBarNotification>,
+        completed: StatusBarNotification? = null,
+        completedTaskId: String? = null
     ): ActiveStateCards {
         val target = Prefs.targetPackage(this)
             ?: return ActiveStateCards(null, false, false)
@@ -532,6 +570,8 @@ class SpeechListener : NotificationListenerService() {
         var unknown = false
         for (sbn in actives) {
             if (sbn.packageName != target) continue
+            if (completed != null && (sbn.key == completed.key ||
+                (completedTaskId != null && browserTaskId(sbn) == completedTaskId))) continue
             if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) continue
             val extras = sbn.notification?.extras ?: continue
             val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
@@ -545,8 +585,7 @@ class SpeechListener : NotificationListenerService() {
                 }
                 MascotService.KIND_WORKING -> working = true
                 MascotService.KIND_UNKNOWN_TASK -> unknown = true
-                // KIND_NORMAL と KIND_SPECIAL（v3.8.1）は状態カード
-                // ではないので数えない
+                // 通常・制御・成功通知は実行中カードとして数えない。
             }
         }
         return ActiveStateCards(browserText, working, unknown)
@@ -579,6 +618,8 @@ class SpeechListener : NotificationListenerService() {
 
     companion object {
         private const val DEDUPE_WINDOW_MS = 10_000L
+        private const val MAX_COMPLETED_BROWSER_TASKS = 256
+        private val completedBrowserTasks = LinkedHashSet<String>()
 
         /** v3.7.1: 状態カードの定期存在確認の間隔（§54）。サービス側の
          *  解除タイマー（120秒）より十分短く取る。 */

@@ -20,6 +20,7 @@ import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Point
 import android.graphics.Rect
@@ -819,6 +820,7 @@ class MascotService : Service() {
     private var effectKind = EFFECT_NONE
     /** エフェクトの明滅・脈動アニメーター（種別ごとに張り替える）。 */
     private var effectAnimator: ValueAnimator? = null
+    private var browserCompletionPlaying = false
 
     // --- v3.8: 状態タイマーの世代と期限（仕様書 §57、処方項目6） ---
     /** 作業中状態の世代番号。更新・解除のたびに進み、古いタイマーの
@@ -970,6 +972,14 @@ class MascotService : Service() {
                 // 解除する。作業中状態が生きていれば、表示は作業中へ戻る。
                 clearBrowserStatus()
             }
+            ACTION_BROWSER_COMPLETED -> {
+                // 別のブラウザカードが残っていれば、その作業を表示し続ける。
+                if (intent.hasExtra(EXTRA_BROWSER_TEXT)) {
+                    val remaining = intent.getStringExtra(EXTRA_BROWSER_TEXT).orEmpty()
+                    if (remaining.isEmpty()) clearBrowserStatus() else updateBrowserStatus(remaining)
+                }
+                playBrowserCompletion()
+            }
             ACTION_WORKING_ALIVE -> {
                 // v2.4.2: SpeechListener がアクティブ通知の中に処理中系の通知を
                 // 確認した（存在ベースの維持）。作業中状態を最新化し、解除タイマーを
@@ -1083,7 +1093,7 @@ class MascotService : Service() {
      *   Completed／Failed のカードが来ても作業中状態を ON にはしない。
      */
     private fun handleSpeech(title: String, body: String, kind: Int) {
-        if (kind == KIND_UNKNOWN_TASK) return
+        if (kind == KIND_UNKNOWN_TASK || kind == KIND_BROWSER_COMPLETED) return
         val isBrowser = kind == KIND_BROWSER
         val isStatus = kind == KIND_WORKING
         val hidden = Prefs.isHidden(this)
@@ -1371,6 +1381,7 @@ class MascotService : Service() {
     /** v3.8: エフェクト種別を現在の状態から解決する（最優先の1種だけ）。 */
     private fun resolveEffectKind(): Int = when {
         approvalRequestIds.isNotEmpty() -> EFFECT_APPROVAL
+        browserCompletionPlaying -> EFFECT_BROWSER_COMPLETED
         browserActive -> EFFECT_BROWSER
         workingActive -> EFFECT_WORKING
         else -> EFFECT_NONE
@@ -1378,11 +1389,15 @@ class MascotService : Service() {
 
     /**
      * v3.8: 状態エフェクトの表示を現在の状態へ同期する。
-     * 優先度は 承認待ち ＞ ブラウザ作業中 ＞ 作業中。同時に有効な状態が
+     * 優先度は 承認待ち ＞ ブラウザ完了 ＞ ブラウザ作業中 ＞ 作業中。同時に有効な状態が
      * 複数あっても、出すのは最優先の1種だけ（排他表は仕様書 §57）。
      * 種別が変わらなければ、位置の追従だけを行う。
      */
     private fun refreshEffect() {
+        if (browserCompletionPlaying && approvalRequestIds.isNotEmpty()) {
+            cancelReactHop()
+            startBreathing()
+        }
         val kind = resolveEffectKind()
         val view = effectView
         if (view == null) {
@@ -1400,6 +1415,17 @@ class MascotService : Service() {
         view.kind = kind
         view.visibility = View.VISIBLE
         layoutEffectView()
+        if (kind == EFFECT_BROWSER_COMPLETED) {
+            if (effectKind != kind) {
+                effectAnimator?.cancel()
+                effectAnimator = null
+                effectKind = kind
+                view.alpha = 0f
+                view.scaleX = 1f
+                view.scaleY = 1f
+            }
+            return // 光は跳ねと同じ一回限りのアニメーターで進める。
+        }
         if (kind != effectKind || effectAnimator == null) {
             effectKind = kind
             startEffectPattern(kind)
@@ -1691,7 +1717,9 @@ class MascotService : Service() {
         isOverlayShown = false
         handler.removeCallbacks(placementInsetsPoll)
         val gen = ++overlayTransitionGen
+        val wasCompleting = browserCompletionPlaying
         cancelReactHop()
+        if (wasCompleting) refreshEffect()
         stopBreathing()
         // 吹き出し・パネルは従来どおり即時に片付ける（フェード対象は本体だけ）。
         // v2.6.2: 吹き出しは別窓のため、畳んでも本体窓の枠は変わらない。
@@ -4724,23 +4752,42 @@ class MascotService : Service() {
 
     /** 通知が届いたときの反応: 呼吸を止めて短く跳ね、終わったら状態に合った呼吸へ戻る。 */
     private fun playReactHop() {
+        if (browserCompletionPlaying) return
+        playHop(ValueAnimator.ofFloat(0f, dp(14).toFloat(), 0f, dp(8).toFloat(), 0f), 900L)
+    }
+
+    private fun playBrowserCompletion() {
+        if (!isOverlayShown || suppressed || Prefs.isHidden(this) ||
+            approvalRequestIds.isNotEmpty() || effectView == null
+        ) return
+        playHop(ValueAnimator.ofFloat(0f, 1f), 500L, browserCompletion = true)
+    }
+
+    private fun playHop(hop: ValueAnimator, durationMs: Long, browserCompletion: Boolean = false) {
         val wrap = animWrap ?: return
         cancelReactHop()
         stopBreathing()
+        browserCompletionPlaying = browserCompletion
+        if (browserCompletion) refreshEffect()
         var inward = false
-        val hop = ValueAnimator.ofFloat(0f, dp(14).toFloat(), 0f, dp(8).toFloat(), 0f)
-        hop.duration = 900L
+        hop.duration = durationMs
         hop.addUpdateListener { animator ->
             if (hopAnimator !== animator) return@addUpdateListener
-            val rise = animator.animatedValue as Float
+            val frame = animator.animatedValue as Float
+            val rise = if (browserCompletion) {
+                val pulse = kotlin.math.sin(frame * Math.PI).toFloat().coerceAtLeast(0f)
+                effectView?.alpha = pulse
+                dp(6) * pulse
+            } else {
+                frame
+            }
             inward = inward || cornerIsTop(currentCorner()) || cornerIsTop(slideFinalCorner)
-            if (inward) {
-                // 上端では下へ沈んで戻る。底辺を軸に縮めるので、
-                // 余白がほぼない素材も耳・足ともに窓内に収まる。
+            if (inward || browserCompletion) {
+                // 上端では下へ沈んで戻る。完了の小さな跳ねも、どの隅でも窓内に収める。
                 val height = overlayHeightPx().toFloat()
                 val dip = minOf(rise, height * 0.16f)
                 wrap.scaleY = 1f - dip / height
-                wrap.translationY = dip / 2f
+                wrap.translationY = if (inward) dip / 2f else -dip / 2f
             } else {
                 wrap.translationY = -rise
             }
@@ -4749,6 +4796,10 @@ class MascotService : Service() {
             override fun onAnimationEnd(animation: Animator) {
                 if (hopAnimator !== animation) return
                 hopAnimator = null
+                if (browserCompletion) {
+                    browserCompletionPlaying = false
+                    refreshEffect()
+                }
                 startBreathing()
             }
         })
@@ -4759,6 +4810,7 @@ class MascotService : Service() {
     private fun cancelReactHop() {
         val hop = hopAnimator ?: return
         hopAnimator = null
+        browserCompletionPlaying = false
         hop.cancel()
         stopBreathing()
     }
@@ -6273,6 +6325,7 @@ class MascotService : Service() {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
         }
+        private val sparkle = Path()
 
         fun setAnimationPhase(phase: Float, cycle: Long) {
             this.phase = phase
@@ -6316,6 +6369,24 @@ class MascotService : Service() {
             )
         }
 
+        private fun drawCompletionSpark(canvas: Canvas, cx: Float, cy: Float, r: Float) {
+            val mid = r * 0.20f
+            val tip = r * 0.72f
+            sparkle.rewind()
+            sparkle.moveTo(cx, cy - tip)
+            sparkle.lineTo(cx + mid, cy - mid)
+            sparkle.lineTo(cx + tip, cy)
+            sparkle.lineTo(cx + mid, cy + mid)
+            sparkle.lineTo(cx, cy + tip)
+            sparkle.lineTo(cx - mid, cy + mid)
+            sparkle.lineTo(cx - tip, cy)
+            sparkle.lineTo(cx - mid, cy - mid)
+            sparkle.close()
+            fillPaint.color = 0xFFD7F6FF.toInt()
+            canvas.drawPath(sparkle, fillPaint)
+            canvas.drawCircle(cx + r * 0.60f, cy - r * 0.56f, r * 0.10f, fillPaint)
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (kind == EFFECT_NONE || width <= 0 || height <= 0) return
@@ -6325,6 +6396,7 @@ class MascotService : Service() {
             when (kind) {
                 EFFECT_WORKING -> drawWorkingBars(canvas, cx, cy, r * 2)
                 EFFECT_BROWSER -> drawBrowserSpinner(canvas, cx, cy, r)
+                EFFECT_BROWSER_COMPLETED -> drawCompletionSpark(canvas, cx, cy, r)
                 EFFECT_APPROVAL -> {
                     fillPaint.color = 0xFFF59E0B.toInt()
                     canvas.drawCircle(cx, cy, r, fillPaint)
@@ -6880,6 +6952,7 @@ class MascotService : Service() {
         // SpeechListener 側で分類できない削除のフォールバック専用になった。
         const val ACTION_WORKING_REMOVED = "jp.hiromu.myuchan.mascot.WORKING_REMOVED"
         const val ACTION_BROWSER_REMOVED = "jp.hiromu.myuchan.mascot.BROWSER_REMOVED"
+        private const val ACTION_BROWSER_COMPLETED = "jp.hiromu.myuchan.mascot.BROWSER_COMPLETED"
         const val ACTION_WORKING_ALIVE = "jp.hiromu.myuchan.mascot.WORKING_ALIVE"
         const val ACTION_BROWSER_ALIVE = "jp.hiromu.myuchan.mascot.BROWSER_ALIVE"
         const val ACTION_UPDATE_SIZE = "jp.hiromu.myuchan.mascot.UPDATE_SIZE"
@@ -6921,6 +6994,7 @@ class MascotService : Service() {
          * 状態カードとして数えない・削除でも状態を解除しない。
          */
         const val KIND_SPECIAL = 4
+        const val KIND_BROWSER_COMPLETED = 5
         /** v3.8: 特殊タグの種別（parseSpecialTag の戻り値用。仕様書 §57）。 */
         const val SPECIAL_APPROVAL_START = 10
         const val SPECIAL_APPROVAL_END = 11
@@ -6952,6 +7026,7 @@ class MascotService : Service() {
         private const val EFFECT_WORKING = 1
         private const val EFFECT_BROWSER = 2
         private const val EFFECT_APPROVAL = 3
+        private const val EFFECT_BROWSER_COMPLETED = 4
 
         /** v2.3: 本体の出現・消滅フェード時間（速めにキビキビと）。 */
         private const val FADE_IN_MS = 180L
@@ -7504,6 +7579,51 @@ class MascotService : Service() {
             return BROWSER_BODY_PATTERNS_EN.any { it.matches(text) }
         }
 
+        private const val BROWSER_STATUS_LABEL =
+            """(?:Browser\b(?:\s+(?:task|work|operation)\b)?|ブラウザー?(?:の?(?:作業|操作|タスク))?)"""
+        private const val SUCCESS_STATUS =
+            """(?:(?:successfully\s+)?completed(?:\s+(?:the\s+)?task)?(?:\s+successfully)?|succeeded|(?:正常に)?完了(?:しました)?)"""
+        private val BROWSER_LABEL = Regex(BROWSER_STATUS_LABEL, RegexOption.IGNORE_CASE)
+        private val BROWSER_SUCCESS_STATUS = Regex(SUCCESS_STATUS, RegexOption.IGNORE_CASE)
+        private val BROWSER_SUCCESS_HEADER = Regex(
+            """$BROWSER_STATUS_LABEL\s*(?:が|は|の|[:：・—–-])?\s*$SUCCESS_STATUS""",
+            RegexOption.IGNORE_CASE
+        )
+        private val BROWSER_FAILURE_HEADER = Regex(
+            """(?:$BROWSER_STATUS_LABEL\s*(?:が|は|の|に|[:：・—–-])?\s*)?(?:failed\b|cancell?ed\b|timed out\b|失敗|キャンセル|タイムアウト).*""",
+            RegexOption.IGNORE_CASE
+        )
+        private val BROWSER_FAILURE_DETAIL = Regex(
+            """(?i)(?:partially\b|with\s+(?:an?\s+)?errors?\b|一部失敗|エラー).*"""
+        )
+
+        /** 成功の状態行を検出する。通常の本文中の語句やブラウザの消滅は成功に含めない。 */
+        private fun isBrowserSuccess(title: String, body: String): Boolean {
+            fun statusLine(text: String): String = text.trim().lineSequence().first()
+                .trim().trimEnd('.', '。', '!', '！')
+            fun header(line: String): String = line.substringBefore(':').substringBefore('：').trim()
+            fun matchesSuccess(line: String, pattern: Regex): Boolean {
+                val status = header(line)
+                val detail = line.substring(status.length).trimStart(' ', '　', ':', '：')
+                return pattern.matches(line) || (pattern.matches(status) &&
+                    !BROWSER_FAILURE_HEADER.matches(detail) && !BROWSER_FAILURE_DETAIL.matches(detail))
+            }
+            val t = statusLine(title)
+            val b = statusLine(body)
+            if (BROWSER_FAILURE_HEADER.matches(t) || BROWSER_FAILURE_HEADER.matches(b)) return false
+            return matchesSuccess(t, BROWSER_SUCCESS_HEADER) || matchesSuccess(b, BROWSER_SUCCESS_HEADER) ||
+                (BROWSER_LABEL.matches(t) && matchesSuccess(b, BROWSER_SUCCESS_STATUS)) ||
+                (BROWSER_LABEL.matches(b) && matchesSuccess(t, BROWSER_SUCCESS_STATUS))
+        }
+
+        /** 同じ通知枠を再利用するアプリでは、明示的な実行中通知を次の作業の開始として扱う。 */
+        fun isBrowserProgress(body: String): Boolean {
+            val text = body.trim().trimEnd('.', '。', '…')
+            return text.equals("Running", ignoreCase = true) || text == "実行中" || text == "作業中" ||
+                isStatusText(text) || BROWSER_BODY_PATTERNS.any { it.matches(text) } ||
+                BROWSER_ACTION_PATTERN_EN.matches(text)
+        }
+
         /** v3.5: ブラウザカード本文の文型（短い状態文だけを対象にする）。 */
         private val BROWSER_BODY_PATTERNS: List<Regex> = listOf(
             // 「ブラウザを操作しています」「ブラウザで開いています」形式
@@ -7521,9 +7641,10 @@ class MascotService : Service() {
          * 動詞単体だけの文（例: "Loading"）は従来どおりステータス判定
          * （STATUS_TEXT_PATTERNS）側に残すため、ここでは後続の対象を必須にする。
          */
+        private val BROWSER_ACTION_PATTERN_EN =
+            Regex("""(?i)(navigating to|opening|loading|waiting for|clicking|typing|scrolling|searching|reading|pressing|selecting|submitting|visiting)\s+.{1,40}""")
         private val BROWSER_BODY_PATTERNS_EN: List<Regex> = listOf(
-            // 「Navigating to example.com」のような英語のアクション文
-            Regex("""(?i)(navigating to|opening|loading|waiting for|clicking|typing|scrolling|searching|reading|pressing|selecting|submitting|visiting)\s+.{1,40}"""),
+            BROWSER_ACTION_PATTERN_EN,
             // 「Browser completed ...」のような、Browser で始まる短い状態・要約文
             Regex("""(?i)browser\s+.{1,40}""")
         )
@@ -7632,6 +7753,7 @@ class MascotService : Service() {
         fun classifyNotification(title: String, body: String): Int {
             // 文頭タグとダウンロード通知はサービス側と同じ入口で判定する。
             if (parseNotificationSpecial(title, body) != null) return KIND_SPECIAL
+            if (isBrowserSuccess(title, body)) return KIND_BROWSER_COMPLETED
             if (isBrowserNotification(title, body)) return KIND_BROWSER
             if (isStatusNotification(title, body)) return KIND_WORKING
             if (looksLikeTaskCard(title, body)) return KIND_UNKNOWN_TASK
@@ -7641,6 +7763,7 @@ class MascotService : Service() {
         /** v3.7.2: 分類結果のログ用名称（診断ログのメタデータ）。 */
         fun kindName(kind: Int): String = when (kind) {
             KIND_BROWSER -> "browser"
+            KIND_BROWSER_COMPLETED -> "browser_completed"
             KIND_WORKING -> "working"
             KIND_UNKNOWN_TASK -> "unknown_task"
             KIND_SPECIAL -> "special"
@@ -7864,6 +7987,20 @@ class MascotService : Service() {
             try {
                 context.startService(intent)
             } catch (_: Exception) {
+            }
+        }
+
+        /** null は残存状況が未確定、空文字は実行中カードが残っていないことを表す。 */
+        fun notifyBrowserCompleted(context: Context, remainingBrowserText: String?) {
+            if (!isRunning) return
+            val intent = Intent(context, MascotService::class.java).apply {
+                action = ACTION_BROWSER_COMPLETED
+                if (remainingBrowserText != null) putExtra(EXTRA_BROWSER_TEXT, remainingBrowserText)
+            }
+            try {
+                context.startService(intent)
+            } catch (e: RuntimeException) {
+                Log.w("MascotService", "Unable to deliver browser completion", e)
             }
         }
 
