@@ -2911,7 +2911,7 @@ class MascotService : Service() {
         )
     }
 
-    /** 吹き出し本文1行の高さpx（キーボード持ち上げ量「本文3行分」の基準）。 */
+    /** 吹き出し本文1行の高さpx（キーボード持ち上げ量の基準）。 */
     private fun bubbleTextLineHeightPx(): Int {
         // 吹き出しビューの生成・破棄で、同じキーボード上端からの距離が変わらないようにする。
         imeLineHeightPaint.textSize = TypedValue.applyDimension(
@@ -2922,8 +2922,8 @@ class MascotService : Service() {
 
     /**
      * 下の隅を持ち上げる量px。キーボード表示中は、本体の下端が
-     * キーボード上端から吹き出し本文3行分だけ上に来るようにする
-     * （本人の指定「キーボードの上端からテキスト3行分ほど上」）。
+     * 入力欄を避けやすくするため、キーボード上端から吹き出し本文
+     * 5行分だけ上に来るようにする。
      * IMEの上端が取れない場合は 0（持ち上げない）。
      */
     private fun imeLiftPx(): Int {
@@ -7285,9 +7285,8 @@ class MascotService : Service() {
         /** 副軸が主軸のこの割合を超えたら対角操作として扱う。 */
         private const val FLICK_MAIN_AXIS_RATIO = 0.8f
 
-        /** v3.9.0: キーボード表示中、下の隅をキーボード上端から
-         *  吹き出し本文の行数分だけ持ち上げる（本人の指定。§64）。 */
-        private const val IME_FLOAT_LINES = 3
+        /** キーボード上端と下の隅の本体下端の間に確保する、吹き出し本文の行数。 */
+        private const val IME_FLOAT_LINES = 5
 
         // ---------- v3.6.1: 上部滞在時の半透明化（仕様書 §45） ----------
         /** 上部ゾーンの範囲（実画面の高さに対する割合）。実描画矩形の
