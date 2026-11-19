@@ -667,7 +667,8 @@ class MascotService : Service() {
      *  残し、実機でどちらの経路が効いたか切り分けられるようにする。 */
     private var imeInsetsVisible = false
     private var imeInsetsBottomPx = 0
-    private var lastInsetSafeArea: Rect? = null
+    private data class SafeAreas(val body: Rect, val auxiliary: Rect)
+    private var lastInsetSafeAreas: SafeAreas? = null
     /** IME矩形（ユーザー補助経由）が変わったらメインスレッドで再配置する。 */
     private val imeRepositoryListener: () -> Unit = {
         handler.post { onImeRepositoryChanged() }
@@ -1031,7 +1032,7 @@ class MascotService : Service() {
         cancelCornerSlide()
         imeInsetsVisible = false
         imeInsetsBottomPx = 0
-        lastInsetSafeArea = null
+        lastInsetSafeAreas = null
         rootView?.requestApplyInsets()
         val cp = cornerPoint(currentCorner())
         moveOverlayTo(cp.first, cp.second)
@@ -2320,7 +2321,7 @@ class MascotService : Service() {
         }
         imeInsetsVisible = false
         imeInsetsBottomPx = 0
-        lastInsetSafeArea = null
+        lastInsetSafeAreas = null
         val initialPosition = cornerPoint(cornerId)
         logicalX = initialPosition.first
         logicalY = initialPosition.second
@@ -2790,47 +2791,63 @@ class MascotService : Service() {
         return result ?: mascotVisualBoundsOnScreen()
     }
 
-    /**
-     * 画面全体を基準とする安全領域。本体窓へ配信されたインセットはその窓の
-     * 位置で変わるため、隅の座標計算に使うと位置更新が次の再配置を誘発する。
-     */
-    private fun safeAreaRect(): Rect = lastInsetSafeArea ?: measureSafeAreaRect()
+    /** 画面全体のインセットから得た本体用・補助窓用の領域。 */
+    private fun safeAreas(): SafeAreas = lastInsetSafeAreas ?: measureSafeAreas()
 
-    private fun measureSafeAreaRect(): Rect {
+    private fun measureSafeAreas(): SafeAreas {
         val size = realScreenSize()
-        val displayInsets = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            windowManager?.maximumWindowMetrics?.windowInsets?.getInsetsIgnoringVisibility(
-                android.view.WindowInsets.Type.systemBars() or
-                    android.view.WindowInsets.Type.displayCutout() or
-                    android.view.WindowInsets.Type.systemGestures()
+        fun area(left: Int, top: Int, right: Int, bottom: Int, margin: Int): Rect {
+            val x = (left + margin).coerceIn(0, size.x)
+            val y = (top + margin).coerceIn(0, size.y)
+            return Rect(
+                x, y,
+                (size.x - right - margin).coerceIn(x, size.x),
+                (size.y - bottom - margin).coerceIn(y, size.y)
             )
-        } else {
-            null
         }
-        // API 29 以下では現在の可視インセットでなく、全画面の安定インセットを使う。
+
+        val auxMargin = dp(AUX_SAFE_MARGIN_DP)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // 動く本体窓の可視インセットを画面端の計算に使うと往復が発生する。
+            val insets = windowManager?.maximumWindowMetrics?.windowInsets
+            if (insets != null) {
+                val occupiedTypes = android.view.WindowInsets.Type.systemBars() or
+                    android.view.WindowInsets.Type.displayCutout()
+                val occupied = insets.getInsetsIgnoringVisibility(occupiedTypes)
+                val auxiliary = insets.getInsetsIgnoringVisibility(
+                    occupiedTypes or android.view.WindowInsets.Type.systemGestures()
+                )
+                return SafeAreas(
+                    body = area(occupied.left, occupied.top, occupied.right, occupied.bottom, 0),
+                    auxiliary = area(
+                        auxiliary.left, auxiliary.top, auxiliary.right, auxiliary.bottom, auxMargin
+                    )
+                )
+            }
+        }
+
+        // API 29 以下では全画面の安定インセットを使う。
         @Suppress("DEPRECATION")
-        val legacyInsets = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+        val legacy = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             rootView?.rootWindowInsets
         } else {
             null
         }
         @Suppress("DEPRECATION")
-        val insetLeft = displayInsets?.left ?: legacyInsets?.stableInsetLeft ?: 0
+        val left = legacy?.stableInsetLeft ?: 0
         @Suppress("DEPRECATION")
-        val insetRight = displayInsets?.right ?: legacyInsets?.stableInsetRight ?: 0
+        val right = legacy?.stableInsetRight ?: 0
         @Suppress("DEPRECATION")
-        val insetBottom = displayInsets?.bottom ?: legacyInsets?.stableInsetBottom ?: 0
+        val bottom = legacy?.stableInsetBottom ?: 0
         @Suppress("DEPRECATION")
-        val insetTop = displayInsets?.top ?: legacyInsets?.stableInsetTop ?: run {
+        val top = legacy?.stableInsetTop ?: run {
             val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
             if (resId > 0) resources.getDimensionPixelSize(resId) else 0
         }
-        val m = dp(AUX_SAFE_MARGIN_DP)
-        val left = (insetLeft + m).coerceIn(0, size.x)
-        val top = (insetTop + m).coerceIn(0, size.y)
-        val right = (size.x - insetRight - m).coerceAtLeast(left)
-        val bottom = (size.y - insetBottom - m).coerceAtLeast(top)
-        return Rect(left, top, right, bottom)
+        return SafeAreas(
+            body = area(left, top, right, bottom, 0),
+            auxiliary = area(left, top, right, bottom, auxMargin)
+        )
     }
 
     // ---------- v3.9.0: 四隅配置の幾何とキーボード（仕様書 §64） ----------
@@ -2871,7 +2888,7 @@ class MascotService : Service() {
 
     /** 指定した左上座標（本体窓の左上）に最も近い隅。中心と安全領域の中心で判定する。 */
     private fun nearestCornerFor(x: Int, y: Int): Int {
-        val safe = safeAreaRect()
+        val safe = safeAreas().body
         val centerX = x + overlayWidthPx() / 2f
         val centerY = y + overlayHeightPx() / 2f
         return cornerOf(
@@ -2917,7 +2934,7 @@ class MascotService : Service() {
      */
     private fun imeLiftPx(): Int {
         val imeTop = currentImeTopPx() ?: return 0
-        val safe = safeAreaRect()
+        val safe = safeAreas().body
         val targetBottom = imeTop - bubbleTextLineHeightPx() * IME_FLOAT_LINES
         return (safe.bottom - targetBottom).coerceAtLeast(0)
     }
@@ -2927,7 +2944,7 @@ class MascotService : Service() {
      * imeLiftPx() だけ持ち上がる（論理上の隅は左下・右下のまま）。
      */
     private fun cornerPoint(corner: Int): Pair<Int, Int> {
-        val safe = safeAreaRect()
+        val safe = safeAreas().body
         val w = overlayWidthPx()
         val h = overlayHeightPx()
         val x = if (cornerIsLeft(corner)) {
@@ -2961,11 +2978,11 @@ class MascotService : Service() {
     /** WindowInsets でIMEを観測したときの処理。変化があった場合だけ再配置する。 */
     private fun onImeInsetsChanged(visible: Boolean, bottomPx: Int) {
         val changed = visible != imeInsetsVisible || bottomPx != imeInsetsBottomPx
-        val safe = measureSafeAreaRect()
-        val safeChanged = safe != lastInsetSafeArea
+        val areas = measureSafeAreas()
+        val safeChanged = areas != lastInsetSafeAreas
         if (!changed && !safeChanged) return
-        if (safeChanged) Log.d("AuxLayout", "safeArea=$safe corner=${currentCorner()}")
-        lastInsetSafeArea = safe
+        if (safeChanged) Log.d("AuxLayout", "safeAreas=$areas corner=${currentCorner()}")
+        lastInsetSafeAreas = areas
         imeInsetsVisible = visible
         imeInsetsBottomPx = bottomPx
         if (changed) {
@@ -3031,7 +3048,7 @@ class MascotService : Service() {
         val bodyBounds = bodyWindowBounds
         val full = !moving && bodyBounds != null
         val gap = dp(BUBBLE_GAP_DP)
-        val safe = safeAreaRect()
+        val safe = safeAreas().auxiliary
         // v3.6.3: アンカー／排除矩形は、表示中1素材の外接矩形ではなく
         // 現プール全素材＋表示中素材の和集合（auxVisualBoundsOnScreen）
         // を使う。プール内ローテーションで素材が替わっても矩形が
@@ -3155,11 +3172,9 @@ class MascotService : Service() {
             // --- ステータス: 本体と同じ段の反対端 ---
             if (statusReady) {
                 val sx = if (cornerLeft) safe.right - statusW else safe.left
-                val sy = if (cornerTop) {
-                    frameRect.top
-                } else {
-                    frameRect.bottom - statusH
-                }
+                val rowY = if (cornerTop) frameRect.top else frameRect.bottom - statusH
+                // 本体より内側の余白を持つ補助窓は、同じ段の範囲で内側へ寄せる。
+                val sy = rowY.coerceIn(safe.top, (safe.bottom - statusH).coerceAtLeast(safe.top))
                 val r = Rect(sx, sy, sx + statusW, sy + statusH)
                 val ok = r.withinSafe() && !Rect.intersects(r, frameRect) &&
                     r.avoidsVisual() && r.avoidsObstacles() &&
