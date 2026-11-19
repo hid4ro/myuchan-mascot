@@ -426,6 +426,8 @@ class MascotService : Service() {
      *  どちらのレイヤーにも任意の素材を載せられる。layerViews[currentLayerIdx] が
      *  現在の表示レイヤー。 */
     private var layerViews: Array<ImageView?> = arrayOf(null, null)
+    private var artworkOffsetX = 0f
+    private var artworkOffsetY = 0f
     /** 現在の表示レイヤーのインデックス（0/1）。切替のコミット時点で反転する。 */
     private var currentLayerIdx: Int = 0
     /** 現在表示中の素材（drawable リソースID。0=未表示）。 */
@@ -664,6 +666,7 @@ class MascotService : Service() {
     private var dragHorizontal: Boolean? = null
     /** 画面座標でのIME上端。表示されていない、または取得できなければ null。 */
     private var imeTopPx: Int? = null
+    private val imeLineHeightPaint = Paint()
     private data class SafeAreas(val body: Rect, val auxiliary: Rect)
     private var lastInsetSafeAreas: SafeAreas? = null
     // 他アプリのIME開閉は本体窓に通知されない場合がある。画面全体の
@@ -2365,7 +2368,7 @@ class MascotService : Service() {
         // v3.0: 2レイヤーのスタック。レイヤーと状態の対応は固定せず、アニメーション
         // エンジンが任意の素材をどちらかへ載せ、重ねクロスフェードで切り替える。
         // 素材は全て統一キャンバス（780x779）で同アスペクト・同倍率のため、
-        // FIT_CENTER の倍率は全素材で共通。素材ごとの透明余白は窓内で補正する。
+        // FIT_CENTER の倍率と隅への窓内オフセットは全素材で共通。
         val stack = FrameLayout(this)
         val layerA = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -2697,7 +2700,7 @@ class MascotService : Service() {
     // は従来どおり残す。同時表示の衝突時の「吹き出し保留」は現行
     // どおり（先生の優先順位変更案は挙動変更のため今回は見送り）。
 
-    /** 透明余白の補正量。端に元から余白がない素材は動かさない。 */
+    /** 全素材の輪郭が窓に収まる範囲で、隅側の透明余白を詰める。 */
     private fun artworkEdgeOffset(
         start: Float, end: Float, frameSize: Int, towardStart: Boolean, guardPx: Float
     ): Float = if (towardStart) {
@@ -2706,9 +2709,8 @@ class MascotService : Service() {
         (frameSize - end - guardPx).coerceAtLeast(0f)
     }
 
-    /** FIT_CENTER で描く素材の全フレームの輪郭（オフセット適用前の窓内座標）。 */
-    private fun mascotArtworkBounds(resId: Int): RectF? {
-        val b = VISUAL_BOUNDS[resId] ?: return null
+    /** 正規化された輪郭を FIT_CENTER でオフセット適用前の窓内座標へ変換する。 */
+    private fun artworkBoundsInFrame(bounds: FloatArray): RectF {
         val frameW = overlayWidthPx()
         val frameH = overlayHeightPx()
         val scale = minOf(frameW / 780f, frameH / 779f)
@@ -2717,36 +2719,32 @@ class MascotService : Service() {
         val offX = (frameW - drawnW) / 2f
         val offY = (frameH - drawnH) / 2f
         return RectF(
-            offX + b[0] * drawnW, offY + b[1] * drawnH,
-            offX + b[2] * drawnW, offY + b[3] * drawnH
+            offX + bounds[0] * drawnW, offY + bounds[1] * drawnH,
+            offX + bounds[2] * drawnW, offY + bounds[3] * drawnH
         )
     }
 
-    private fun offsetArtworkToCorner(bounds: RectF) {
+    /** 配置する隅・サイズが変わったときだけ、2枚の素材レイヤーに同じ補正を適用する。 */
+    private fun layoutMascotArtwork() {
+        // 基準ポーズは統一キャンバスで揃っている（仕様書 §36.1）。
+        // 個々の素材の最外周を基準にすると耳やしっぽの動きの幅に応じて
+        // 基準ポーズまでずれるため、全素材が収まる共通の補正量を使う。
+        val bounds = artworkBoundsInFrame(ARTWORK_MOTION_BOUNDS)
         val w = overlayWidthPx()
         val h = overlayHeightPx()
         val corner = currentCorner()
         // 1px は輪郭データの丸め・補間用。割合分は押下時の拡大と解放時の反動用。
-        bounds.offset(
-            artworkEdgeOffset(bounds.left, bounds.right, w, cornerIsLeft(corner), 1f + w * 0.035f),
-            artworkEdgeOffset(bounds.top, bounds.bottom, h, cornerIsTop(corner), 1f + h * 0.015f)
+        artworkOffsetX = artworkEdgeOffset(
+            bounds.left, bounds.right, w, cornerIsLeft(corner), 1f + w * 0.035f
         )
-    }
-
-    /** 補正は ImageView だけに適用し、本体窓の座標・寸法・移動は変更しない。 */
-    private fun layoutMascotArtwork() {
-        fun align(layerIndex: Int, resId: Int) {
-            val layer = layerViews[layerIndex] ?: return
-            // 静止画フォールバックでは従来の呼吸演出用に素材の余白を残す。
-            val bounds = if (layer.drawable is AnimatedImageDrawable) mascotArtworkBounds(resId) else null
-            val left = bounds?.left ?: 0f
-            val top = bounds?.top ?: 0f
-            bounds?.let(::offsetArtworkToCorner)
-            layer.translationX = (bounds?.left ?: 0f) - left
-            layer.translationY = (bounds?.top ?: 0f) - top
+        artworkOffsetY = artworkEdgeOffset(
+            bounds.top, bounds.bottom, h, cornerIsTop(corner), 1f + h * 0.015f
+        )
+        for (layer in layerViews) {
+            layer ?: continue
+            layer.translationX = artworkOffsetX
+            layer.translationY = artworkOffsetY
         }
-        align(currentLayerIdx, currentAssetRes)
-        align(1 - currentLayerIdx, fadingOutAssetRes)
     }
 
     /** 現在描画している素材の矩形。クロスフェード中は新旧2素材の和集合。 */
@@ -2789,13 +2787,9 @@ class MascotService : Service() {
 
     private fun visualBoundsOnScreen(includePool: Boolean): RectF? {
         var result: RectF? = null
-        fun include(resId: Int, layer: ImageView? = null) {
-            val r = mascotArtworkBounds(resId) ?: return
-            if (layer != null) {
-                r.offset(layer.translationX, layer.translationY)
-            } else {
-                offsetArtworkToCorner(r)
-            }
+        fun include(resId: Int) {
+            val bounds = VISUAL_BOUNDS[resId] ?: return
+            val r = artworkBoundsInFrame(bounds)
             val cur = result
             if (cur == null) {
                 result = r
@@ -2804,9 +2798,9 @@ class MascotService : Service() {
             }
         }
         if (includePool) for (resId in animPool) include(resId)
-        include(currentAssetRes, layerViews[currentLayerIdx])
-        if (stateFadeInProgress) include(fadingOutAssetRes, layerViews[1 - currentLayerIdx])
-        return result?.apply { offset(mascotScreenX().toFloat(), mascotScreenY().toFloat()) }
+        include(currentAssetRes)
+        if (stateFadeInProgress) include(fadingOutAssetRes)
+        return result?.apply { offset(mascotScreenX() + artworkOffsetX, mascotScreenY() + artworkOffsetY) }
     }
 
     /** 画面全体のインセットから得た本体用・補助窓用の領域。 */
@@ -2913,13 +2907,11 @@ class MascotService : Service() {
 
     /** 吹き出し本文1行の高さpx（キーボード持ち上げ量「本文3行分」の基準）。 */
     private fun bubbleTextLineHeightPx(): Int {
-        val lh = bubbleText?.lineHeight ?: 0
-        if (lh > 0) return lh
-        // 吹き出しビューがまだ無い場合は本文の文字サイズ（14sp）から推定する
-        val textPx = TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_SP, 14f, resources.displayMetrics
+        // 吹き出しビューの生成・破棄で、同じキーボード上端からの距離が変わらないようにする。
+        imeLineHeightPaint.textSize = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP, BUBBLE_BODY_TEXT_SP, resources.displayMetrics
         )
-        return (textPx * 1.35f).toInt().coerceAtLeast(1)
+        return imeLineHeightPaint.getFontMetricsInt(null).coerceAtLeast(1)
     }
 
     /**
@@ -4251,7 +4243,6 @@ class MascotService : Service() {
         currentLayerIdx = incomingIdx
         // デコード失敗から動画素材へ戻る場合、静止画用の上下動を持ち越さない。
         if (drawable is AnimatedImageDrawable && breathingAnimator != null) stopBreathing()
-        layoutMascotArtwork()
         layoutGestureView()
         if (!animate) {
             fadingOutAssetRes = 0
@@ -4510,10 +4501,9 @@ class MascotService : Service() {
         val h = overlayHeightPx()
         val newWidth = ((rect[2] - rect[0]) * w).toInt().coerceAtLeast(1)
         val newHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
-        val layer = layerViews[currentLayerIdx]
-        val newLeft = extraLeftPx() + (rect[0] * w + (layer?.translationX ?: 0f))
+        val newLeft = extraLeftPx() + (rect[0] * w + artworkOffsetX)
             .toInt().coerceIn(0, w - newWidth)
-        val newTop = extraTopPx() + (rect[1] * h + (layer?.translationY ?: 0f))
+        val newTop = extraTopPx() + (rect[1] * h + artworkOffsetY)
             .toInt().coerceIn(0, h - newHeight)
         val lp = (view.layoutParams as? FrameLayout.LayoutParams)
             ?: FrameLayout.LayoutParams(dp(48), dp(48))
@@ -5304,7 +5294,7 @@ class MascotService : Service() {
         }
         val bodyText = TextView(this).apply {
             setTextColor(0xFF222222.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, BUBBLE_BODY_TEXT_SP)
             val pad = dp(12)
             // 右上は×ボタンの分だけ余白を広げる
             setPadding(pad, pad, dp(32), pad)
@@ -6953,6 +6943,7 @@ class MascotService : Service() {
          * 省略記号で切り、全文はチャット側で読める。
          */
         private const val BUBBLE_MAX_LINES = 3
+        private const val BUBBLE_BODY_TEXT_SP = 14f
 
         /** v3.5.7: 小窓の安全領域マージンdp（システムバー・カットアウトを除いた領域へさらに取る余白）。 */
         private const val AUX_SAFE_MARGIN_DP = 8
@@ -7051,6 +7042,13 @@ class MascotService : Service() {
             R.drawable.anim_work_tailgaze to floatArrayOf(0.0500f, 0.0270f, 0.9321f, 0.8986f),
             R.drawable.anim_work_tap to floatArrayOf(0.2244f, 0.0180f, 0.8077f, 0.9114f),
             R.drawable.anim_work_think to floatArrayOf(0.0872f, 0.0270f, 0.9462f, 0.8986f),
+        )
+
+        private val ARTWORK_MOTION_BOUNDS = floatArrayOf(
+            VISUAL_BOUNDS.values.minOf { it[0] },
+            VISUAL_BOUNDS.values.minOf { it[1] },
+            VISUAL_BOUNDS.values.maxOf { it[2] },
+            VISUAL_BOUNDS.values.maxOf { it[3] }
         )
 
         // ---------- v3.0: アニメーションプール ----------
