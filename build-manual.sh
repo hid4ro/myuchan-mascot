@@ -1,8 +1,19 @@
 #!/bin/bash
-# みゅーちゃん常駐 手動ビルドスクリプト（v3.8.5対応）
+# みゅーちゃん常駐 手動ビルドスクリプト（v3.8.6対応）
 # 背景: このVMでは生TCP（GradleデーモンIPC）とJavaのHTTPS（依存解決）が
 # サンドボックスのネットワークポリシーで遮断されるため、Gradle assembleDebug が使えない。
 # そのため aapt2 / kotlinc / d8 / zipalign / apksigner を直接使う等価パイプラインでビルドする。
+#
+# v3.8.6での変更点:
+# - versionCode 56 / versionName 3.8.6
+# - 成果物は ~/workspace/your_files/myuchan_mascot_v386.apk（旧バージョンのファイルは残す）
+# - Codex完成品レビュー第6回（v3.8.5、修正後に再レビュー）への修正（仕様書 §63）。
+#   素材は無変更（コードのみ）。
+#   P2 再付着時に窓の本文と shown を付けるメッセージがずれる:
+#   ビューに反映済みの本文のID（bubbleViewTextMessageId）を本文の
+#   書き込み時点で記録し、現在の表示対象と一致するときだけ再付着で
+#   shown を立てる。不一致の間は再付着と計時を表示同期まで待たせる
+#   （旧本文の一時表示も防ぐ）。詳細は qc_v386.md。
 #
 # v3.8.5での変更点:
 # - versionCode 55 / versionName 3.8.5
@@ -647,7 +658,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 55 --version-name 3.8.5
+  --version-code 56 --version-name 3.8.6
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -675,9 +686,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v385.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v386.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v385.apk"
-cp "$OUT/myuchan_mascot_v385.apk" ~/workspace/your_files/myuchan_mascot_v385.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v385.apk
-echo "BUILD OK (v3.8.5)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v386.apk"
+cp "$OUT/myuchan_mascot_v386.apk" ~/workspace/your_files/myuchan_mascot_v386.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v386.apk
+echo "BUILD OK (v3.8.6)"

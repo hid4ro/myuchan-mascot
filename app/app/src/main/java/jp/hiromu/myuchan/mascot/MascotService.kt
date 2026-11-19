@@ -724,6 +724,16 @@ class MascotService : Service() {
      * 位置を維持するための照合用。
      */
     private var bubbleSyncedMessageId = -1L
+    /**
+     * v3.8.6: ビュー（bubbleText）へ実際に書き込まれた本文の
+     * メッセージID（仕様書 §63、Codexレビュー第6回 P2）。表示同期が
+     * 本文を書き込む時点で記録する。再付着で shown を立てるのは、
+     * このIDと現在の表示対象のIDが一致するときだけにし、不一致の
+     * 間は再付着と計時を表示同期まで待たせる（ビューに残る旧本文を、
+     * まだ本文が反映されていない別メッセージの表示と誤認しない
+     * ため。bubbleSyncedMessageId はスクロール照合用に別途残す）。
+     */
+    private var bubbleViewTextMessageId = -1L
     /** メッセージIDの採番（タイマーの照合用。単調増加）。 */
     private var bubbleNextMessageId = 1L
     /** 吹き出しが全文展開中か。展開中は自動消去を止め、ステータス小窓を隠す。 */
@@ -2382,6 +2392,8 @@ class MascotService : Service() {
             effectKind = EFFECT_NONE
             bubbleView = null
             bubbleText = null
+            // v3.8.6: 反映済み本文の記録も解く（§63）
+            bubbleViewTextMessageId = -1L
             bubbleParams = null
             bubbleAttached = false
             return
@@ -3557,8 +3569,10 @@ class MascotService : Service() {
                 // v3.8: 表示期間の判定はタイマーの有無ではなくキュー
                 // セッションの有無で行う（見返し中・展開中はタイマーが
                 // 止まっているため。仕様書 §57）
+                val reattachTarget = currentBubbleMessage()
                 if (!bubbleAttached && bubbleParams != null &&
-                    currentBubbleMessage() != null
+                    reattachTarget != null &&
+                    bubbleViewTextMessageId == reattachTarget.id
                 ) {
                     try {
                         windowManager?.addView(bubbleView, bubbleParams)
@@ -3566,7 +3580,13 @@ class MascotService : Service() {
                         // v3.8.5: 付け直しで表示中メッセージが実際に
                         // 画面へ出る（ビューには直近の表示同期で本文が
                         // 反映済み。仕様書 §62、レビュー第5回 P2）
-                        currentBubbleMessage()?.shown = true
+                        // v3.8.6: 付けるのは、ビューに反映済みの本文が
+                        // 現在の表示対象と一致するときだけ（仕様書
+                        // §63、レビュー第6回 P2）。表示対象が替わって
+                        // から表示同期が本文を書き換えるまでの間に再
+                        // 配置が走っても、旧本文を載せたまま新しい
+                        // 表示対象へ shown は立てない。
+                        reattachTarget.shown = true
                         bubbleView?.alpha = 1f
                         // v3.8: レイアウト側で付け直された場合は出現
                         // アニメーションを済んだものとして扱う
@@ -3574,6 +3594,17 @@ class MascotService : Service() {
                     } catch (e: Exception) {
                         Log.w("AuxLayout", "failed to add bubble window", e)
                     }
+                } else if (!bubbleAttached && bubbleParams != null &&
+                    reattachTarget != null
+                ) {
+                    // v3.8.6: ビューの本文が現在の表示対象と一致して
+                    // いない（表示同期がまだ本文を書き換えていない）
+                    // ため、付け直しを保留にする（仕様書 §63）。
+                    // 表示同期が本文を書き込めば、その中の配置で
+                    // 一致して付け直される。計時も付け直しと一緒に
+                    // 待つ（本関数末尾のタイマー再開は未付着では
+                    // 走らない）。旧本文の一時表示も防げる。
+                    bubbleHeldByLayout = true
                 }
             } else {
                 bubbleHeldByLayout = true
@@ -5483,6 +5514,8 @@ class MascotService : Service() {
     /** 吹き出しビューを生成する（吹き出し窓への追加は表示時に行う）。 */
     private fun ensureBubbleView() {
         if (bubbleView != null) return
+        // v3.8.6: 作りたてのビューには本文が無い（§63）
+        bubbleViewTextMessageId = -1L
         val frame = FrameLayout(this)
         val card = FrameLayout(this).apply {
             background = GradientDrawable().apply {
@@ -5636,6 +5669,8 @@ class MascotService : Service() {
         bubbleParams = null
         bubbleView = null
         bubbleText = null
+        // v3.8.6: ビューごと破棄したので、反映済み本文の記録も解く（§63）
+        bubbleViewTextMessageId = -1L
         bubbleScrollView = null
         bubbleNavRow = null
         bubbleCountText = null
@@ -5700,6 +5735,9 @@ class MascotService : Service() {
         // v3.8.1: 見返し状態とスクロール照合も畳む（§58）
         bubbleBrowsing = false
         bubbleSyncedMessageId = -1L
+        // v3.8.6: ビュー反映済み本文の記録も畳む（§63）。セッションが
+        // 無い以上、ビューに残る本文はどのメッセージのものでもない。
+        bubbleViewTextMessageId = -1L
     }
 
     /** v3.8: 吹き出し連動のアニメーション状態を表示中メッセージへ揃える。 */
@@ -6100,6 +6138,10 @@ class MascotService : Service() {
             speechGeneration++
             bubbleFadingOut = false
             bubbleText?.text = cur.text
+            // v3.8.6: 本文を書き込んだ時点で、その本文のIDを記録する
+            // （仕様書 §63、レビュー第6回 P2）。再付着側はこのIDと
+            // 表示対象が一致するときだけ shown を立てる。
+            bubbleViewTextMessageId = cur.id
             // 展開状態の反映（行数の最終確定は配置計算側でも行う）
             bubbleText?.maxLines =
                 if (bubbleExpanded) Int.MAX_VALUE else BUBBLE_MAX_LINES
