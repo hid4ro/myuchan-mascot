@@ -693,6 +693,15 @@ class MascotService : Service() {
         /** v3.8.2: 一度でも表示対象になったか（割り込みからの復帰先と
          *  未読メッセージを区別するための記録。§59）。 */
         var displayed: Boolean = false
+
+        /** v3.8.5: 実際に画面へ表示されたか（窓が付いた状態で表示
+         *  同期が反映され、利用者の目に触れたか。仕様書 §62、
+         *  レビュー第5回 P2）。displayed（表示対象への選択）とは
+         *  区別する。配置保留で窓が付いていない間は、表示対象に
+         *  選ばれても立たない。承認開始通知の取り下げ判定は
+         *  こちらを使う（未表示の開始通知は現在位置にあっても
+         *  取り下げる）。 */
+        var shown: Boolean = false
     }
 
     /** 現在の吹き出しセッションの全メッセージ（到着順）。空ならセッションなし。 */
@@ -1079,6 +1088,11 @@ class MascotService : Service() {
         // v3.8.4: 承認開始タグの本文なら、その要求IDをメッセージへ
         // 紐づける（仕様書 §61、レビュー第4回 P2）
         var bubbleApprovalStartId: String? = null
+        // v3.8.5: 承認終了時の取り下げでキューが変わったか（仕様書
+        // §62、レビュー第5回 P3）。本文なしの終了では後段の表示
+        // 同期が走らないため、キューが変わっていたら表示同期を
+        // かけるための印。
+        var bubbleQueueChanged = false
         var previewOverride: String? = null
         // v3.8: 特殊タグ（承認待ちの開始・終了／ダウンロード完了）は
         // 作業中・ブラウザ状態を解除しない制御系・専用カテゴリ（仕様書 §57）
@@ -1118,7 +1132,11 @@ class MascotService : Service() {
                         // 解決済みの開始通知が、未解決の要求の通知
                         // より先に表示されることを防ぐ。取り下げは
                         // 後段の終了本文の追加より前に行う。
-                        withdrawUndisplayedApprovalStart(sp.payload)
+                        // v3.8.5: 判定は「実際に表示されたか（shown）」
+                        // で行う（§62、レビュー第5回 P2）。キューが
+                        // 変わったら、後段で表示同期をかける（§62、P3）。
+                        bubbleQueueChanged =
+                            withdrawUndisplayedApprovalStart(sp.payload)
                         refreshEffect()
                         refreshAnimState()
                         // v3.8.2: 最後の要求が解決したら、承認待ちの間
@@ -1187,7 +1205,12 @@ class MascotService : Service() {
                 // 対象アプリ前面。吹き出しは出さない（アプリ内で直接読める）。
             }
             else -> {
-                if (queuedText != null) {
+                // v3.8.5: 本文なしの承認終了で取り下げだけが起きた
+                // 場合も表示同期をかける（仕様書 §62、レビュー
+                // 第5回 P3）。表示同期は、表示中メッセージが同じ
+                // ならスクロール位置を保ち、展開状態もそのまま
+                // 反映するため、件数・前後ボタンだけが最新化される。
+                if (queuedText != null || bubbleQueueChanged) {
                     // 吹き出し連動の状態（種別/通常メッセージ）へ確実に遷移させる
                     refreshAnimState()
                     syncBubbleView()
@@ -3540,6 +3563,10 @@ class MascotService : Service() {
                     try {
                         windowManager?.addView(bubbleView, bubbleParams)
                         bubbleAttached = true
+                        // v3.8.5: 付け直しで表示中メッセージが実際に
+                        // 画面へ出る（ビューには直近の表示同期で本文が
+                        // 反映済み。仕様書 §62、レビュー第5回 P2）
+                        currentBubbleMessage()?.shown = true
                         bubbleView?.alpha = 1f
                         // v3.8: レイアウト側で付け直された場合は出現
                         // アニメーションを済んだものとして扱う
@@ -5768,22 +5795,56 @@ class MascotService : Service() {
      * から取り下げる（仕様書 §61、Codexレビュー第4回 P2）。解決
      * 済みの要求の「承認してください」という開始通知が、未解決の
      * 要求の通知より先に飛び越し表示されたり、後から遅れて出たり
-     * することを防ぐ。表示中（現在の位置）のものと表示済みのものは
-     * 取り下げない（既に見たものとして扱う）。現在位置より前に
+     * することを防ぐ。
+     * v3.8.5: 取り下げの判定を「実際に画面へ表示されたか（shown）」
+     * で行うよう改めた（仕様書 §62、Codexレビュー第5回 P2）。
+     * 配置保留で窓が一度も付かないまま表示対象に選ばれた開始通知
+     * は、displayed（表示対象への選択）が立っていても未表示で
+     * あり、現在位置にあっても取り下げる。実際に表示された開始
+     * 通知は従来どおり取り下げない（§58、P1-3 の表示済み記録の
+     * 扱いは壊さない）。表示対象そのものを取り下げた場合は、
+     * 表示位置を範囲内へ戻し、タイマーと連動状態を新しい表示
+     * 対象（無ければセッションなし）へ揃える。現在位置より前に
      * ある未表示分を消した場合は、表示位置のずれを補正する。
+     * 戻り値: キューが変わったか（呼び出し側が表示同期をかける
+     * ための印。§62、レビュー第5回 P3）。
      */
-    private fun withdrawUndisplayedApprovalStart(requestId: String) {
+    private fun withdrawUndisplayedApprovalStart(requestId: String): Boolean {
+        val currentBefore = currentBubbleMessage()
+        var removedAny = false
         var i = bubbleMessages.lastIndex
         while (i >= 0) {
             val m = bubbleMessages[i]
-            if (i != bubbleIndex &&
-                m.approvalStartRequestId == requestId && !m.displayed
-            ) {
+            if (m.approvalStartRequestId == requestId && !m.shown) {
                 bubbleMessages.removeAt(i)
+                removedAny = true
                 if (i < bubbleIndex) bubbleIndex--
             }
             i--
         }
+        if (!removedAny) return false
+        // 表示対象を取り下げて末尾を越えた場合は、末尾（直前の
+        // メッセージ）へ戻す
+        if (bubbleIndex > bubbleMessages.lastIndex) {
+            bubbleIndex = bubbleMessages.lastIndex
+        }
+        if (currentBefore != null && currentBefore !in bubbleMessages) {
+            // 表示対象そのものが消えたので、タイマーと連動状態を
+            // 新しい表示対象へ揃える（セッションが空なら連動状態も
+            // 戻す。ビューは未付着のはずだが、表示同期側でも
+            // 空セッションとして扱われる）
+            disarmBubbleTimer()
+            if (bubbleMessages.isEmpty()) {
+                clearBubbleSession()
+                bubbleAnimActive = false
+                bubbleCategoryRes = null
+                refreshAnimState()
+            } else {
+                applyCurrentBubbleToAnimState()
+                refreshAnimState()
+            }
+        }
+        return true
     }
 
     private fun armBubbleTimer() {
@@ -6093,6 +6154,11 @@ class MascotService : Service() {
                 }
             }
             if (bubbleAttached) {
+                // v3.8.5: 窓が付いた状態でこの同期が本文を反映した
+                // 時点で「実際に表示された」ことにする（仕様書
+                // §62、レビュー第5回 P2）。配置保留で窓が付いて
+                // いない同期では立たない。
+                cur.shown = true
                 if (bubbleAppearPending) {
                     bubbleAppearPending = false
                     // v3.2: 出現アニメーションの横基点は揃え方向に合わせる
