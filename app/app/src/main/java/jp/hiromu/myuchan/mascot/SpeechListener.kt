@@ -1,9 +1,12 @@
 package jp.hiromu.myuchan.mascot
 
 import android.app.Notification
+import android.content.ComponentName
+import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
@@ -110,6 +113,17 @@ import android.util.Log
  * - KIND_SPECIAL は制御系として扱う: 自動消去しない、状態カード
  *   としての存在確認の対象にしない、削除でも状態を解除しない
  *   （削除経路の else 節で従来どおり読み捨てる）。
+ *
+ * v3.9.19: リスナーの再接続・健全性チェック（subtask 936、933 の
+ * 再調査 §3／§6.1 の是正）。従来は接続状態の記録も requestRebind
+ * の呼び出しも無く、アプリ更新や OS 側の切断でリスナーが外れると
+ * 通知が無言で届かなくなり、グロー全種と吹き出しが止まっていた。
+ * - 接続／切断を companion の状態（isListenerConnected）へ記録する。
+ * - 切断時はその場で requestRebind を要求する。
+ * - MascotService の起動時・開始時と前面ポーリング（5分に間引き）
+ *   から ensureListenerConnection が呼ばれ、許可済みなのに未接続
+ *   なら requestRebind を要求する。未許可の場合は試みても効かない
+ *   ため何もしない（許可は端末側の操作でのみ変わる）。
  */
 class SpeechListener : NotificationListenerService() {
 
@@ -120,6 +134,10 @@ class SpeechListener : NotificationListenerService() {
      */
     override fun onListenerConnected() {
         super.onListenerConnected()
+        // v3.9.19: 接続状態を記録する（subtask 936）。健全性チェック
+        // （ensureListenerConnection）が未接続の検知に使う。
+        isListenerConnected = true
+        lastListenerConnectedAtMs = System.currentTimeMillis()
         // v3.7.2: 取得失敗は「カード無し」と区別する（§55）。失敗時は
         // 状態に触らず、定期存在確認だけ予約して後の確認に委ねる。
         val actives = fetchActiveNotifications()
@@ -149,6 +167,19 @@ class SpeechListener : NotificationListenerService() {
     override fun onListenerDisconnected() {
         // v3.7.1: 切断時は定期存在確認を止める（§54）
         stopAliveRecheck()
+        // v3.9.19: 接続状態を落とし、その場で再バインドを要求する
+        // （subtask 936）。OS が自動で再バインドしない切断（アプリ
+        // 更新直後など）では、要求しない限り通知が届かないままに
+        // なる。許可が取り消されている場合は有効リストに自コンポー
+        // ネントが無いため requestRebind は効かず、端末側の許可
+        // 状態は変わらない。
+        isListenerConnected = false
+        try {
+            NotificationListenerService.requestRebind(
+                ComponentName(this, SpeechListener::class.java)
+            )
+        } catch (_: Exception) {
+        }
         super.onListenerDisconnected()
     }
 
@@ -643,5 +674,58 @@ class SpeechListener : NotificationListenerService() {
 
         /** v2.4: 機能2で自分が消去した通知キーと消去時刻。再投稿と区別するため時刻付き。 */
         private val selfDismissedKeys = HashMap<String, Long>()
+
+        /**
+         * v3.9.19: リスナーが OS に接続されているか（subtask 936）。
+         * onListenerConnected／onListenerDisconnected で更新する。
+         * MascotService と同一プロセスのため、健全性チェックから
+         * そのまま参照できる。
+         */
+        @Volatile
+        var isListenerConnected: Boolean = false
+            private set
+
+        /** v3.9.19: 最後に接続が確認できた時刻（診断用。subtask 936）。 */
+        @Volatile
+        var lastListenerConnectedAtMs: Long = 0L
+            private set
+
+        /**
+         * v3.9.19: リスナーの健全性チェック（subtask 936、933 の
+         * 再調査 §3／§6.1 の是正）。接続済みなら何もしない。
+         * 未接続でも通知アクセスが未許可なら、再バインドを要求
+         * しても効かないため何もしない（許可は端末側の操作でのみ
+         * 変わる。対象パッケージの未設定・相違の扱いも従来どおりで、
+         * ここでは一切触らない）。許可済みなのに未接続の場合だけ
+         * requestRebind を呼ぶ。MascotService の起動時・開始時と、
+         * 前面ポーリングへの相乗り（5分に間引き）から呼ばれる。
+         */
+        fun ensureListenerConnection(context: Context) {
+            if (isListenerConnected) return
+            if (!isNotificationAccessGranted(context)) return
+            try {
+                NotificationListenerService.requestRebind(
+                    ComponentName(context, SpeechListener::class.java)
+                )
+                Log.d("SpeechListener", "ensureListenerConnection: requestRebind")
+            } catch (_: Exception) {
+            }
+        }
+
+        /**
+         * 通知アクセス（通知リスナー）の許可状態。MainActivity の
+         * hasNotificationAccess と同じ照合（有効リストに自パッケージ
+         * を含むか）。
+         */
+        private fun isNotificationAccessGranted(context: Context): Boolean {
+            return try {
+                val flat = Settings.Secure.getString(
+                    context.contentResolver, "enabled_notification_listeners"
+                ) ?: return false
+                flat.contains(context.packageName)
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 }

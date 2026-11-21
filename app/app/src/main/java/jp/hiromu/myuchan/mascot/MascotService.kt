@@ -594,6 +594,11 @@ class MascotService : Service() {
     private var browserTextView: TextView? = null
     private var browserTextParams: WindowManager.LayoutParams? = null
     private var browserTextAttached: Boolean = false
+    /** v3.9.15: ステータス小窓の消滅フェード中か（subtask 842）。
+     * フェード中に新しい状態表示が来たら、syncBrowserTextWindow 側で
+     * フェードを止めて不透明に戻す。世代は browserTextFadeGen で照合する。 */
+    private var browserTextFadingOut: Boolean = false
+    private var browserTextFadeGen: Int = 0
     private var browserTextWidthPx: Int = 0
     private var browserTextHeightPx: Int = 0
     /** v3.5.7: 直近の layoutAuxiliaryWindows で、ブラウザ文小窓の配置先が
@@ -679,20 +684,19 @@ class MascotService : Service() {
     private var imeEvacuated = false
     /** 避難元の下の隅。キーボードが閉じたらここへ戻る。-1 は避難中でない。 */
     private var imeEvacuationFromCorner: Int = -1
-    /** v3.9.8: 到着後モーションの巡回カウンタ（本人の設計指示
-     *  2026-11-20 22:03「移動モーションは移動終わったあと。それまでは
-     *  そのままのアニメーションで」）。バリエーションは移動中ではなく
-     *  到着後に再生し、ローテーションは実移動が完了した到着でのみ進む。 */
-    private var arrivalMotionCounter = 0
     /** v3.9.8: 進行中のスライドがIME避難／復帰かどうか（ログ・到着処理用）。 */
     private var slideImeVariant = false
     /** v3.9.8: 進行中のスライドで実際に区間アニメーションが走ったか。
-     *  到着後モーションと、移動中に保留したプール切替の消費は、実移動が
-     *  あった到着でのみ行う（無移動の内部呼び出しでは発火させない）。 */
+     *  移動中に保留したプール切替の消費は、実移動があった到着でのみ
+     *  行う（無移動の内部呼び出しでは発火させない）。
+     *  v3.9.17: 到着後モーション（到着プール）は廃止した（subtask 922）。
+     *  到着時の処理は保留プール切替の消費が基本で、IME避難・復帰の
+     *  到着だけ離しモーションを1回再生する（下記 slideStart 参照）。 */
     private var slideMoved = false
-    /** v3.9.10: スライド開始時点の論理座標。到着後モーションは、開始位置
-     *  から実際に意味のある距離を動いた到着でのみ発火させる（IME追随の
-     *  微小な補正スライドでモーションが消費・再発火しないようにする）。 */
+    /** v3.9.17: スライド開始時点の論理座標。IME避難・復帰の到着で
+     *  離しモーションを発火させるかを、開始位置からの実移動距離で
+     *  判定するために使う（IME追随の微小な補正スライドでは発火
+     *  させない。旧 v3.9.10 の到着モーション用ゲートの転用）。 */
     private var slideStartX = 0
     private var slideStartY = 0
     /** v3.9.8: スライド中に届いた素材再生終了の遅延保持（本人の補足
@@ -708,22 +712,13 @@ class MascotService : Service() {
         val animate: Boolean,
         val fadeMs: Long
     )
-    /** v3.9.11: 到着後ワンショット素材の再生中リソース（0=再生していない）。
-     *  playArrivalMotion がセットし、onAnimFinished の到着分岐か
-     *  cancelArrivalPlayback で解除する。 */
-    private var arrivalPlayingRes: Int = 0
-    /** v3.9.11: 到着後ワンショットの再生世代（非同期デコードの割り込み防止）。 */
-    private var arrivalPlayId = 0
-    /** v3.9.11: 到着後ワンショットの終了処理を一度だけ行うための記録。 */
-    private var arrivalEndHandledFor: android.graphics.drawable.Drawable? = null
-    /** v3.9.11: 次に再生する到着後素材の先行デコード済み Drawable（未使用
-     *  インスタンスを1個だけ保持する。離し素材のキャッシュと同じ方式）。 */
-    private var arrivalDrawableCache: android.graphics.drawable.Drawable? = null
-    private var arrivalCacheRes: Int = 0
-    private var arrivalDecodeInFlight = false
     private enum class SlideAxis { HORIZONTAL, VERTICAL, DIAGONAL }
     private var slideAxis: SlideAxis? = null
     private var dragAxis: SlideAxis? = null
+    /** v3.9.16 (subtask 898): ドラッグ開始からの累積移動量。dragAxis は
+     *  この累積から決める（初回デルタでの軸固定は廃止）。 */
+    private var dragTotalDx: Int = 0
+    private var dragTotalDy: Int = 0
     /** 画面座標でのIME上端。表示されていない、または取得できなければ null。 */
     private var imeTopPx: Int? = null
     private data class SafeAreas(val body: Rect, val auxiliary: Rect)
@@ -903,7 +898,11 @@ class MascotService : Service() {
     private var lastDownloadAtMs = 0L
 
     // --- v3.9.6: 吹き出しの尾（subtask 622） ---
-    private var bubbleTailView: View? = null
+    // v3.9.19: 尾は独立ビュー（ダイヤ）を廃止し、吹き出し窓の背景
+    // Drawable が角丸四角と一筆で描く（subtask 928）。
+    private var bubbleOutlineDrawable: BubbleOutlineDrawable? = null
+    /** v3.9.16: 吹き出しカード本体（尾の帯分の上マージン調整用。subtask 915）。 */
+    private var bubbleCardView: View? = null
 
     // --- v3.8: 状態エフェクト（仕様書 §57） ---
     /** v3.9.6: 状態エフェクトのグロー描画ビュー（本体窓の子。キャラの
@@ -914,6 +913,22 @@ class MascotService : Service() {
     /** エフェクトの明滅・脈動アニメーター（種別ごとに張り替える）。 */
     private var effectAnimator: ValueAnimator? = null
     private var browserCompletionPlaying = false
+
+    // --- v3.9.15: 未読メッセージの知らせ（subtask 843、2026-11-21 本人希望） ---
+    /** 未読の吹き出しメッセージの件数。吹き出しセッションが終わっても
+     *  残り、チャットを開く操作（タップで開く／対象アプリを直接開く）で
+     *  だけ 0 になる。吹き出しで読んだだけでは既読にしない（仕様は
+     *  noteUnreadMessage／clearUnreadMessages 参照）。プロセス再作成
+     *  後も Prefs に残す。 */
+    private var unreadMessageCount = 0
+    /** 未読がある間の注意引きホップの繰り返し予約。 */
+    private val unreadHopRunnable = object : Runnable {
+        override fun run() {
+            if (unreadMessageCount <= 0) return
+            playUnreadHop()
+            handler.postDelayed(this, UNREAD_HOP_INTERVAL_MS)
+        }
+    }
 
     // --- v3.8: 状態タイマーの世代と期限（仕様書 §57、処方項目6） ---
     /** 作業中状態の世代番号。更新・解除のたびに進み、古いタイマーの
@@ -975,6 +990,8 @@ class MascotService : Service() {
     private var currentForegroundPkg: String? = null
     private var lastPollEventTs = 0L
     private var firstPoll = true
+    /** v3.9.19: リスナー健全性チェックの前回実行時刻（単調時計。subtask 936）。 */
+    private var lastListenerHealthCheckElapsedMs = 0L
     private val fgPollRunnable = object : Runnable {
         override fun run() {
             pollForeground()
@@ -1020,6 +1037,10 @@ class MascotService : Service() {
         } catch (_: Exception) {
         }
         createChannels()
+        // v3.9.15: 未読件数を復元する（subtask 843）。showOverlay 内の
+        // refreshEffect が未読グローを再解決し、ホップも再開する。
+        unreadMessageCount = Prefs.unreadMessageCount(this)
+        if (unreadMessageCount > 0) armUnreadHop()
         // 状態に応じたFGS通知で即座にフォアグラウンド化する（遅らせない）
         startForegroundWithNotification()
         if (Prefs.isHidden(this)) {
@@ -1032,6 +1053,12 @@ class MascotService : Service() {
         lastPollEventTs = System.currentTimeMillis()
         firstPoll = true
         handler.post(fgPollRunnable)
+        // v3.9.19: 通知リスナーの健全性チェック（subtask 936、933 の
+        // 再調査 §3／§6.1 の是正）。アプリ更新や OS 側の切断で
+        // リスナーが無言で外れていると通知が1件も届かず、グロー
+        // 全種と吹き出しが止まる。起動時点で未接続なら再バインドを
+        // 要求する。以後の定期確認は pollForeground に相乗りする。
+        SpeechListener.ensureListenerConnection(this)
         // v3.7.0: 障害物矩形の変化で小窓を再配置する（仕様書 §53）
         ScreenObstacleRepository.setListener(obstacleListener)
         // v3.9.0: IME矩形（ユーザー補助経由のフォールバック）の変化でも
@@ -1170,6 +1197,8 @@ class MascotService : Service() {
         // v3.6.1: 半透明化の遷移も止める
         cancelTopFade()
         handler.removeCallbacks(fgPollRunnable)
+        // v3.9.15: 未読ホップの繰り返しも止める（subtask 843）
+        handler.removeCallbacks(unreadHopRunnable)
         // v3.8: 吹き出しタイマーも止める（セッション状態は removeBubbleView が畳む）
         disarmBubbleTimer()
         statusTimeout?.let { handler.removeCallbacks(it) }
@@ -1309,6 +1338,30 @@ class MascotService : Service() {
                             bubbleApprovalStartId = sp.payload
                         }
                     }
+                    SPECIAL_APPROVAL_NOTICE -> {
+                        // v3.9.15: 承認通知バナーの文面による承認待ちの開始
+                        // （subtask 895）。タグ方式と同じ集合へ合成IDで
+                        // 登録する。同じIDの再登録は集合の性質上無変化。
+                        // 解除はタグ方式と同じ経路のうち、通常メッセージ
+                        // 到着（v3.9.6(b)）とチャットを開く操作（タップ）
+                        // が効く。終了タグは合成IDでは来ない。
+                        // 表示は通知文面そのものを承認通知として吹き出し
+                        // へ出す（承認通知として印を付け、自動進行の抑制
+                        // 対象にする。未読カウントは v3.9.16（subtask 900）
+                        // から数えない。承認の専用グロー／プールを未読
+                        // グロー＋8秒ホップで邪魔しないため）。
+                        approvalRequestIds.add(sp.payload)
+                        pendingApprovalIds = approvalRequestIds.toList()
+                        refreshEffect()
+                        refreshAnimState()
+                        previewOverride = sp.displayText.ifBlank { "承認待ちが発生しました" }
+                        if (!hidden && !suppressed && sp.displayText.isNotBlank()) {
+                            bubbleText = sp.displayText
+                            bubbleInterrupt = true
+                            bubbleApprovalNotice = true
+                            bubbleApprovalStartId = sp.payload
+                        }
+                    }
                     SPECIAL_APPROVAL_END -> {
                         // 承認待ちの終了: 同じ要求IDの分だけ解除する
                         // v3.8.1: 最後の要求が終われば、その時点で有効な
@@ -1371,6 +1424,15 @@ class MascotService : Service() {
                 queuedText, bubbleCategory, bubbleInterrupt,
                 bubbleApprovalNotice, bubbleApprovalStartId
             )
+            // v3.9.15: 吹き出しへ入ったメッセージは未読として数える
+            // （subtask 843。吹き出しで読んだだけでは既読にしない）。
+            // 抑制中はそもそも bubbleText が立たないため数えない。
+            // v3.9.16: 承認（開始・通知・終了）とダウンロード完了は
+            // 未読に数えない（subtask 900）。承認の専用グロー／
+            // プールとダウンロードの配達アニメを、未読グロー＋
+            // 8秒ホップで邪魔しない・残さないため。通常のチャット
+            // メッセージ（special == null）だけを数える。
+            if (special == null) noteUnreadMessage()
         }
         when {
             isBrowser -> updateBrowserStatus(browserActionText(title, body))
@@ -1388,6 +1450,14 @@ class MascotService : Service() {
             hidden -> {
                 // 退避は絶対に解除しない。呼び戻し通知に最新内容を載せる。
                 // タグ付きの場合はタグを除いた文面を載せる。
+                // v3.9.15: 退避中に表示可能なメッセージが届いたら未読として
+                // 数える（subtask 843。呼び戻し通知のプレビューだけでは
+                // 既読にしない）。ブラウザ／ステータス通知では
+                // previewOverride が立たないため数えない。
+                // v3.9.16: 承認（開始・通知・終了）とダウンロード完了は
+                // 未読に数えない（subtask 900）。通常メッセージ
+                // （special == null）だけを数える。
+                if (previewOverride != null && special == null) noteUnreadMessage()
                 showRecallNotification(
                     if (previewOverride != null) previewText("", previewOverride)
                     else previewText(title, body)
@@ -1622,6 +1692,9 @@ class MascotService : Service() {
         browserActive -> EFFECT_BROWSER
         workingActive -> EFFECT_WORKING
         waitingResponseActive -> EFFECT_WAITING
+        // v3.9.15: 未読の知らせは最下位（subtask 843）。上位の状態が
+        // ある間はそちらが光り、解けてから未読グローが現れる。
+        unreadMessageCount > 0 -> EFFECT_UNREAD
         else -> EFFECT_NONE
     }
 
@@ -1643,6 +1716,7 @@ class MascotService : Service() {
             EFFECT_BROWSER -> 1700L
             EFFECT_WAITING -> 2200L
             EFFECT_WORKING -> 1900L
+            EFFECT_UNREAD -> 2400L
             else -> return
         }
         effectAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -1662,6 +1736,9 @@ class MascotService : Service() {
             EFFECT_APPROVAL -> 0xFFF2C94C.toInt()
             EFFECT_WAITING -> 0xFFF0A35E.toInt()
             EFFECT_BROWSER_COMPLETED -> 0xFF93DCEC.toInt()
+            // v3.9.15: 未読の知らせはみゅーちゃん色の紫（subtask 843）。
+            // 既存の青・赤・黄・オレンジ・水色と被らない色にする。
+            EFFECT_UNREAD -> 0xFFCE93D8.toInt()
             else -> {
                 view.setGlow(0, 0f, 0)
                 return
@@ -1675,6 +1752,58 @@ class MascotService : Service() {
         }
         val radiusDp = if (effectKind == EFFECT_APPROVAL || effectKind == EFFECT_BROWSER_COMPLETED) 6 else 5
         view.setGlow(color, dp(radiusDp).toFloat(), alpha)
+    }
+
+    // --- v3.9.15: 未読メッセージの知らせ（subtask 843） ---
+    /**
+     * 未読メッセージを1件数える。吹き出しへ入った通常のチャット
+     * メッセージと、退避中に届いた通常の表示可能なメッセージが
+     * 対象（呼び出しは handleSpeech 側）。
+     * 抑制中（対象アプリ前面＝アプリ内で直接読める）の到着はそもそも
+     * 数えない。v3.9.16（subtask 900）から、承認（開始・通知・終了）
+     * とダウンロード完了は未読に数えない。承認の専用グロー／プールと
+     * ダウンロードの配達アニメを、未読グロー＋8秒ホップで邪魔しない・
+     * 残さないため。グローとホップを開始する。
+     */
+    private fun noteUnreadMessage() {
+        unreadMessageCount++
+        Prefs.setUnreadMessageCount(this, unreadMessageCount)
+        refreshEffect()
+        armUnreadHop()
+    }
+
+    /**
+     * 未読をすべて既読にする。チャットを開く操作からのみ呼ぶ
+     * （openTargetApp／onForegroundChanged の対象アプリ前面化）。
+     * 吹き出しで読んだだけ・吹き出しセッションの終了では呼ばない。
+     */
+    private fun clearUnreadMessages() {
+        if (unreadMessageCount <= 0) return
+        unreadMessageCount = 0
+        Prefs.setUnreadMessageCount(this, 0)
+        handler.removeCallbacks(unreadHopRunnable)
+        refreshEffect()
+    }
+
+    /** 未読ホップの繰り返しを張り直す（重複予約しないよう一度外す）。 */
+    private fun armUnreadHop() {
+        handler.removeCallbacks(unreadHopRunnable)
+        handler.postDelayed(unreadHopRunnable, UNREAD_HOP_INTERVAL_MS)
+    }
+
+    /**
+     * 未読がある間の注意引きの跳ね。到着時の反応ホップ（playReactHop）
+     * と同じ跳ねを繰り返す。オーバーレイ非表示・抑制中・退避中・消滅
+     * フェード中・ドラッグ中・吹き出し展開中／見返し中はその回を飛ばす
+     * （Runnable 自体は未読がある間は回り続け、条件が整えば次の回で
+     * 跳ねが復帰する）。グロー側は refreshEffect の再解決で追随する。
+     */
+    private fun playUnreadHop() {
+        if (!isOverlayShown || suppressed || Prefs.isHidden(this)) return
+        if (overlayFadingOut) return
+        if (dragPhase != DragPhase.NONE) return
+        if (bubbleExpanded || bubbleBrowsing) return
+        playReactHop()
     }
 
     /**
@@ -1884,12 +2013,16 @@ class MascotService : Service() {
         cancelReactHop()
         if (wasCompleting) refreshEffect()
         stopBreathing()
-        // 吹き出し・パネルは従来どおり即時に片付ける（フェード対象は本体だけ）。
-        // v2.6.2: 吹き出しは別窓のため、畳んでも本体窓の枠は変わらない。
+        // v3.9.15: 吹き出し・ステータス小窓も本体と一緒にフェードアウトさせる
+        // （subtask 842。従来はここで即時除去していたが、吹き出しと小窓は
+        // 本体とは別窓のため、本体だけフェードして小窓類がパッと消える
+        // 見え方になっていた）。本体のフェード時間（FADE_OUT_MS = 160ms）に
+        // 合わせて消すため、単独の消滅時（400ms）より短い時間を渡す。
+        // 吹き出しが無い場合はセッション状態だけ畳む。
         // 判定ビューは消えゆく本体へのタッチを受けないよう無効化する
         // （ビュー自体はコンテナの子として残る）。
-        removeBubbleView()
-        removeBrowserTextWindow()
+        if (bubbleView != null) hideSpeechBubble(FADE_OUT_MS) else removeBubbleView()
+        hideBrowserTextWindowAnimated(FADE_OUT_MS)
         touchView?.isEnabled = false
         view.animate().cancel()
         // 開始値は animator 起動前に設定する
@@ -1934,6 +2067,25 @@ class MascotService : Service() {
         // 中間値で残らないよう現在の状態で表示を張り直す（幽霊化対策。
         // v2.5.1 の pinMascotLayerStates の後継処理）。復帰時はフェードしない。
         pinCurrentAnimLayer()
+        // v3.9.15: 消滅フェード中に復帰が来たら、吹き出し・ステータス小窓の
+        // フェードも止めて不透明に戻す（subtask 842）。吹き出し側は
+        // syncBubbleView が世代を進めて止めるが、アニメーター自体はここで
+        // 同期的に止める（投稿された同期が走る前にフェードが完了して
+        // 除去されるのを防ぐため）。ステータス小窓はこの後の
+        // syncBrowserTextWindow が表示／非表示を決め直す。
+        if (bubbleFadingOut) {
+            speechGeneration++
+            bubbleFadingOut = false
+            bubbleView?.animate()?.cancel()
+            bubbleView?.alpha = 1f
+            syncBubbleView()
+        }
+        if (browserTextFadingOut) {
+            browserTextFadeGen++
+            browserTextFadingOut = false
+            browserTextView?.animate()?.cancel()
+            browserTextView?.alpha = 1f
+        }
         syncBrowserTextWindow()
         // v3.6.4: 即時同期は残しつつ、レイアウト確定後にも再配置する
         // （復帰直後は座標・寸法・インセットがまだ最終値でない可能性があるため）
@@ -2229,6 +2381,19 @@ class MascotService : Service() {
      * 使用状況アクセスが未許可の間は一切干渉しない。
      */
     private fun pollForeground() {
+        // v3.9.19: 通知リスナーの健全性チェック（subtask 936）。
+        // 前面ポーリングに相乗りし、実行は
+        // LISTENER_HEALTH_CHECK_INTERVAL_MS（5分）に間引く。
+        // 使用状況アクセスの有無に依らず確認するため、早期 return
+        // より前に置く。未接続のまま放置されると通知が届かず
+        // グロー全種が止まる（933 の再調査 §3）。
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (nowElapsed - lastListenerHealthCheckElapsedMs >=
+            LISTENER_HEALTH_CHECK_INTERVAL_MS
+        ) {
+            lastListenerHealthCheckElapsedMs = nowElapsed
+            SpeechListener.ensureListenerConnection(this)
+        }
         // v3.8: 状態タイマーの期限照合（§57）。イベントが来なくても、
         // 前面ポーリングのたびに単調時計の期限を確認し、過ぎていれば
         // 解除する（120秒タイマーの「期限そのもの」での満了保証）。
@@ -2263,6 +2428,9 @@ class MascotService : Service() {
         val target = Prefs.targetPackage(this)
         if (target != null && fgPkg == target && fgPkg != packageName) {
             suppressOverlay()
+            // v3.9.15: 対象アプリを直接開いて読んだ場合も既読にする
+            // （subtask 843。タップ経路以外でチャットを開いた場合）。
+            clearUnreadMessages()
         } else {
             unsuppressOverlay()
         }
@@ -2663,8 +2831,6 @@ class MascotService : Service() {
             setupAnimatedDrawable(firstDrawable)
             crossfadeToDrawable(firstDrawable, firstRes, animate = false)
         }
-        // v3.9.11: 最初の到着に備えて到着後素材を先行デコードする
-        prefetchNextArrivalDrawable()
         // v3.8: 状態エフェクトも現在の状態へ同期する（§57）
         refreshEffect()
         syncBrowserTextWindow()
@@ -3216,13 +3382,9 @@ class MascotService : Service() {
             val topCorner = cornerOf(cornerIsLeft(currentCorner()), true)
             val cp = cornerPoint(topCorner)
             if (cp.first != logicalX || cp.second != logicalY) {
-                // v3.9.10: 追随の補正スライドでは、避難到着直後のモーションを
-                // 畳まない・再発火させない（preserveArrivalMotion＋移動距離
-                // の下限で担保する）
                 slideToCorner(
                     topCorner, horizontalFirst = false,
-                    temporary = true, useImeEvacVariant = true,
-                    preserveArrivalMotion = true
+                    temporary = true, useImeEvacVariant = true
                 )
             } else {
                 layoutAuxiliaryWindows("ime-$reason-evacuated")
@@ -3251,12 +3413,7 @@ class MascotService : Service() {
             if (cornerIsTop(corner) || cp.first != logicalX) {
                 moveOverlayTo(cp.first, cp.second)
             } else {
-                // v3.9.10: 安全領域の変化に伴う補正スライドでも、到着直後の
-                // モーションを畳まない（復帰到着のモーション保護）
-                slideToCorner(
-                    corner, horizontalFirst = false,
-                    preserveArrivalMotion = true
-                )
+                slideToCorner(corner, horizontalFirst = false)
             }
             return
         }
@@ -3401,6 +3558,35 @@ class MascotService : Service() {
         val cornerForLayout = currentCorner()
         val cornerLeft = cornerIsLeft(cornerForLayout)
         val cornerTop = cornerIsTop(cornerForLayout)
+        // v3.9.19: 尾の狙い先と吹き出しの端揃えの基準（subtask 928）。
+        // プール和集合（visual）は素材ごとの張り出し（しっぽ・耳・
+        // 前足）に引っ張られ、その中心はマスコットの見た目の中心
+        // から最大で約9dpずれる（実測：承認プール−9.1dp／待機
+        // プール+4.7dp／ブラウザプール+3.6dp。qc_bubble_tail2.md）。
+        // 見た目の中心と端は、全素材で共有される基準ポーズ
+        // （フレーム0）から取る。配置の非交差判定には従来どおり
+        // 和集合（visualRect）を使う。
+        // canvasRect はキャンバス全体の画面上の矩形で、その中心が
+        // 基準ポーズのアルファ重心（実測でキャンバス中心と一致）と
+        // 重なるため、尾の狙い先は canvasRect の中心とする。
+        val canvasRect = artworkBoundsInFrame(CANVAS_FULL_BOUNDS)
+        canvasRect.offset(
+            mascotScreenX() + artworkOffsetX,
+            mascotScreenY() + artworkOffsetY
+        )
+        if (bodyBounds != null) {
+            canvasRect.offset(
+                (bodyBounds.left - mascotScreenX()).toFloat(),
+                (bodyBounds.top - mascotScreenY()).toFloat()
+            )
+        }
+        val tailAnchorCenterX = canvasRect.centerX()
+        // 吹き出しを揃えるマスコット側の端（基準ポーズの見た目の端）
+        val basePoseEdgeX = if (cornerLeft) {
+            canvasRect.left + BASE_POSE_LEFT_NORM * canvasRect.width()
+        } else {
+            canvasRect.left + BASE_POSE_RIGHT_NORM * canvasRect.width()
+        }
         // ログ・出現アニメーション互換: 吹き出しが右寄せか
         val bubbleOnRight = !cornerLeft
         bubbleHAlign = if (cornerLeft) BubbleHAlign.LEFT else BubbleHAlign.RIGHT
@@ -3480,9 +3666,22 @@ class MascotService : Service() {
                         val w = fullSize.first
                         val h = minOf(fullSize.second, availH)
                         if (w > 0 && h >= measureBubbleWithLines(capW, 1).second) {
-                            // v3.9.9: 横は安全領域の端ではなく、端寄せ
-                            // した限界へ揃える（subtask 773追加指示）
-                            val x = if (cornerLeft) bubbleLeftLimit else bubbleRightLimit - w
+                            // v3.9.19: 横は画面端ではなく、マスコット
+                            // （基準ポーズ）のマスコット側の端へ揃える
+                            // （subtask 928、本人案）。揃えた位置が吹き
+                            // 出しの許容範囲（withinBubbleBounds の左右
+                            // 限界）へ収まらない場合だけ、収まる位置まで
+                            // 画面端側へ戻す（従来の端寄せはその場合の
+                            // 安全網として残る）
+                            val alignedX = if (cornerLeft) {
+                                Math.round(basePoseEdgeX)
+                            } else {
+                                Math.round(basePoseEdgeX) - w
+                            }
+                            val x = alignedX.coerceIn(
+                                bubbleLeftLimit,
+                                (bubbleRightLimit - w).coerceAtLeast(bubbleLeftLimit)
+                            )
                             val y = if (cornerTop) {
                                 rowOuterEdge + gap
                             } else {
@@ -3504,9 +3703,18 @@ class MascotService : Service() {
                         for (lines in BUBBLE_MAX_LINES downTo 1) {
                             val (w, h) = measureBubbleWithLines(capW, lines)
                             if (w <= 0 || h <= 0 || h > availH) continue
-                            // v3.9.9: 横は端寄せした限界へ揃える
-                            // （subtask 773追加指示）
-                            val x = if (cornerLeft) bubbleLeftLimit else bubbleRightLimit - w
+                            // v3.9.19: 横はマスコット（基準ポーズ）の
+                            // マスコット側の端へ揃える（subtask 928、
+                            // 本人案。展開時と同じ規則）
+                            val alignedX = if (cornerLeft) {
+                                Math.round(basePoseEdgeX)
+                            } else {
+                                Math.round(basePoseEdgeX) - w
+                            }
+                            val x = alignedX.coerceIn(
+                                bubbleLeftLimit,
+                                (bubbleRightLimit - w).coerceAtLeast(bubbleLeftLimit)
+                            )
                             val y = if (cornerTop) {
                                 rowOuterEdge + gap
                             } else {
@@ -3585,20 +3793,36 @@ class MascotService : Service() {
             val b = chosenBubble
             if (b != null) {
                 bubbleHeldByLayout = false
-                bubbleWidthPx = b.width()
-                bubbleHeightPx = b.height()
                 bubbleLines = chosenBubbleLines
                 bubblePlacement = if (b.centerY().toFloat() <= visual.centerY()) {
                     BubblePlacement.ABOVE
                 } else {
                     BubblePlacement.BELOW
                 }
+                // v3.9.16: 尾の帯を窓へ足す（subtask 915）。尾はカード
+                // から 7dp だけ出す設計のため、窓はカードより
+                // 尾側へ 7dp だけ高くする。ABOVE（吹き出しが本体の上）では
+                // 下端を、BELOW（吹き出しが本体の下）では上端を伸ばす。
+                // 伸ばすのは検証（安全領域・本体との非交差）の後なので、
+                // 判定自体はカード矩形のまま行われる。尾の先端は本体方向へ
+                // 7dp 出て、6dp の間隔を 1dp だけ越えて本体の描画矩形の
+                // 余白（4dp）に触れる（不透明ピクセルには届かない）。
+                // 窓の寸法（bubbleWidthPx / bubbleHeightPx）は伸ばした
+                // 後の窓全体の寸法にする。
+                val tailHalf = dp(BUBBLE_TAIL_HALF_DP)
+                if (bubblePlacement == BubblePlacement.ABOVE) {
+                    b.bottom += tailHalf
+                } else {
+                    b.top -= tailHalf
+                }
+                bubbleWidthPx = b.width()
+                bubbleHeightPx = b.height()
                 if (full && chosenBubbleCapW > 0) {
                     // 本文の maxLines を確定行数へ揃える（窓寸法と実レイアウト
                     // がずれないように、確定した幅キャップ・行数で測り直す）
                     measureBubbleWithLines(chosenBubbleCapW, chosenBubbleLines)
                 }
-                if (full) positionBubbleTail(b, visualRect)
+                if (full) positionBubbleTail(b, tailAnchorCenterX)
                 bubbleParams?.let { p ->
                     p.width = b.width()
                     p.height = b.height()
@@ -3664,7 +3888,10 @@ class MascotService : Service() {
                 }
             } else {
                 bubbleHeldByLayout = true
-                bubbleTailView?.visibility = View.GONE
+                // v3.9.15: 配置保留のデタッチは「消滅」ではないためフェード
+                // しない（subtask 842）。ドラッグ・移動中に毎フレーム呼ばれる
+                // 経路で、フェードを掛けると古い位置に残像が残り、付け直し側
+                // （alpha=1f へ戻す処理）とも競合するため即時デタッチのまま。
                 if (bubbleAttached) {
                     try {
                         windowManager?.removeView(bubbleView)
@@ -3715,6 +3942,8 @@ class MascotService : Service() {
                 }
             } else {
                 browserHeldByLayout = true
+                // v3.9.15: 配置保留のデタッチは「消滅」ではないためフェード
+                // しない（subtask 842。吹き出し側と同じ理由で即時デタッチのまま）。
                 if (browserTextAttached) {
                     try {
                         windowManager?.removeView(browserTextView)
@@ -4002,13 +4231,6 @@ class MascotService : Service() {
                 pendingPoolKey = key
                 pendingPool = pool
             }
-            // v3.9.11: 到着後ワンショット再生中も状態切替は保留する
-            // （離しワンショット＝RELEASE と同じ扱い。ワンショット終了時に
-            // onAnimFinished の到着分岐が再解決して切り替える）
-            arrivalPlayingRes != 0 -> {
-                pendingPoolKey = key
-                pendingPool = pool
-            }
             key == animPoolKey -> {
                 pendingPoolKey = null
                 pendingPool = emptyList()
@@ -4224,13 +4446,21 @@ class MascotService : Service() {
         // v3.5: ドラッグ専用素材は元の24fps尺のまま（ピンポン化していない）
         R.drawable.anim_drag_grab -> 542L
         R.drawable.anim_drag_move -> 2_708L
-        R.drawable.anim_drag_release -> 2_791L  // v3.5.2: 冒頭58フレームをカットし67フレーム化
-        // v3.9.11: 到着後ワンショット素材（逆再生方式）
-        // v3.9.13: 速度正規化で 39フレーム×55ms に作り替え（実効速度を
-        // 通常アニメの約7倍→約2.7倍へ。素材側の変更のみで再生側は不変）
-        R.drawable.anim_arrival_ear, R.drawable.anim_arrival_look,
-        R.drawable.anim_arrival_paw, R.drawable.anim_arrival_tail,
-        R.drawable.anim_arrival_sniff -> 2_145L
+        // リリース素材は v3.9.16 版（v3.5.2 の67フレームカット版、
+        // 2,791ms）。v3.9.17 で種素材の全125フレーム逆再生構成
+        // （5,208ms、subtask 922）へ作り替えたが、本人の実機指摘
+        // （逆再生になっていない・大きさが変わった）により
+        // v3.9.16 版へ復元した（2026-11-22、subtask 930）。
+        R.drawable.anim_drag_release -> 2_791L
+        // v3.9.17: 旧・到着後ワンショット素材5本は、到着再生の廃止に伴い
+        // アイドルプールの短尺バリエーションへ振り分けた（subtask 922）。
+        // 由来と作り方は v3.9.16 の等速化（subtask 901）のまま:
+        // 耳・見回し・くんくんは種素材のフレーム0〜11を step1・83ms で
+        // 逆再生方式に組み直し（25フレーム×83ms = 2,075ms）。
+        // しっぽ・前足は subtask 851 の試作2案（24fps相当・総尺2,083ms）
+        R.drawable.anim_idle_earalt2, R.drawable.anim_idle_look2,
+        R.drawable.anim_idle_sniff2 -> 2_075L
+        R.drawable.anim_idle_paw2, R.drawable.anim_idle_tailsway2 -> 2_083L
         // v3.5: ブラウザ待機 r2 は末尾カット版のため尺が短い
         R.drawable.anim_browser_wait2 -> 19_422L
         R.drawable.anim_idle_eartilt, R.drawable.anim_idle_yawn,
@@ -4320,20 +4550,6 @@ class MascotService : Service() {
         }
         // v3.5.1: この素材の1周は終わった。最終フレーム保持の対象として記録
         finishedDrawable = drawable
-        // v3.9.11: 到着後ワンショットが終わったら、終了時点の状態フラグで
-        // 再解決したプールへ復帰する（最終フレーム＝共通フレーム0のため、
-        // クロスフェード先の先頭ポーズとの段差は無い）
-        if (arrivalPlayingRes != 0 && currentAssetRes == arrivalPlayingRes) {
-            if (arrivalEndHandledFor === drawable) return
-            arrivalEndHandledFor = drawable
-            arrivalPlayingRes = 0
-            pendingPoolKey = null
-            pendingPool = emptyList()
-            val (key, pool) = resolveAnimPool()
-            switchAnimPool(key, pool)
-            prefetchNextArrivalDrawable()
-            return
-        }
         // 1. 「終わり」素材が終わったら、ドラッグ前の状態
         // （終了時点のフラグで再解決したプール）へ復帰する
         if (dragPhase == DragPhase.RELEASE) {
@@ -4685,9 +4901,19 @@ class MascotService : Service() {
             rootView != null && isOverlayShown &&
             !suppressed && !Prefs.isHidden(this) && displayText.isNotBlank()
         if (!shouldShow) {
-            removeBrowserTextWindow()
+            // v3.9.15: 小窓が消える時は即時除去ではなくフェードアウトする
+            // （subtask 842）。フェード中に再表示が来たら、表示パス側で
+            // 世代を進めてフェードを止める。
+            hideBrowserTextWindowAnimated()
             return
         }
+        // v3.9.15: 消滅フェード中に新しい状態表示が来たら、古い小窓の
+        // フェードを止めて不透明に戻す（subtask 842。フェードの除去予約は
+        // 世代不一致で無効化される）。
+        browserTextFadeGen++
+        browserTextFadingOut = false
+        browserTextView?.animate()?.cancel()
+        browserTextView?.alpha = 1f
         ensureBrowserTextView()
         val view = browserTextView ?: return
         if (view.text.toString() != displayText) {
@@ -4758,8 +4984,13 @@ class MascotService : Service() {
         browserTextHeightPx = view.measuredHeight
     }
 
-    /** アクション文の小窓を取り外し、状態をリセットする。 */
+    /** アクション文の小窓を取り外し、状態をリセットする。
+     * v3.9.15: 消滅フェードの世代もここで進める（subtask 842）。
+     * フェードの終了コールバック／保険の遅延除去は世代不一致で無効化
+     * されるため、即時除去の後に古い予約が小窓を触ることはない。 */
     private fun removeBrowserTextWindow() {
+        browserTextFadeGen++
+        browserTextFadingOut = false
         browserTextView?.let {
             if (browserTextAttached) {
                 try {
@@ -4778,6 +5009,49 @@ class MascotService : Service() {
         browserHeldByLayout = false
         // v3.6.1: ステータス小窓が消えたら半透明化の条件が変わる
         updateTopFade()
+    }
+
+    /**
+     * v3.9.15: ステータス小窓をフェードアウトしてから取り外す（subtask 842）。
+     * ブラウザ状態の終了・完了文の消去・抑制・非表示で小窓が消える時の
+     * 共通入口。表示時間の概念はないため、消える判定の直後から
+     * STATUS_FADE_OUT_MS（400ms）で透明度を下げ、終わってから除去する。
+     * 吹き出しの hideSpeechBubble と同じ世代ガード方式: フェード中に
+     * 新しい状態表示が来たら syncBrowserTextWindow 側が世代を進めるため、
+     * 終了コールバックと保険の遅延除去はどちらも無効化され、小窓は
+     * 消されず不透明に戻る。終了コールバックが飛ばない環境向けに、
+     * 遅延除去の保険も同じ世代で予約する（出現トランジションの
+     * フォールバックと同じ考え方）。
+     * まだ画面に出ていない・ビュー自体が無い場合は即時除去と同じ扱い。
+     */
+    private fun hideBrowserTextWindowAnimated(durationMs: Long = STATUS_FADE_OUT_MS) {
+        val view = browserTextView ?: run {
+            removeBrowserTextWindow()
+            return
+        }
+        if (!browserTextAttached) {
+            removeBrowserTextWindow()
+            return
+        }
+        browserTextFadingOut = true
+        val gen = ++browserTextFadeGen
+        view.animate().cancel()
+        view.animate()
+            .alpha(0f)
+            .setDuration(durationMs)
+            .withEndAction {
+                // フェード中に新しい状態表示へ差し替わっていたら（世代が
+                // 進んでいたら）消さない
+                if (gen == browserTextFadeGen && browserTextView === view) {
+                    removeBrowserTextWindow()
+                }
+            }
+            .start()
+        handler.postDelayed({
+            if (gen == browserTextFadeGen && browserTextView === view) {
+                removeBrowserTextWindow()
+            }
+        }, durationMs + 150L)
     }
 
     // ---------- v2.6: 判定ビュー（表示窓の中の子ビュー） ----------
@@ -4981,16 +5255,18 @@ class MascotService : Service() {
 
     private fun dragOverlayBy(dx: Int, dy: Int) {
         if (overlayParams == null || !positionInitialized) return
-        val axis = dragAxis ?: slideAxisFor(dx.toFloat(), dy.toFloat())
-        dragAxis = axis
+        // v3.9.16 (subtask 898): 両軸フリー。初回デルタで軸を固定して他軸を
+        // 無視する仕様は廃止し、dx・dy とも常に追随する。dragAxis は離し後の
+        // スライド方向のヒントとして、累積移動から決めるだけにする。
+        dragTotalDx += dx
+        dragTotalDy += dy
+        if (dragTotalDx != 0 || dragTotalDy != 0) {
+            dragAxis = slideAxisFor(dragTotalDx.toFloat(), dragTotalDy.toFloat())
+        }
         val topLeft = cornerPoint(Prefs.CORNER_TOP_LEFT)
         val bottomRight = cornerPoint(Prefs.CORNER_BOTTOM_RIGHT)
-        if (axis != SlideAxis.VERTICAL) {
-            logicalX = (logicalX + dx).coerceIn(topLeft.first, bottomRight.first)
-        }
-        if (axis != SlideAxis.HORIZONTAL) {
-            logicalY = (logicalY + dy).coerceIn(topLeft.second, bottomRight.second)
-        }
+        logicalX = (logicalX + dx).coerceIn(topLeft.first, bottomRight.first)
+        logicalY = (logicalY + dy).coerceIn(topLeft.second, bottomRight.second)
         clampOverlayPosition()
     }
 
@@ -5109,15 +5385,23 @@ class MascotService : Service() {
                 frame
             }
             inward = inward || cornerIsTop(currentCorner()) || cornerIsTop(slideFinalCorner)
-            if (inward || browserCompletion) {
-                // 上端では下へ沈んで戻る。完了の小さな跳ねも、どの隅でも窓内に収める。
-                val height = overlayHeightPx().toFloat()
-                val dip = minOf(rise, height * 0.16f)
-                wrap.scaleY = 1f - dip / height
-                wrap.translationY = if (inward) dip / 2f else -dip / 2f
-            } else {
-                wrap.translationY = -rise
-            }
+            // 跳ねは全隅で dip 変形（潰れ＋平行移動）にする（subtask 926）。
+            // 旧実装は下隅だけ wrap を素の平行移動（translationY = -rise）で
+            // 跳ねさせていたが、本体窓は v2.6.2 から表示枠のみで上余白が
+            // 0（extraTopPx = 0）のため、素材の上側の透明余白だけが頼り
+            // だった。その余白は実測（VISUAL_BOUNDS）で枠高の 1.8〜2.8%
+            // （既定サイズ 180dp で約 3.2〜5.1dp）しかなく、跳躍量 14dp が
+            // 頂点で約 9〜11dp 窓の上辺を越えて耳が切れていた（実機報告）。
+            // dip 変形は中心基点の scaleY 縮小で素材上端を dip/2 下げ、
+            // 符号付きの平行移動 dip/2 と打ち消し合うため、素材上端は
+            // 常に余白×(1 - dip/枠高) だけ窓内に残り、どの素材・どの
+            // サイズでも切れない。足の浮き上がりは dip 本体（= rise、
+            // 上限は枠高の 16%）で従来どおり確保できる。上隅では下へ
+            // 沈んで戻り、完了の小さな跳ねもどの隅でも窓内に収まる。
+            val height = overlayHeightPx().toFloat()
+            val dip = minOf(rise, height * 0.16f)
+            wrap.scaleY = 1f - dip / height
+            wrap.translationY = if (inward) dip / 2f else -dip / 2f
         }
         hop.addListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
@@ -5202,8 +5486,11 @@ class MascotService : Service() {
         updateTopFade()
         // v3.5.9: 前回ドラッグのリリース速度が残っていたら捨てる（防御）
         lastDragVelocityValid = false
-        // 移動中に掴み直したら、辺／対角の方向を引き継ぐ。
-        dragAxis = slideAxis
+        // v3.9.16 (subtask 898): 前回スライドの軸の引き継ぎは廃止。
+        // dragAxis はこのドラッグの累積移動から決め直す。
+        dragAxis = null
+        dragTotalDx = 0
+        dragTotalDy = 0
         cancelCornerSlide()
         layoutAuxiliaryWindows("drag-start")
         dragSwayPhaseRad = 0f
@@ -5212,8 +5499,6 @@ class MascotService : Service() {
         // v3.5.2: 離した瞬間の切替にデコード待ちを挟まないよう、離し素材を
         // ドラッグ開始の時点で先行デコードしておく
         prefetchReleaseDrawable()
-        // v3.9.11: 離し後のスライド到着に備えて到着後素材も先行デコードする
-        prefetchNextArrivalDrawable()
         startDragTiltLoop()
     }
 
@@ -5323,9 +5608,8 @@ class MascotService : Service() {
         )
         if (speed < minSpeedPx) return false
         val axis = slideAxisFor(vxPxPerSec, vyPxPerSec)
-        if (axis != SlideAxis.DIAGONAL && dragAxis != null &&
-            dragAxis != SlideAxis.DIAGONAL && dragAxis != axis
-        ) return false
+        // v3.9.16 (subtask 898): ドラッグ中の軸との不一致による棄却は廃止。
+        // 離した瞬間の速度ベクトルだけで判定する（斜めフリックも角へ飛ぶ）。
         val nearest = nearestTravelCorner()
         val target = when (axis) {
             SlideAxis.HORIZONTAL -> cornerOf(vxPxPerSec < 0f, cornerIsTop(nearest))
@@ -5354,9 +5638,18 @@ class MascotService : Service() {
     //   よるプール切替は refreshAnimState で保留し、到着後に流す）。
     // - スライド自体は素直な滑りだけ（直線＋減速、軌跡の膨らみなし）。
     //   時間は v3.9.6 の体感（180〜340ms）寄りに戻す。
-    // - 個性のあるモーション（跳ね・潰れ・傾き等）は到着後に再生する
-    //   （playArrivalMotion）。素材には触らない変形のみで表現する。
+    // - 個性のあるモーション（跳ね・潰れ・傾き等）は到着後に再生する。
+    //   素材には触らない変形のみで表現する。
+    //   （v3.9.17: この到着後モーションは下記のとおり廃止済み）
     // - IME避難／復帰も同じ扱い（素直に滑って、到着後にモーション）。
+    // v3.9.17: 到着後モーションは廃止した（本人の指示 2026-11-22、
+    // subtask 922。本人の言う「着地モーション」は到着プールではなく
+    // 離し素材 anim_drag_release のことだった）。スライド完了後は
+    // 原則モーションを挟まず、保留したプール切替を流して元の状態
+    // プールへ速やかに復帰する。例外として、IME避難・復帰の到着では
+    // 本人の追加指示で離しモーションを1回再生する（finishSlideToCorner
+    // 参照）。旧・到着素材5本はアイドルプールの短尺バリエーションへ
+    // 振り分けた。
     /**
      * v3.9.8: 区間の移動距離から、その区間の時間を決める。スライド自体は
      * 全パターン共通の「素直な滑り」（直線＋減速）で、時間は v3.9.6 の
@@ -5368,112 +5661,6 @@ class MascotService : Service() {
         val density = resources.displayMetrics.density.coerceAtLeast(0.1f)
         val distanceDp = distancePx / density
         return (180f + distanceDp * 0.30f).coerceIn(180f, 340f).toLong()
-    }
-
-    /** 到着後モーションのパターン名（診断ログ用）。 */
-    private fun arrivalMotionName(index: Int): String = when (index) {
-        0 -> "ear"
-        1 -> "look"
-        2 -> "paw"
-        3 -> "tail"
-        else -> "sniff"
-    }
-
-    /**
-     * v3.9.11: 到着後モーションをフレーム素材のワンショットで再生する
-     * （本人の指示 2026-11-21「逆再生方式で作り直して」）。
-     * v3.9.8〜v3.9.10 のコード変形（ValueAnimator で scale／translation／
-     * rotation をかける方式）は廃止した。素材はオフラインで組み立てた
-     * 専用 WebP（anim_arrival_*）で、構成は従来のドラッグ素材と同じ
-     * 逆再生方式:
-     * - フレーム0 は全バリエーション共通のデフォポーズ
-     *   （anim_idle_main のフレーム0）
-     * - 既存アイドル素材から一方向の動きをサンプリングし、その逆再生で
-     *   フレーム0 へ戻る。最終フレームはフレーム0 と同一画像のため、
-     *   再生後に元の状態アニメへ戻っても段差ゼロでシームレス
-     * 再生の配線は離しワンショット（playReleaseFromStart）を範にした:
-     * プールキーを POOL_KEY_ARRIVAL へ切り替え、先行デコード済みの
-     * 未使用インスタンスがあれば即クロスフェードし、無ければ背景
-     * デコード完了後に世代と再生状態を確認して反映する。終了処理は
-     * onAnimFinished の到着分岐が一度だけ行い、元の状態プールへ戻す。
-     * 変形（scale／rotation／translation）は一切触らないため、変形の
-     * 残留は起こらない。到着した隅は素材の見た目に影響しない（素材は
-     * 隅に依存しないポーズ変化のみ）ため、引数はログ用にだけ使う。
-     */
-    private fun playArrivalMotion(index: Int, arrivalCorner: Int) {
-        if (!isOverlayShown || rootView == null) return
-        if (dragPhase != DragPhase.NONE || browserCompletionPlaying) return
-        val res = ARRIVAL_POOL[index % ARRIVAL_POOL.size]
-        Log.d(
-            "ArrivalMotion",
-            "pattern=${arrivalMotionName(index)} corner=$arrivalCorner res=$res"
-        )
-        animGen++
-        animPoolKey = POOL_KEY_ARRIVAL
-        animPool = listOf(res)
-        arrivalPlayingRes = res
-        arrivalPlayId++
-        arrivalEndHandledFor = null
-        releasePendingDrawable()
-        layoutGestureView()
-        if (animWrap != null) startBreathing()
-        val cached = if (arrivalCacheRes == res) arrivalDrawableCache else null
-        if (arrivalCacheRes == res) {
-            arrivalDrawableCache = null
-            arrivalCacheRes = 0
-        }
-        if (cached != null) {
-            finishedDrawable = null
-            crossfadeToDrawable(cached, res, true, RELEASE_FADE_MS)
-            return
-        }
-        val myPlayId = arrivalPlayId
-        val myGen = animGen
-        requestDecode(res) { drawable ->
-            if (arrivalPlayId != myPlayId || animGen != myGen ||
-                arrivalPlayingRes != res
-            ) {
-                (drawable as? AnimatedImageDrawable)?.stop()
-                return@requestDecode
-            }
-            finishedDrawable = null
-            crossfadeToDrawable(drawable, res, true, RELEASE_FADE_MS)
-        }
-    }
-
-    /** v3.9.11: 次に再生する到着後素材を先行デコードする（ローテーションの
-     *  次番を1個だけ保持し、到着時の切替にデコード待ちを挟まない）。 */
-    private fun prefetchNextArrivalDrawable() {
-        if (!assetsAnimated || rootView == null) return
-        val res = ARRIVAL_POOL[arrivalMotionCounter % ARRIVAL_POOL.size]
-        if (arrivalCacheRes == res && arrivalDrawableCache != null) return
-        if (arrivalDecodeInFlight) return
-        arrivalDecodeInFlight = true
-        requestDecode(res) { drawable ->
-            arrivalDecodeInFlight = false
-            if (arrivalCacheRes == res && arrivalDrawableCache != null) {
-                (drawable as? AnimatedImageDrawable)?.stop()
-                return@requestDecode
-            }
-            // 保持中の別素材キャッシュがあれば差し替える（保持は最大1個）
-            (arrivalDrawableCache as? AnimatedImageDrawable)?.stop()
-            arrivalDrawableCache = drawable
-            arrivalCacheRes = res
-        }
-    }
-
-    /** v3.9.11: 再生中の到着後ワンショットを取り消す（新しい移動・掴み直し用）。
-     *  到着プール表示中なら、終了時と同じく再解決した状態プールへ戻す。
-     *  変形方式ではないため、変形リセットは不要。 */
-    private fun cancelArrivalPlayback() {
-        if (arrivalPlayingRes == 0) return
-        arrivalPlayId++
-        arrivalPlayingRes = 0
-        arrivalEndHandledFor = null
-        if (animPoolKey == POOL_KEY_ARRIVAL && rootView != null) {
-            val (key, pool) = resolveAnimPool()
-            switchAnimPool(key, pool)
-        }
     }
 
     /**
@@ -5489,10 +5676,9 @@ class MascotService : Service() {
         horizontalFirst: Boolean = slideAxis != SlideAxis.VERTICAL,
         directDiagonal: Boolean = false,
         temporary: Boolean = false,
-        useImeEvacVariant: Boolean = false,
-        preserveArrivalMotion: Boolean = false
+        useImeEvacVariant: Boolean = false
     ) {
-        cancelCornerSlide(preserveArrivalMotion)
+        cancelCornerSlide()
         slideStartX = logicalX
         slideStartY = logicalY
         slideFinalCorner = targetCorner
@@ -5500,8 +5686,8 @@ class MascotService : Service() {
         slideImeVariant = useImeEvacVariant
         val targetPoint = cornerPoint(targetCorner)
         // 実移動が無い呼び出し（既に目標の隅にいる復帰・吸着など）では
-        // 到着後モーションも保留プールの消費も行わない（finishSlideToCorner
-        // 側の slideMoved 判定で担保する）。
+        // 保留プールの消費も行わない（finishSlideToCorner 側の
+        // slideMoved 判定で担保する）。
         if (targetPoint.first == logicalX && targetPoint.second == logicalY) {
             Log.d(
                 "SlideMotion",
@@ -5513,8 +5699,8 @@ class MascotService : Service() {
             return
         }
         // v3.9.8: スライド自体は素直な滑りのみ。バリエーションは移動中に
-        // 出さず、到着後に playArrivalMotion で再生する（設計転換の経緯は
-        // 上の見出しコメント参照）。
+        // 出さない（設計転換の経緯は上の見出しコメント参照）。
+        // v3.9.17: 到着後モーションも廃止し、到着後は状態プールへ復帰する。
         Log.d(
             "SlideMotion",
             "start target=$targetCorner" +
@@ -5573,7 +5759,7 @@ class MascotService : Service() {
             if (cornerSlideAnimator !== anim) return@addUpdateListener
             val f = anim.animatedValue as Float
             // 対角の区間は同じ進捗で両軸を補間する。v3.9.8: 軌跡の
-            // 膨らみは入れない（個性は到着後モーションで出す）。
+            // 膨らみは入れない（v3.9.17で到着後モーションも廃止済み）。
             logicalX = (startX + (next.first - startX) * f).roundToInt()
             logicalY = (startY + (next.second - startY) * f).roundToInt()
             clampOverlayPosition()
@@ -5635,42 +5821,73 @@ class MascotService : Service() {
         }
         val df = deferredFinishedDrawable
         deferredFinishedDrawable = null
+        // v3.9.19 (subtask 931): スライド中に終わったのが離しモーション
+        // そのものだったかを、遅延終了の適用前に記録しておく。遅延終了は
+        // onAnimFinished の RELEASE 分岐で状態プールへ復帰させるが、
+        // その直後に IME 到着のリリース再生が走ると、同一インスタンスを
+        // 先頭から再生し直す case 3 になってリリースが二度流れたように
+        // 見える（実機報告「キーボードでリリースするとリリースもその後も
+        // 速度が速くなってる」の主因。キーボードの開閉がリリース終了の
+        // 直前に重なると起きる）。遅延終了がリリース消費だった到着では
+        // 再生を重ねず、復帰した状態プールのままにする。
+        // 判定は表示中レイヤーとの同一性まで見る（遅延クロスフェードが
+        // 先に入って表示が替わっていた場合は、遅延終了は対象不一致で
+        // 弾かれて dragPhase が RELEASE のまま残るため、その場合は
+        // 下の IME 条件の dragPhase 判定が別途止める）。
+        val deferredReleaseEnded = df != null &&
+            dragPhase == DragPhase.RELEASE &&
+            layerViews[currentLayerIdx]?.drawable === df
         if (df != null) onAnimFinished(df)
         // v3.9.8: 実移動があった到着でのみ、移動中に保留したプール切替を
-        // 流し、到着後モーションを再生する（本人の設計指示 2026-11-20
-        // 22:03。無移動の内部呼び出しではどちらも行わない）。
-        // v3.9.10: モーションの発火は「開始位置から意味のある距離を動いた
-        // 到着」だけに絞る。IME開閉の追随で起きる微小な補正スライドの
-        // 到着では発火させず、ローテーションも消費しない。到着した隅は
-        // モーション側へ渡す（避難到着＝上隅では下方向の跳ねにするため。
-        // cornerId は避難中も元の下隅のままなので判定に使えない）。
+        // 流す（本人の設計指示 2026-11-20 22:03。無移動の内部呼び出し
+        // では行わない）。
+        // v3.9.17: 到着後モーション（到着プール）は廃止した（subtask 922）。
+        // 基本はここで保留を流して元の状態プールへ速やかに復帰する。
+        // 例外は IME避難・復帰の到着で、本人の追加指示（2026-11-22
+        // 「キーボードで避難移動してその避難から戻ったあともそのリリース
+        // モーションほしい」）により、離しモーション（anim_drag_release）
+        // を1回再生する。通常のフリック到着では、離した時点で再生済みの
+        // ため重ねない。発火条件は IME変種スライド（slideImeVariant）で
+        // 開始位置からの実移動が下限（RELEASE_MOTION_MIN_TRAVEL_DP）
+        // 以上の到着だけとし、IME追随の微小な補正スライドでは出さない。
+        // 再生は離しワンショットの経路（playReleaseFromStart）をそのまま
+        // 使うため、終了後は onAnimFinished の RELEASE 分岐が終了時点の
+        // 状態プールへ復帰させる。
         if (slideMoved) {
             slideMoved = false
-            refreshAnimState()
             val travelPx = kotlin.math.hypot(
                 (logicalX - slideStartX).toFloat(),
                 (logicalY - slideStartY).toFloat()
             )
-            if (travelPx >= dp(ARRIVAL_MOTION_MIN_TRAVEL_DP)) {
-                playArrivalMotion(
-                    arrivalMotionCounter++ % ARRIVAL_MOTION_PATTERN_COUNT,
-                    target
-                )
-            } else {
+            if (deferredReleaseEnded) {
+                // subtask 931: スライド中にリリースが終わっていた到着では
+                // 再生を重ねない（遅延終了で既に状態プールへ復帰済み）。
+                // 実機での切り分け用にログを残す。
                 Log.d(
-                    "ArrivalMotion",
-                    "skipped: travel=${travelPx.roundToInt()}px target=$target"
+                    "ArrivalRelease",
+                    "skip release on ime arrival: release already ended during slide" +
+                        " target=$target"
                 )
+                refreshAnimState()
+            } else if (slideImeVariant &&
+                travelPx >= dp(RELEASE_MOTION_MIN_TRAVEL_DP) &&
+                dragPhase == DragPhase.NONE && !browserCompletionPlaying &&
+                isOverlayShown && rootView != null
+            ) {
+                Log.d(
+                    "ArrivalRelease",
+                    "play release on ime arrival travel=${travelPx.roundToInt()}px" +
+                        " target=$target"
+                )
+                playReleaseFromStart()
+            } else {
+                refreshAnimState()
             }
         }
     }
 
-    /** v3.6.0: 進行中の隅フリックスライドを取り消す。
-     *  v3.9.10: preserveArrivalMotion のときは再生中の到着後モーションを
-     *  畳まない。IME開閉の追随で起きる微小な補正スライドが、到着直後に
-     *  始まったモーションを打ち消してしまうのを防ぐ（本人の実機報告
-     *  「キーボード避難・復帰でモーションが出ない」への対策）。 */
-    private fun cancelCornerSlide(preserveArrivalMotion: Boolean = false) {
+    /** v3.6.0: 進行中の隅フリックスライドを取り消す。 */
+    private fun cancelCornerSlide() {
         // v3.6.6: 到達後の最終再配置の予約が残っていたら無効化する（§50）
         cornerAuxRelayoutGen++
         // v3.9.0: 辺スライドの残り区間と最終行き先も破棄する（§64）
@@ -5686,9 +5903,6 @@ class MascotService : Service() {
         }
         deferredCrossfade = null
         deferredFinishedDrawable = null
-        // v3.9.8: 新しい移動や掴み直しでは、再生中の到着後モーションも畳む
-        // v3.9.10: IME追随の補正スライドでは畳まない（呼び出し側の指定）
-        if (!preserveArrivalMotion) cancelArrivalPlayback()
         val animator = cornerSlideAnimator
         cornerSlideAnimator = null
         animator?.cancel()
@@ -5812,6 +6026,10 @@ class MascotService : Service() {
             // ケース1: 先読み済みの未再生インスタンスへクロスフェード
             // （crossfadeToDrawable が currentAssetRes の更新・start()・
             // 見張りタイマーの張り直しまで担う）
+            // subtask 931: 実機での切り分け用に経路をログへ残す
+            // （通常のドラッグ離しはほぼこちら。IME到着は先読みが無いため
+            // ほぼケース2になる）。
+            Log.d("ReleasePlay", "case1 cached instance")
             finishedDrawable = null
             crossfadeToDrawable(cached, DRAG_RELEASE_RES, true, RELEASE_FADE_MS)
             return
@@ -5820,6 +6038,11 @@ class MascotService : Service() {
             // ケース3: 表示中インスタンスの明示リスタート
             val drawable = layerViews[currentLayerIdx]?.drawable
             if (drawable != null) {
+                // subtask 931: ここは同一インスタンスの先頭からの再生し直し。
+                // 遅延したリリース終了の直後に IME 到着が重なると二度流しに
+                // なるため、finishSlideToCorner 側で該当する到着を弾いている。
+                // それ以外の到達（ドラッグ中の再離し等）は従来どおり。
+                Log.d("ReleasePlay", "case3 restart current instance")
                 pinCurrentAnimLayer()
                 finishedDrawable = null
                 (drawable as? AnimatedImageDrawable)?.stop()
@@ -5828,6 +6051,9 @@ class MascotService : Service() {
                 return
             }
         }
+        // subtask 931: ケース2（非同期デコード）。IME到着は先読みが無いため
+        // ほぼこちらになり、到着から再生開始までデコード待ちが入る。
+        Log.d("ReleasePlay", "case2 async decode")
         // ケース2・4: デコード要求（反映は世代と状態の確認付き。
         // 見送ったインスタンスは停止して破棄する）
         val myPlayId = releasePlayId
@@ -5972,29 +6198,28 @@ class MascotService : Service() {
         if (bubbleView != null) return
         // v3.9.6: 吹き出しの尾は ensureBubbleView 本体で frame へ先に
         // 入れる（カードより背面。subtask 622）
+        // v3.9.19: 尾の独立ビューは廃止し、輪郭は frame の背景
+        // Drawable が描く（subtask 928。frame 生成部を参照）
         // v3.8.6: 作りたてのビューには本文が無い（§63）
         bubbleViewTextMessageId = -1L
         val frame = FrameLayout(this)
-        // v3.9.6: 尾（45°回した四角）。位置は配置計算が本体方向へ確定する
-        val tail = View(this).apply {
-            background = GradientDrawable().apply {
-                setColor(0xFFFFFFFF.toInt())
-                setStroke(dp(1), 0xFFCCCCCC.toInt())
-            }
-            rotation = 45f
-            visibility = View.GONE
-        }
-        frame.addView(
-            tail,
-            FrameLayout.LayoutParams(dp(14), dp(14), Gravity.TOP or Gravity.START)
+        // v3.9.19: 輪郭（角丸四角＋尾）は frame の背景 Drawable が
+        // 一筆で描く（subtask 928）。旧実装は45°回した四角（ダイヤ）
+        // をカードの背後に半分出す方式で、カードの枠線とダイヤの
+        // 枠線が両方見える継ぎ目と、先端が窓端で切れる問題があった。
+        // 尾の向き・横位置は配置計算（positionBubbleTail）が
+        // Drawable へ渡す。カード自体は無地にし、輪郭は背景に任せる。
+        val outline = BubbleOutlineDrawable(
+            fillColor = 0xFFFFFFFF.toInt(),
+            strokeColor = 0xFFCCCCCC.toInt(),
+            strokeWidthPx = dp(1).toFloat(),
+            cornerRadiusPx = dp(BUBBLE_CORNER_RADIUS_DP).toFloat(),
+            tailBandPx = dp(BUBBLE_TAIL_HALF_DP).toFloat(),
+            tailBaseHalfPx = dp(BUBBLE_TAIL_BASE_HALF_DP).toFloat()
         )
-        bubbleTailView = tail
+        frame.background = outline
+        bubbleOutlineDrawable = outline
         val card = FrameLayout(this).apply {
-            background = GradientDrawable().apply {
-                setColor(0xFFFFFFFF.toInt())
-                cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), 0xFFCCCCCC.toInt())
-            }
             // v3.9.10: カードの余白部分（本文・ボタン以外）のタップでも
             // チャットを開く。本文タップは本文側が消費するため競合しない
             setOnClickListener {
@@ -6129,6 +6354,9 @@ class MascotService : Service() {
                 FrameLayout.LayoutParams.WRAP_CONTENT
             )
         )
+        // v3.9.16: カード本体への参照を保持する（尾の帯分の上マージン
+        // 調整用。subtask 915）。
+        bubbleCardView = card
         bubbleView = frame
         bubbleText = bodyText
         bubbleScrollView = scroll
@@ -6149,6 +6377,19 @@ class MascotService : Service() {
     private fun measureBubbleWithLines(maxWidthPx: Int, lines: Int): Pair<Int, Int> {
         val frame = bubbleView ?: return 0 to 0
         val text = bubbleText
+        // カードの上マージンは測定に参加させない。BELOW 時のカード上
+        // マージン（尾の帯 7dp）が測定高へ入ると、配置のたびに窓が
+        // 7dp ずつ伸びるラチェットになるため、測る前に 0 へ戻す
+        // （v3.9.16 subtask 915 の対策を維持）。カードの位置と尾の
+        // 輪郭は、配置が確定したあと positionBubbleTail が決める。
+        // v3.9.19: 尾は背景 Drawable が描くため、測定時に隠す対象は
+        // 無くなった（subtask 928）。
+        (bubbleCardView?.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            if (lp.topMargin != 0) {
+                lp.topMargin = 0
+                bubbleCardView?.layoutParams = lp
+            }
+        }
         text?.maxLines = lines
         val width = maxWidthPx.coerceAtLeast(1)
         val hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
@@ -6169,24 +6410,53 @@ class MascotService : Service() {
      * v3.9.6: 尾を本体方向へ配置する（subtask 622）。吹き出しが本体の
      * 下に出る場合は上端に、上に出る場合は下端に、横位置は本体の中心に
      * 合わせて半分だけカードから出す。
+     * v3.9.16: 尾の向きと位置を直す（subtask 915）。窓を尾の半分
+     * （7dp）だけ尾側へ広げ（呼び出し側で rect を伸ばす）、カードを
+     * 反対側へ寄せることで、尾の正しい半分だけが見えるようにした。
+     * 向きの判定は bubblePlacement（配置計算で確定済み）で行い、
+     * 伸ばした後の窓矩形との比較では行わない（伸ばした分だけ判定が
+     * ずれるため）。
+     * v3.9.19: 尾の描画と狙い先を作り替える（subtask 928）。
+     * (1) 描画：ダイヤ（45°回した四角）を廃止し、吹き出し窓の背景
+     * Drawable（BubbleOutlineDrawable）が角丸四角と尾の三角を一筆の
+     * 輪郭で描く。旧方式はカードの枠線とダイヤの枠線が両方見える
+     * 継ぎ目があり、対角（約19.8dp）が帯（7dp）を超えて先端が
+     * 約2.9dp 切れ、幅約5.8dp の平らな先端になっていた。
+     * (2) 狙い先：従来はプール和集合の描画矩形（visualRect）の中心
+     * だったが、和集合は素材の張り出しに引っ張られ、プールごとに
+     * 見た目の中心から最大で約9dpずれる（実測は qc_bubble_tail2.md）。
+     * 呼び出し側が基準ポーズ基準で算出した anchorCenterX（画面座標）
+     * を受け取り、窓ローカルへ直して Drawable へ渡す。尾の付け根が
+     * 角丸の直線部分に収まる範囲へクランプするため、極端に小さい
+     * 本体サイズでは先端が中心から最大で数dpずれる場合がある
+     * （パスの形を守るための下限。既定サイズでは発生しない）。
+     * カードの位置（BELOW のときだけ尾の帯だけ下へずらす）は従来
+     * どおり。
      */
-    private fun positionBubbleTail(bubble: Rect, visual: Rect) {
-        val tail = bubbleTailView ?: return
-        val size = dp(14)
-        val lp = (tail.layoutParams as? FrameLayout.LayoutParams)
-            ?: FrameLayout.LayoutParams(size, size, Gravity.TOP or Gravity.START)
-        val maxCx = (bubble.width() - dp(16)).coerceAtLeast(dp(16))
-        val cx = (visual.centerX() - bubble.left).coerceIn(dp(16), maxCx)
-        lp.leftMargin = cx - size / 2
-        lp.topMargin = if (bubble.top >= visual.bottom) {
-            -size / 2
-        } else {
-            bubble.height() - size / 2
+    private fun positionBubbleTail(bubble: Rect, anchorCenterX: Float) {
+        val drawable = bubbleOutlineDrawable ?: return
+        val half = dp(BUBBLE_TAIL_HALF_DP)
+        val above = bubblePlacement == BubblePlacement.ABOVE
+        // カードの位置：BELOW のときだけ尾の帯（half）だけ下へずらす。
+        // ABOVE のときはカードを窓の上端に置く。
+        val card = bubbleCardView
+        val cardLp = card?.layoutParams as? FrameLayout.LayoutParams
+        if (cardLp != null) {
+            val wantTop = if (above) 0 else half
+            if (cardLp.topMargin != wantTop) {
+                cardLp.topMargin = wantTop
+                card.layoutParams = cardLp
+            }
         }
-        lp.width = size
-        lp.height = size
-        tail.layoutParams = lp
-        tail.visibility = View.VISIBLE
+        val minCx = dp(BUBBLE_CORNER_RADIUS_DP + BUBBLE_TAIL_BASE_HALF_DP)
+        val maxCx = (bubble.width() - minCx).coerceAtLeast(minCx)
+        val cx = (anchorCenterX - bubble.left).coerceIn(minCx.toFloat(), maxCx.toFloat())
+        drawable.tailSide = if (above) {
+            BubbleOutlineDrawable.TailSide.BOTTOM
+        } else {
+            BubbleOutlineDrawable.TailSide.TOP
+        }
+        drawable.tailCenterXPx = cx
     }
 
     // v3.5.7: 吹き出しの実寸確定と配置は layoutAuxiliaryWindows へ一元化
@@ -6214,7 +6484,8 @@ class MascotService : Service() {
         bubbleAttached = false
         bubbleParams = null
         bubbleView = null
-        bubbleTailView = null
+        bubbleOutlineDrawable = null
+        bubbleCardView = null
         bubbleText = null
         // v3.8.6: ビューごと破棄したので、反映済み本文の記録も解く（§63）
         bubbleViewTextMessageId = -1L
@@ -6241,8 +6512,16 @@ class MascotService : Service() {
         updateTopFade()
     }
 
-    /** 吹き出しセッションを終える（フェードアウト後にビュー除去）。本体は一切動かさない。 */
-    private fun hideSpeechBubble() {
+    /** 吹き出しセッションを終える（フェードアウト後にビュー除去）。本体は一切動かさない。
+     * v3.9.15: フェード時間を BUBBLE_HIDE_FADE_OUT_MS（400ms）へ延ばした
+     * （subtask 842。従来は 160ms）。表示時間（基本4秒＋10文字ごとに
+     * 1秒・上限30秒）が過ぎた後の消滅が、短すぎてパッと消えたように
+     * 見えていたため。メッセージ切替のクロスフェード（140ms）とは別。
+     * オーバーレイ退避で本体と一緒に消える時だけ、呼び出し側が本体の
+     * フェード時間（FADE_OUT_MS = 160ms）を渡して同時に消す。
+     * 終了コールバックが飛ばない環境向けに、遅延除去の保険も同じ世代で
+     * 予約する（removeOverlayViewAnimated のフォールバックと同じ考え方）。 */
+    private fun hideSpeechBubble(durationMs: Long = BUBBLE_HIDE_FADE_OUT_MS) {
         disarmBubbleTimer()
         // v3.9.9: 進行中の切替遷移も畳む（subtask 773。終了処理の
         // 間に遷移の終了コールバックが表示同期を呼び直して、
@@ -6263,12 +6542,15 @@ class MascotService : Service() {
         frame.animate().cancel()
         frame.animate()
             .alpha(0f)
-            .setDuration(160L)
+            .setDuration(durationMs)
             .withEndAction {
                 // フェード中に新しい吹き出しへ差し替わっていたら（世代が進んでいたら）消さない
                 if (gen == speechGeneration && bubbleView === frame) removeBubbleView()
             }
             .start()
+        handler.postDelayed({
+            if (gen == speechGeneration && bubbleView === frame) removeBubbleView()
+        }, durationMs + 150L)
     }
 
     // ---------- v3.8: 吹き出しキュー管理（仕様書 §57） ----------
@@ -6987,6 +7269,11 @@ class MascotService : Service() {
             if (intent != null) {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 startActivity(intent)
+                // v3.9.15: チャットを開いたので未読を既読化する（subtask 843）。
+                // 起動に失敗した場合は数えたままにする（上の return／例外時は
+                // 呼ばない）。本体・吹き出し・ステータス小窓の全タップ経路が
+                // ここを通るため、タップ側の個別対応は要らない。
+                clearUnreadMessages()
             }
         } catch (_: Exception) {
         }
@@ -7642,6 +7929,8 @@ class MascotService : Service() {
          * - KIND_UNKNOWN_TASK: タスクカードらしい語を含むがブラウザ／
          *   ステータスの分類には一致しない通知。消去しない・吹き出しに
          *   出さない・既存の作業中／ブラウザ状態を変更しない。
+         *   v3.9.19（subtask 936）: 語の一致だけでは落とさず、短文の
+         *   構造も必須にした（looksLikeTaskCard のコメント参照）。
          */
         const val KIND_BROWSER = 0
         const val KIND_WORKING = 1
@@ -7663,6 +7952,22 @@ class MascotService : Service() {
         const val SPECIAL_APPROVAL_START = 10
         const val SPECIAL_APPROVAL_END = 11
         const val SPECIAL_DOWNLOAD = 12
+        /**
+         * v3.9.15: 承認通知バナーの文面による承認待ちの開始（subtask 895）。
+         * 承認通知の文面パターン（parseApprovalNotice）を検知したときに
+         * 使う種別。タグ方式と同じ approvalRequestIds へ、要求IDを
+         * 持たない代わりの固定の合成IDで登録する。
+         */
+        const val SPECIAL_APPROVAL_NOTICE = 13
+        /** v3.9.15: 承認通知バナー由来の承認待ちの合成要求ID（subtask 895）。 */
+        const val APPROVAL_NOTICE_REQUEST_ID = "notification"
+        /** v3.9.15: 承認通知バナーの中核句（subtask 895）。実機で確認された
+         *  文面は「みゅーちゃんさんは承認を得る必要があります」だが、
+         *  名前部分は変わりうるため安定した中核句だけで照合する。 */
+        const val APPROVAL_NOTICE_PHRASE = "承認を得る必要があります"
+        /** v3.9.15: 承認通知として照合する文面の長さ上限（subtask 895）。
+         *  長い通常メッセージに同句が引用される誤検知を抑えるため。 */
+        const val APPROVAL_NOTICE_TEXT_MAX_CHARS = 120
 
         const val NOTIF_FGS_ID = 1001
         const val NOTIF_RECALL_ID = 1002
@@ -7690,6 +7995,18 @@ class MascotService : Service() {
         private const val BUBBLE_FADE_OUT_MS = 140L
         private const val BUBBLE_FADE_IN_MS = 200L
 
+        /** v3.9.15: 吹き出しの消滅フェード時間（subtask 842）。
+         * 表示時間（基本4秒＋10文字ごとに1秒・上限30秒）が過ぎて消える時、
+         * ×ボタン・自動進行の最終メッセージで閉じる時、オーバーレイ退避で
+         * 本体と一緒に消える時はこの時間で透明度を下げてから除去する。
+         * メッセージ切替のクロスフェード（BUBBLE_FADE_OUT_MS = 140ms）とは
+         * 別物で、こちらは「表示の終わり」専用。 */
+        private const val BUBBLE_HIDE_FADE_OUT_MS = 400L
+        /** v3.9.15: ステータス小窓の消滅フェード時間（subtask 842）。
+         * ブラウザ状態の終了・完了文の消去・抑制・非表示で小窓が消える時は
+         * この時間で透明度を下げてから除去する（従来は即時除去だった）。 */
+        private const val STATUS_FADE_OUT_MS = 400L
+
         /** v3.8: 状態エフェクトの種別（仕様書 §57）。 */
         private const val EFFECT_NONE = 0
         private const val EFFECT_WORKING = 1
@@ -7698,13 +8015,17 @@ class MascotService : Service() {
         private const val EFFECT_BROWSER_COMPLETED = 4
         /** v3.9.6: 対応待ち（オレンジグロー）。 */
         private const val EFFECT_WAITING = 5
-        /** v3.9.6: 移動モーションのバリエーション数（subtask 752追加指示）。 */
-        /** 到着後モーションのパターン数。
-         *  v3.9.11: ARRIVAL_POOL の素材数と一致させる（逆再生方式）。 */
-        private const val ARRIVAL_MOTION_PATTERN_COUNT = 5
-        /** v3.9.10: 到着後モーションを発火させる最小の実移動距離（dp）。
-         *  IME開閉に伴う追随の微小スライドでは発火させない。 */
-        private const val ARRIVAL_MOTION_MIN_TRAVEL_DP = 24
+        /** v3.9.15: 未読メッセージの知らせ（紫グロー＋注意引きホップ、subtask 843）。
+         *  優先順位は最下位。色はみゅーちゃん色の紫で既存色と被らないもの。 */
+        private const val EFFECT_UNREAD = 6
+        /** v3.9.15: 未読がある間の注意引きホップの繰り返し間隔（subtask 843）。
+         *  グローが常時脈動しているため、アニメーション側は 8 秒おきの
+         *  ワンショット跳ねに留める（到着時の反応ホップと同じ跳ね）。 */
+        private const val UNREAD_HOP_INTERVAL_MS = 8_000L
+        /** v3.9.17: IME避難・復帰の到着で離しモーションを発火させる最小の
+         *  実移動距離（dp）。IME開閉に伴う追随の微小スライドでは発火
+         *  させない（旧・到着モーションの下限 24dp を踏襲。subtask 922）。 */
+        private const val RELEASE_MOTION_MIN_TRAVEL_DP = 24
         /** v3.9.6: 同一ファイル名のダウンロード完了を二重表示しない間隔（subtask 278）。 */
         private const val DOWNLOAD_DEDUPE_WINDOW_MS = 600_000L
 
@@ -7722,6 +8043,14 @@ class MascotService : Service() {
 
         private const val FG_POLL_INTERVAL_MS = 900L
         private const val IME_POLL_INTERVAL_MS = 250L
+
+        /**
+         * v3.9.19: 通知リスナーの健全性チェックの間隔（subtask 936）。
+         * 前面ポーリング（約900ms）に相乗りし、この間隔に間引いて
+         * SpeechListener の接続状態を確認する。requestRebind の
+         * 乱発を避けるための間引きで、切断の検知遅れは最大この時間。
+         */
+        private const val LISTENER_HEALTH_CHECK_INTERVAL_MS = 5 * 60 * 1000L
 
         /** v2.4: 作業中表示の解除タイムアウト（最後の状態更新からこの時間で待機へ戻す）。 */
         private const val STATUS_TIMEOUT_MS = 120_000L
@@ -7786,8 +8115,32 @@ class MascotService : Service() {
          *  マスコット側の端と、安全領域の素の境界（システムインセット
          *  の内側）との間に残す余白dp。安全領域の余分マージン
          *  （AUX_SAFE_MARGIN_DP=8）より小さくし、その差分だけ画面端へ
-         *  寄せる。横幅の上限は従来どおり。 */
-        private const val BUBBLE_EDGE_MARGIN_DP = 2
+         *  寄せる。横幅の上限は従来どおり。
+         *  v3.9.16: 本人の指示（2026-11-21「もうちょい端に寄せて」）
+         *  で 2→0 へ（subtask 915）。吹き出しのマスコット側の端を
+         *  安全領域の素の境界にぴったり付ける。横幅の上限は不変。 */
+        private const val BUBBLE_EDGE_MARGIN_DP = 0
+        /** v3.9.19: 吹き出しの角丸半径dp（subtask 928）。旧実装では
+         *  カードの GradientDrawable へ 16 と直書きしていた。輪郭は
+         *  BubbleOutlineDrawable が吹き出し窓の背景として描く。 */
+        private const val BUBBLE_CORNER_RADIUS_DP = 16
+        /** v3.9.16: 尾のうちカードから出す高さdp（subtask 915）。
+         *  窓を尾側へ広げる量でもある。v3.9.19（subtask 928）からは
+         *  三角の尾の突出量そのものを指す。 */
+        private const val BUBBLE_TAIL_HALF_DP = 7
+        /** v3.9.19: 尾の付け根の半幅dp（subtask 928）。突出量と同値
+         *  にして尾の斜辺を45°に保つ（付け根の全幅は14dp）。 */
+        private const val BUBBLE_TAIL_BASE_HALF_DP = 7
+        /** v3.9.19: 基準ポーズ（全素材のフレーム0で共通の基本姿勢）
+         *  の不透明外接矩形の左端・右端（キャンバス780x779に対する
+         *  正規化座標。2026-11-22 に同梱素材のフレーム0を実測し、
+         *  idle_main／msg_normal1／msg_normal5／browser_typing／
+         *  work_main で一致を確認）。吹き出しの端揃えの基準に使う。
+         *  なお基準ポーズのアルファ重心は実測で 0.4999〜0.5003 と
+         *  キャンバス中心と一致するため、「マスコットの中心」は
+         *  キャンバス中心として扱う（subtask 928、qc_bubble_tail2.md）。 */
+        private const val BASE_POSE_LEFT_NORM = 0.2359f
+        private const val BASE_POSE_RIGHT_NORM = 0.7897f
         private const val BUBBLE_BODY_TEXT_SP = 14f
 
         /** v3.5.7: 小窓の安全領域マージンdp（システムバー・カットアウトを除いた領域へさらに取る余白）。 */
@@ -7860,11 +8213,15 @@ class MascotService : Service() {
             R.drawable.anim_drag_grab to floatArrayOf(0.2141f, 0.0077f, 0.8654f, 0.9795f),
             R.drawable.anim_drag_move to floatArrayOf(0.1205f, 0.0077f, 0.8795f, 0.9923f),
             R.drawable.anim_drag_release to floatArrayOf(0.1244f, 0.0013f, 0.9205f, 1.0000f),
-            R.drawable.anim_arrival_ear to floatArrayOf(0.1974f, 0.0257f, 0.7897f, 0.8973f),
-            R.drawable.anim_arrival_look to floatArrayOf(0.2038f, 0.0282f, 0.8090f, 0.9050f),
-            R.drawable.anim_arrival_paw to floatArrayOf(0.2141f, 0.0180f, 0.7936f, 0.8973f),
-            R.drawable.anim_arrival_tail to floatArrayOf(0.2154f, 0.0282f, 0.9679f, 0.9974f),
-            R.drawable.anim_arrival_sniff to floatArrayOf(0.1090f, 0.0282f, 0.7962f, 0.8973f),
+            // v3.9.16: 旧・到着素材の等速化に合わせて実測した値
+            // （耳・見回し・くんくんは作り直し、しっぽ・前足は試作851採用）
+            // v3.9.17: 到着再生の廃止に伴い、アイドルプールの短尺
+            // バリエーションへ改名・移籍（subtask 922）。実測値は不変
+            R.drawable.anim_idle_earalt2 to floatArrayOf(0.2000f, 0.0257f, 0.7897f, 0.8986f),
+            R.drawable.anim_idle_look2 to floatArrayOf(0.2026f, 0.0282f, 0.8090f, 0.9101f),
+            R.drawable.anim_idle_paw2 to floatArrayOf(0.2359f, 0.0282f, 0.7897f, 0.9076f),
+            R.drawable.anim_idle_tailsway2 to floatArrayOf(0.2359f, 0.0282f, 0.7910f, 0.9076f),
+            R.drawable.anim_idle_sniff2 to floatArrayOf(0.1462f, 0.0270f, 0.7923f, 0.8973f),
             R.drawable.anim_idle_earalt to floatArrayOf(0.1962f, 0.0244f, 0.7897f, 0.8986f),
             R.drawable.anim_idle_eartilt to floatArrayOf(0.0833f, 0.0282f, 0.9038f, 0.9435f),
             R.drawable.anim_idle_look to floatArrayOf(0.1974f, 0.0282f, 0.8090f, 0.9101f),
@@ -7901,6 +8258,11 @@ class MascotService : Service() {
             VISUAL_BOUNDS.values.maxOf { it[3] }
         )
 
+        /** v3.9.19: キャンバス全体を表す正規化矩形（subtask 928）。
+         *  artworkBoundsInFrame へ渡してキャンバスの画面上の矩形を
+         *  得るために使う。 */
+        private val CANVAS_FULL_BOUNDS = floatArrayOf(0f, 0f, 1f, 1f)
+
         // ---------- v3.0: アニメーションプール ----------
         /** v3.8.1: 承認待ちプールのキー（仕様書 §58）。 */
         private const val POOL_KEY_APPROVAL = "APPROVAL"
@@ -7909,17 +8271,30 @@ class MascotService : Service() {
         private const val POOL_KEY_MESSAGE = "MESSAGE"
         private const val POOL_KEY_BROWSER = "BROWSER"
 
-        /** v3.0: 待機プール（9本）。ローテーションはこの中から単純ランダムで選ぶ。 */
+        /** v3.0: 待機プール。ローテーションはこの中から単純ランダムで選ぶ。
+         *  v3.9.17: 旧・到着後ワンショット素材5本（元 anim_arrival_*）を
+         *  短尺バリエーション（*2）として追加し、14本体制にした
+         *  （subtask 922）。5本ともアイドル系素材（earalt／look／sniff／
+         *  paw／tailsway）由来の等速・逆再生方式で、フレーム0＝最終
+         *  フレーム＝デフォポーズのためループ再生でも段差が出ない。
+         *  尺は約2.1秒と短いため、長尺9本の合間に短いジェスチャが
+         *  挟まる形のローテーションになる。各 *2 は由来の長尺版の
+         *  直後に置いた。 */
         private val IDLE_POOL: List<Int> = listOf(
             R.drawable.anim_idle_main,
             R.drawable.anim_idle_eartilt,
             R.drawable.anim_idle_yawn,
             R.drawable.anim_idle_earalt,
+            R.drawable.anim_idle_earalt2,
             R.drawable.anim_idle_tailtap,
             R.drawable.anim_idle_look,
+            R.drawable.anim_idle_look2,
             R.drawable.anim_idle_paw,
+            R.drawable.anim_idle_paw2,
             R.drawable.anim_idle_tailsway,
-            R.drawable.anim_idle_sniff
+            R.drawable.anim_idle_tailsway2,
+            R.drawable.anim_idle_sniff,
+            R.drawable.anim_idle_sniff2
         )
 
         /** v3.0: 作業中プール。v3.5: 9本体制へ拡張（タイピング引き直しが
@@ -8019,28 +8394,17 @@ class MascotService : Service() {
          * 素材の目視確認（2026-11-15）: 3素材のうち「目を見開いたかわいい
          * 顔」が入っているのは release の中盤（フレーム58〜70付近）だけで、
          * grab / move は終始半目のぶら下がり顔だったため。
+         * v3.9.17 で release 素材を種素材の全125フレーム逆再生構成
+         * （5,208ms）へ作り替えた（subtask 922、組み立ては
+         * animation_assets/release_v3917/）が、本人の実機指摘
+         * （逆再生になっていない・大きさが変わった）により
+         * v3.9.16 版へ復元した（2026-11-22、subtask 930）。
+         * 復元後の素材は v3.5.2 の67フレームカット版（2,791ms）で、
+         * 控え anim_drag_release_v3916_backup.webp とバイト同一。
          */
         private val DRAG_RELEASE_RES: Int = R.drawable.anim_drag_release
 
         private val DRAG_RELEASE_POOL: List<Int> = listOf(DRAG_RELEASE_RES)
-
-        // ---------- v3.9.11: 到着後ワンショット（逆再生方式のフレーム素材） ----------
-        private const val POOL_KEY_ARRIVAL = "ARRIVAL"
-
-        /** 到着後モーションのバリエーション（到着ごとにローテーション）。
-         *  種は既存アイドル素材: ear=耳ピク（earalt）／look=見回し／
-         *  paw=前足／tail=しっぽ揺れ（tailsway）／sniff=くんくん。
-         *  全素材とも 39フレーム×55ms（v3.9.13 で速度正規化。
-         *  v3.9.11 の 31フレーム×45ms はサンプリングが粗く実効
-         *  約7倍速で「倍速」に見えた）、フレーム0＝共通デフォポーズ、
-         *  最終フレーム＝フレーム0 と同一（逆再生方式）。 */
-        private val ARRIVAL_POOL: List<Int> = listOf(
-            R.drawable.anim_arrival_ear,
-            R.drawable.anim_arrival_look,
-            R.drawable.anim_arrival_paw,
-            R.drawable.anim_arrival_tail,
-            R.drawable.anim_arrival_sniff
-        )
 
         /** v3.5.1: ゆらゆら揺れの最大角（度）。掴まれている間だけ付ける
          *  小さな揺れなので、旧・速度連動の傾き（±12度）よりずっと小さくする。 */
@@ -8253,10 +8617,39 @@ class MascotService : Service() {
 
         /** Museの通知は文頭ラベルとファイル名がタイトル・本文に分かれることがある。 */
         private fun parseNotificationSpecial(title: String, body: String): SpecialTag? {
-            if (body.isBlank()) return parseSpecialTag(title.trim())
-            return parseSpecialTag(body.trim()) ?: parseSpecialTag(title.trim())
-                ?.takeIf { it.kind == SPECIAL_DOWNLOAD }
-                ?.let { if (it.payload.isEmpty()) downloadSpecial(body.trim()) else it }
+            if (body.isBlank()) {
+                return parseSpecialTag(title.trim())
+                    ?: parseApprovalNotice(title.trim())
+            }
+            return parseSpecialTag(body.trim())
+                ?: parseApprovalNotice(body.trim())
+                ?: parseSpecialTag(title.trim())
+                    ?.takeIf { it.kind == SPECIAL_DOWNLOAD }
+                    ?.let { if (it.payload.isEmpty()) downloadSpecial(body.trim()) else it }
+        }
+
+        /**
+         * v3.9.15: 承認待ちの通知文面の検知（subtask 895）。
+         * 実機で確認された承認通知バナーの文面「みゅーちゃんさんは承認を
+         * 得る必要があります」を補助シグナルとして検知する。2026-11-17
+         * の記録ではこのバナーは「必ずこう出るとは限らない」ため、検知
+         * の本命は従来どおりタグ方式で、こちらは補助に留める。
+         * 名前部分は変わりうるため、安定した中核句「承認を得る必要が
+         * あります」だけで照合する。長い通常メッセージに同句が引用
+         * される誤検知を抑えるため、対象文面は 120 字以内に限る。
+         * 誤検知しても次の通常メッセージ到着で解除される（v3.9.6(b)）
+         * ため、影響は一時的な黄色グローに留まる。要求IDは持たない
+         * ため、固定の合成IDで登録する。表示本文は通知文面そのもの。
+         */
+        private fun parseApprovalNotice(text: String): SpecialTag? {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty() ||
+                trimmed.length > APPROVAL_NOTICE_TEXT_MAX_CHARS
+            ) return null
+            if (!trimmed.contains(APPROVAL_NOTICE_PHRASE)) return null
+            return SpecialTag(
+                SPECIAL_APPROVAL_NOTICE, APPROVAL_NOTICE_REQUEST_ID, trimmed
+            )
         }
 
         /**
@@ -8445,14 +8838,11 @@ class MascotService : Service() {
             listOf("Browser", "Running", "Completed", "Failed")
 
         /**
-         * タスクカードらしい語をタイトルか本文に含むか。
-         * v3.7.1 では SpeechListener 側の自動消去ガードとして導入し、
-         * v3.7.2 で分類の一元化のためこちらへ移した（仕様書 §55）。
-         * ブラウザ／ステータスの分類に一致しない実行中・完了カードを
-         * 取りこぼさないための判定で、英語の語は大文字小文字を
-         * 区別しない。
+         * タスクカードらしい語をタイトルか本文に含むか（語の照合だけ）。
+         * v3.9.19 で looksLikeTaskCard から分離した（subtask 936）。
+         * 英語の語は大文字小文字を区別しない。
          */
-        fun looksLikeTaskCard(title: String, body: String): Boolean {
+        private fun containsTaskCardWord(title: String, body: String): Boolean {
             if (TASK_CARD_GUARD_WORDS.any { title.contains(it) || body.contains(it) }) {
                 return true
             }
@@ -8460,6 +8850,37 @@ class MascotService : Service() {
                 title.contains(it, ignoreCase = true) ||
                     body.contains(it, ignoreCase = true)
             }
+        }
+
+        /**
+         * タスクカードらしい通知かどうか。
+         * v3.7.1 では SpeechListener 側の自動消去ガードとして導入し、
+         * v3.7.2 で分類の一元化のためこちらへ移した（仕様書 §55）。
+         * ブラウザ／ステータスの分類に一致しない実行中・完了カードを
+         * 取りこぼさないための判定。
+         *
+         * v3.9.19（subtask 936、933 の再調査 §1.6／§6.1 の是正）:
+         * 従来は語の一致だけでカード扱いにしていたため、「リクエスト」
+         * 「Completed」等の語を含むだけの通常のチャット返信まで
+         * KIND_UNKNOWN_TASK に落ち、未読（紫）・吹き出し・対応待ち
+         * 判定ごと捨てられていた。是正後は語の一致に加えて
+         * 「カードらしい構造」を必須にする。判定対象の文面（本文、
+         * 空の場合だけタイトル。isStatusNotification と同じ優先
+         * 順位）が STATUS_TEXT_MAX_CHARS 字以内の短文であること。
+         * 状態カードは短い状態文の形で届くという、ブラウザ／
+         * ステータス分類の短文ゲートと同じ前提に揃えた。長文は語を
+         * 含んでいてもカード扱いせず、通常メッセージ（KIND_NORMAL）
+         * として未読・吹き出しへ流す。
+         * なお、タイトルに「ブラウザ／Browser」を含むカードと
+         * ブラウザ完了ヘッダー（isBrowserSuccess）は本判定より前に
+         * 振り分け済みのため、ここで長さで落としても状態カードの
+         * 取りこぼしにはならない。
+         */
+        fun looksLikeTaskCard(title: String, body: String): Boolean {
+            if (!containsTaskCardWord(title, body)) return false
+            val text = (if (body.isNotBlank()) body else title)
+                .replace('\n', ' ').trim()
+            return text.length <= STATUS_TEXT_MAX_CHARS
         }
 
         /**
@@ -8480,6 +8901,9 @@ class MascotService : Service() {
          * 特殊タグ処理へ届かなかった（開始だけ通って終了が落ちると
          * 承認印が残る）。有効な文頭タグは文面分類より先に判定し、
          * 投稿・存在確認・削除の全経路でこの分類を共有する。
+         * v3.9.19: UNKNOWN_TASK の条件を「語の一致＋短文の構造」へ
+         * 変更した（subtask 936。looksLikeTaskCard のコメント参照）。
+         * 語を含むだけの長文は KIND_NORMAL に落ちる。
          */
         fun classifyNotification(title: String, body: String): Int {
             // 文頭タグとダウンロード通知はサービス側と同じ入口で判定する。
@@ -8552,6 +8976,10 @@ class MascotService : Service() {
                 }
             } catch (_: Exception) {
             }
+            // v3.9.19: 明示的な開始操作のついでに通知リスナーの
+            // 健全性も確認する（subtask 936）。未接続なら再バインド
+            // を要求する（本体の起動時チェックと同じ入口）。
+            SpeechListener.ensureListenerConnection(context)
         }
 
         fun stop(context: Context) {

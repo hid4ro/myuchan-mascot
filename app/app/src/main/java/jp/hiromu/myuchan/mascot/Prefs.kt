@@ -45,6 +45,8 @@ object Prefs {
     /** v3.9.6: 既読化したブラウザ完了タスクのキー（subtask 666）。 */
     private const val KEY_READ_BROWSER_TASKS = "read_browser_task_ids"
     private const val MAX_READ_BROWSER_TASKS = 256
+    /** v3.9.15: 未読メッセージの件数（subtask 843）。 */
+    private const val KEY_UNREAD_MESSAGE_COUNT = "unread_message_count"
 
     /** v3.5: 表示コーナー（ホームコーナー）の値。初回配置と「位置を戻す」の行き先。 */
     const val CORNER_BOTTOM_RIGHT = 0
@@ -274,5 +276,16 @@ object Prefs {
                 .putString(KEY_READ_BROWSER_TASKS, list.joinToString("\u001F"))
                 .apply()
         }
+    }
+
+    // ---------- v3.9.15: 未読メッセージの件数（subtask 843） ----------
+    /** チャットを開くまで残る未読件数。プロセス再作成後も復元する。 */
+    fun unreadMessageCount(context: Context): Int =
+        prefs(context).getInt(KEY_UNREAD_MESSAGE_COUNT, 0).coerceAtLeast(0)
+
+    fun setUnreadMessageCount(context: Context, count: Int) {
+        prefs(context).edit()
+            .putInt(KEY_UNREAD_MESSAGE_COUNT, count.coerceAtLeast(0))
+            .apply()
     }
 }

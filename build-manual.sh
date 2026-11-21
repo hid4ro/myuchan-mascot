@@ -1,4 +1,9 @@
 #!/bin/bash
+# v3.9.19: versionCode 76。v3.9.18 本体（ホップ耳切れ修正）に、subtask 928（吹き出しの尾の一筆輪郭化、コミット 3974bf1）・subtask 930（リリースモーションを v3.9.16 版へ復元、コミット 5591285。素材はバイト同一・67フレーム・2,791ms）・subtask 931（キーボード避難・復帰の到着でリリースを二度流す問題の修正、コミット 9ba4cf5）・subtask 936（グロー不発の弱点2点の修正：リスナー再接続と UNKNOWN_TASK 誤判定是正、コミット 619f556）をまとめた版。バリエーション素材（subtask 935）は本人のプレビュー判定待ちのため入れていない（DRAG_RELEASE_POOL は1本のまま）。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。詳細は qc_v3919_build.md。
+# v3.9.18: versionCode 75。ホップ頂点で耳が切れる問題の修正（subtask 926、コミット b5fe548）。playHop の下隅経路に残っていた素の平行移動（translationY=-rise）を廃止し、全隅で dip 変形（中心基点の scaleY 縮小＋符号付き平行移動）へ統一した。本体窓は表示枠のみで上余白が 0、素材の上側の透明余白は実測で枠高の 1.8〜2.8%（既定180dpで約3.2〜5.1dp）しかなく、跳躍量 14dp が頂点で約 9〜11dp 窓の上辺を越えて耳が切れていた。dip 変形では素材上端が常に窓内に残り、足の浮き上がりは約13.6dp と従来どおり確保できる。通常表示の位置・サイズ・四隅配置は無変更。素材は無変更（コードのみ）。詳細は qc_hop_ears.md。
+# v3.9.17: versionCode 74。リリースモーションの復元＋到着プール廃止（subtask 922、コミット 4aaf0b1）。①anim_drag_release を種素材の全125フレーム逆再生構成へ復元（総尺 5,208ms、最終フレーム＝基本フレーム、animDurationMs 2,791L→5,208L）。②到着プール（ARRIVAL_POOL）の再生を廃止しスライド完了後は元の状態プールへ速やかに復帰、到着系の残骸コードを整理。③旧・到着素材5本をアイドルプールへ振り分け（anim_idle_*2 へ改名、IDLE_POOL 9本→14本）。④IME避難・復帰の到着でリリースモーションを1回再生（実移動24dp以上、RELEASE_MOTION_MIN_TRAVEL_DP）。詳細は qc_v3917_release.md。
+# v3.9.16: versionCode 73。v3.9.15実機NG 3点の修正（item 190 やり直し）＋吹き出しの尾の修正（2026-11-21 本人指摘）。修正① subtask 900: 未読カウントから承認（開始・通知・終了）とダウンロード完了を除外。修正② subtask 898: 移動判定を緩める（dragOverlayBy両軸フリー化・フリックの軸不一致棄却を削除）。修正③ subtask 901: 着地モーションの等速化（anim_arrival_* 5本を作り直し、animDurationMs 2,075/2,083ms・VISUAL_BOUNDS更新）。修正④ subtask 915: 吹き出しの尾の向き（下配置で▼・上配置で▲）と端寄せ（BUBBLE_EDGE_MARGIN_DP 2→0）、尾の先端をキャラの中心へ。あわせて subtask 895: 承認待ちの通知文を検知して承認グローを開始。
+# v3.9.15: versionCode 72。吹き出しとステータス小窓の消滅をフェードアウト化（subtask 842、2026-11-21 本人希望）: 吹き出しの消滅フェードを 160ms→400ms へ延ばし、ステータス小窓の消滅にも 400ms のフェードアウトを新設（hideBrowserTextWindowAnimated）。本体と一緒に消える時は本体のフェード時間（160ms）に合わせる。消滅中の再表示は世代ガードでフェードを止めて不透明へ戻す。配置保留のデタッチ（ドラッグ・移動中の付け直し）は消滅ではないため即時のまま。素材は無変更（コードのみ）。
 # v3.9.14: versionCode 71。承認待ちグローの持続化（subtask 801、2026-11-21 本人希望）: 承認待ちの120秒の安全側解除（v3.9.6 subtask 650 (a)）を廃止し、#承認終了タグ・通常メッセージ到着・チャットを開く操作でのみ解除する。描画側（無限繰り返しの明滅・v3.9.13の穏やかな色）は無変更。素材は無変更（コードのみ）。
 # v3.9.13: versionCode 70。到着モーションの速度正規化（素材の作り替えのみ: サンプリング step8→step2・45ms→55ms、39フレーム×55ms=2,145ms。実効速度は通常アニメの約7倍→約2.7倍）と、グローの穏やか化（彩度を落とした色・アルファ約半分・にじみ4段減衰・明滅周期の延長）。描画方式と色分けは v3.9.12 のまま。
 # v3.9.12: versionCode 69。グロー同期バグの修正: v3.9.10 の「描画のたびに表示中 Drawable を再描画してシルエットを作り直す」方式を廃止（明滅アニメーターの vsync 頻度 invalidate のたびに、フレーム寸法 Bitmap の消去＋WebP 1フレームのソフト描画＋全画素 getPixel 走査がメインスレッドで走り、本体の描画が飢餓して「グローだけ動いて本体が固まる」状態になっていた）。代わりに素材 WebP の ANMF を自前解析して全フレーム合成した低解像度シルエット列（ALPHA_8、キャッシュ3件）を事前に作り、本体と同じ再生時計（armAnimWatchdog の開始点）でフレームを選んで描く。合成ロジックは libwebp の合成結果と全フレーム画素一致で検証済み。到着モーション・タップ導線など v3.9.11 の他挙動は無変更。
@@ -684,7 +689,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 71 --version-name 3.9.14
+  --version-code 76 --version-name 3.9.19
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -712,9 +717,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v3914.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v3919.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v3914.apk"
-cp "$OUT/myuchan_mascot_v3914.apk" ~/workspace/your_files/myuchan_mascot_v3914.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v3914.apk
-echo "BUILD OK (v3.9.14)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v3919.apk"
+cp "$OUT/myuchan_mascot_v3919.apk" ~/workspace/your_files/myuchan_mascot_v3919.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v3919.apk
+echo "BUILD OK (v3.9.19)"
