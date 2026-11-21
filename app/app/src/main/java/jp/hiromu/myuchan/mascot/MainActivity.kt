@@ -364,6 +364,14 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(0xFF5A6070.toInt())
         })
+        workingCard.addView(divider())
+        workingCard.addView(
+            actionRow(
+                "承認待ちの表示を解除",
+                "終了通知が届かなかった要求を選んで、マスコットの表示を解除します",
+                null
+            ) { chooseApprovalToClear() }.root
+        )
 
         // v3.5.2: 長い説明文は末尾の「使い方」カードへ移した（文言は不変）。
         val helpCard = settingsCard("使い方")
@@ -395,6 +403,29 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (::statusText.isInitialized) refreshStatus()
+    }
+
+    private fun chooseApprovalToClear() {
+        val ids = MascotService.pendingApprovalIds
+        if (ids.isEmpty()) {
+            Toast.makeText(this, "承認待ちの表示はありません", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("解除する要求を選ぶ")
+            .setItems(ids.toTypedArray()) { _, index ->
+                val id = ids[index]
+                AlertDialog.Builder(this)
+                    .setTitle("承認待ちの表示を解除")
+                    .setMessage("要求 $id の表示を解除します。この操作はマスコットの表示だけに反映されます。")
+                    .setNegativeButton("キャンセル", null)
+                    .setPositiveButton("表示を解除") { _, _ ->
+                        MascotService.clearLocalApproval(this, id)
+                    }
+                    .show()
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
     }
 
     private fun currentStateLabel(): String {

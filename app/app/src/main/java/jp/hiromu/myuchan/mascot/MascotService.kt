@@ -17,10 +17,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -911,51 +908,9 @@ class MascotService : Service() {
     // --- v3.8: 状態エフェクト（仕様書 §57） ---
     /** v3.9.6: 状態エフェクトのグロー描画ビュー（本体窓の子。キャラの
      *  アルファ形状に追随して輪郭を光らせる。旧 EffectMarkView を置換）。 */
-    private var effectView: GlowView? = null
+    private var glowView: MascotGlowLayout? = null
     /** 現在表示中のエフェクト種別（EFFECT_*）。 */
     private var effectKind = EFFECT_NONE
-    /**
-     * v3.9.8: グロー用のシルエット（表示中素材をフレーム寸法へ
-     * ラスタライズした Bitmap）。v3.9.6 の GlowView は表示中レイヤーの
-     * AnimatedImageDrawable を bounds／alpha／colorFilter を書き換えて
-     * 別ビューから再描画する方式だったが、実機ではグローが一切出な
-     * かった（ネイティブ-backed な Drawable の他キャンバス描画は
-     * 成立しない）。ラスタライズ結果を画素で検証し、不発なら静止画
-     * デコードへフォールバックして、描画自体は通常の drawBitmap で
-     * 確実に成立させる。
-     */
-    private var glowSilhouette: Bitmap? = null
-    /** シルエットの元になった素材 resId（診断用）。 */
-    private var glowSilhouetteRes = 0
-    /** シルエットが静止画フォールバックで作られたか（診断用）。 */
-    private var glowSilhouetteFallback = false
-    /**
-     * v3.9.12: フレーム単位シルエットのセット（表示中素材の WebP を
-     * 全フレーム合成して作る低解像度 ALPHA_8 の列）。時計
-     * （glowClockResId／glowClockStartElapsedMs）と同じ素材のものだけを
-     * GlowView が使う。静止シルエットは、セット完成までの暫定と、
-     * セットが作れなかった素材・静止画表示時のフォールバック。
-     */
-    private var glowFrameSet: GlowFrameSet? = null
-    /**
-     * v3.9.12: グロー時計の対象素材と再生開始時刻（elapsedRealtime）。
-     * 本体の AnimatedImageDrawable は start() からの経過時間で表示
-     * フレームが決まるため、同じ起点・同じ実尺でフレーム番号を引けば
-     * 形は常に表示中フレームと一致する。開始の記録は、全ての再生
-     * 開始点が通る armAnimWatchdog で行う。
-     */
-    private var glowClockResId = 0
-    private var glowClockStartElapsedMs = 0L
-    /**
-     * v3.9.12: フレームセットのキャッシュ（ローテーションで素材が
-     * 戻ってくるため小さな LRU を持つ。読み書きはメインスレッドのみで、
-     * 構築スレッドからは handler 経由で受け取る）。
-     */
-    private val glowFrameCache = LinkedHashMap<Int, GlowFrameSet>()
-    /** v3.9.12: 構築中のフレームセットの素材（重複構築の防止）。 */
-    private val glowBuildInFlight = HashSet<Int>()
-    /** v3.9.12: フレームセット構築専用の単一スレッド（素材デコードと競合させない）。 */
-    private var glowExecutor: java.util.concurrent.ExecutorService? = null
     /** エフェクトの明滅・脈動アニメーター（種別ごとに張り替える）。 */
     private var effectAnimator: ValueAnimator? = null
     private var browserCompletionPlaying = false
@@ -1144,10 +1099,16 @@ class MascotService : Service() {
                 val taskKey = intent.getStringExtra(EXTRA_TASK_KEY)
                 val alreadyRead = taskKey != null &&
                     Prefs.readBrowserTaskIds(this).contains(taskKey)
-                if (!alreadyRead) {
-                    if (taskKey != null) pendingBrowserCompletionKeys.add(taskKey)
+                if (!alreadyRead && (taskKey == null || pendingBrowserCompletionKeys.add(taskKey))) {
                     showBrowserCompletionStatus()
                     playBrowserCompletion()
+                }
+            }
+            ACTION_CLEAR_LOCAL_APPROVAL -> {
+                val id = intent.getStringExtra(EXTRA_APPROVAL_ID)
+                if (id != null && id in approvalRequestIds) {
+                    val queueChanged = resolveApprovalRequest(id)
+                    if (queueChanged && isOverlayShown) syncBubbleView()
                 }
             }
             ACTION_WORKING_ALIVE -> {
@@ -1215,19 +1176,13 @@ class MascotService : Service() {
         statusTimeout = null
         browserTimeout?.let { handler.removeCallbacks(it) }
         browserTimeout = null
+        handler.removeCallbacks(browserCompletionReadRunnable)
+        pendingApprovalIds = emptyList()
         // v3.0: 素材デコード用スレッドを畳む（保留中のデコード結果は世代管理で
         // 破棄されるため、ここでは新規投入を止めるだけでよい）
         animGen++
         decodeExecutor?.shutdownNow()
         decodeExecutor = null
-        // v3.9.12: フレームセット構築スレッドとキャッシュも畳む
-        glowExecutor?.shutdownNow()
-        glowExecutor = null
-        glowBuildInFlight.clear()
-        for (set in glowFrameCache.values) set.recycle()
-        glowFrameCache.clear()
-        glowFrameSet = null
-        glowClockResId = 0
         stopBreathing()
         removeOverlayView()
         isRunning = false
@@ -1339,6 +1294,7 @@ class MascotService : Service() {
                         // 即時に反映する。本文なしの開始でも切り替わる
                         // よう、吹き出しの有無に依らず再解決する（§58、P2-2）。
                         approvalRequestIds.add(sp.payload)
+                        pendingApprovalIds = approvalRequestIds.toList()
                         // v3.9.14: 開始時刻の記録と120秒の安全側解除は廃止
                         // （subtask 801）。承認が確認されるまで光り続ける。
                         refreshEffect()
@@ -1357,7 +1313,6 @@ class MascotService : Service() {
                         // 承認待ちの終了: 同じ要求IDの分だけ解除する
                         // v3.8.1: 最後の要求が終われば、その時点で有効な
                         // 下位の状態（ブラウザ・作業中など）へ戻す（§58、P2-2）
-                        approvalRequestIds.remove(sp.payload)
                         // v3.8.4: 同じ要求IDの未表示の開始通知を取り
                         // 下げる（仕様書 §61、レビュー第4回 P2）。
                         // 解決済みの開始通知が、未解決の要求の通知
@@ -1366,18 +1321,7 @@ class MascotService : Service() {
                         // v3.8.5: 判定は「実際に表示されたか（shown）」
                         // で行う（§62、レビュー第5回 P2）。キューが
                         // 変わったら、後段で表示同期をかける（§62、P3）。
-                        bubbleQueueChanged =
-                            withdrawUndisplayedApprovalStart(sp.payload)
-                        refreshEffect()
-                        refreshAnimState()
-                        // v3.8.2: 最後の要求が解決したら、承認待ちの間
-                        // 止めていた吹き出しの自動進行を再開する（仕様書
-                        // §59、レビュー第2回 P2）。本文なしの終了では
-                        // 後段の表示同期が走らないため、ここでタイマーを
-                        // 張り直す。本文ありの場合は後段の syncBubbleView
-                        // でも張られるが、張り替え式なので二重には
-                        // ならない。
-                        if (approvalRequestIds.isEmpty()) refreshBubbleTimer()
+                        bubbleQueueChanged = resolveApprovalRequest(sp.payload)
                         previewOverride = sp.displayText.ifBlank { "承認待ちが終わりました" }
                         if (!hidden && !suppressed && sp.displayText.isNotBlank()) {
                             bubbleText = sp.displayText
@@ -1611,8 +1555,8 @@ class MascotService : Service() {
     // (b)(c) は時間ではなく出来事による解除なので残す。(b) は会話が承認の
     // 先へ進んだこと、(c) は本人がチャットを開いて確認しに行ったことを
     // 意味するため、どちらも「承認が確認される」経路に当たる。
-    // なお描画側に時間減衰はない: startEffectPattern の承認アニメーターは
-    // INFINITE 繰り返しで、GlowView の明滅は alpha 95〜150 の波のまま
+    // 描画側に時間減衰はない。承認アニメーターは INFINITE 繰り返しで、
+    // グローの明滅は alpha 95〜150 の波のまま
     // 薄れたり消えたりしない（v3.9.13 の穏やかな色・濃さは維持）。
     // 残る注意点: #承認終了タグが失われ、かつ通常メッセージも届かず、
     // チャットも開かれない場合は、グローは残り続ける（仕様として割り切る。
@@ -1622,11 +1566,23 @@ class MascotService : Service() {
     // 開始・終了タグがどちらも届かないことがある。その間の承認待ちは
     // 検知できない（仕様として割り切る。離席中のケースに効く仕組み）。
 
+    /** 終了タグと設定画面から、指定された要求だけを解除する。 */
+    private fun resolveApprovalRequest(id: String): Boolean {
+        approvalRequestIds.remove(id)
+        pendingApprovalIds = approvalRequestIds.toList()
+        val queueChanged = withdrawUndisplayedApprovalStart(id)
+        refreshEffect()
+        refreshAnimState()
+        if (approvalRequestIds.isEmpty()) refreshBubbleTimer()
+        return queueChanged
+    }
+
     /** (b)(c) 用の一括解除。通常メッセージの到着と、チャットを開く操作から呼ぶ。 */
     private fun clearAllApprovalRequests(reason: String) {
         if (approvalRequestIds.isEmpty()) return
         val ids = approvalRequestIds.toList()
         approvalRequestIds.clear()
+        pendingApprovalIds = emptyList()
         for (id in ids) withdrawUndisplayedApprovalStart(id)
         Log.d("ApprovalSafety", "clear all ($reason): $ids")
         refreshEffect()
@@ -1669,565 +1625,56 @@ class MascotService : Service() {
         else -> EFFECT_NONE
     }
 
-    /**
-     * v3.8: 状態エフェクトの表示を現在の状態へ同期する。
-     * 優先度は 承認待ち ＞ ブラウザ完了 ＞ ブラウザ作業中 ＞ 作業中。同時に有効な状態が
-     * 複数あっても、出すのは最優先の1種だけ（排他表は仕様書 §57）。
-     * 種別が変わらなければ、位置の追従だけを行う。
-     */
+    /** 最優先の状態だけを、描画済みの本体に適用する。 */
     private fun refreshEffect() {
         if (browserCompletionPlaying && approvalRequestIds.isNotEmpty()) {
             cancelReactHop()
             startBreathing()
         }
+        if (glowView == null) return
         val kind = resolveEffectKind()
-        val view = effectView
-        if (view == null) {
-            // ビューが無い間（未表示）は種別だけ保持しておく
-            effectKind = kind
-            return
-        }
-        if (kind == EFFECT_NONE) {
-            effectAnimator?.cancel()
-            effectAnimator = null
-            effectKind = EFFECT_NONE
-            view.visibility = View.GONE
-            return
-        }
-        view.kind = kind
-        view.visibility = View.VISIBLE
-        // v3.9.8: ブラウザ完了グローは入場時に alpha=0 へ落とし、跳ね演出が
-        // pulse（終端は sin(π)=0）で駆動するため、そのままでは他種別へ
-        // 移っても alpha=0 のまま残りグローが一切見えなくなる。完了以外
-        // の種別では必ず不透明へ戻す。
-        if (kind != EFFECT_BROWSER_COMPLETED) view.alpha = 1f
-        if (kind != effectKind) {
-            Log.i(
-                "GlowDiag",
-                "kind change -> $kind view=${view.width}x${view.height} " +
-                    "alpha=${view.alpha} silhouette=${glowSilhouette != null} " +
-                    "silhouetteRes=$glowSilhouetteRes fallback=$glowSilhouetteFallback " +
-                    "res=$currentAssetRes"
-            )
-        }
-        layoutEffectView()
-        if (kind == EFFECT_BROWSER_COMPLETED) {
-            if (effectKind != kind) {
-                effectAnimator?.cancel()
-                effectAnimator = null
-                effectKind = kind
-                view.alpha = 0f
-            }
-            return // 光は跳ねと同じ一回限りのアニメーターで進める。
-        }
-        if (kind != effectKind || effectAnimator == null) {
-            effectKind = kind
-            startEffectPattern(kind)
-        }
-    }
-
-    /**
-     * v3.8: 印を本体の描画領域（表示中素材の不透明外接矩形）の右上へ
-     * 追従配置する。サイズは表示枠幅の約17%（12〜30dp）に抑え、豆粒
-     * サイズでも輪郭や表情を覆わないようにする。位置は窓内座標で
-     * 計算するため、本体の移動には自動で追従する。素材が切り替わった
-     * とき（completeStateFade）とサイズ変更時（applyWindowGeometry）
-     * に呼び直す。
-     */
-    /**
-     * v3.9.6: グロービューを本体の表示枠いっぱいに合わせる（subtask 690）。
-     * グローはキャラの描画に追随するため、位置は artwork の原点に固定し、
-     * サイズだけを表示枠へ合わせ直す。素材切替・サイズ変更・スライド到着で
-     * 呼び直されるのは従来どおり。
-     */
-    private fun layoutEffectView() {
-        val view = effectView ?: return
-        val frameW = overlayWidthPx()
-        val frameH = overlayHeightPx()
-        if (frameW <= 0 || frameH <= 0) return
-        val lp = (view.layoutParams as? FrameLayout.LayoutParams)
-            ?: FrameLayout.LayoutParams(frameW, frameH)
-        if (lp.width != frameW || lp.height != frameH) {
-            lp.width = frameW
-            lp.height = frameH
-            lp.leftMargin = 0
-            lp.topMargin = 0
-            view.layoutParams = lp
-        }
-        updateGlowSilhouette()
-        view.invalidate()
-    }
-
-    /**
-     * v3.9.8: 表示中素材のシルエットをフレーム寸法の Bitmap へ
-     * ラスタライズする（GlowView の描画元）。レイヤーの Drawable を
-     * FIT_CENTER 矩形（レイヤー ImageView と同じ計算＋素材オフセット）
-     * で一度だけ描き、不透明画素の有無で成否を検証する。AnimatedImage
-     * Drawable の他キャンバス描画が不発だった場合は、素材の静止画
-     * デコード（先頭フレーム）へフォールバックする。素材切替・隅移動・
-     * サイズ変更で呼び直される（layoutEffectView／layoutMascotArtwork）。
-     * v3.9.12: この静止シルエットは、フレーム単位セット
-     * （buildGlowFrameSet）が完成するまでの暫定と、セットが作れない
-     * 素材・静止画表示時のフォールバックという位置づけになった。
-     */
-    private fun updateGlowSilhouette() {
-        val frameW = overlayWidthPx()
-        val frameH = overlayHeightPx()
-        if (frameW <= 0 || frameH <= 0) return
-        val layer = layerViews.getOrNull(currentLayerIdx)
-            ?: layerViews.getOrNull(settledLayerIdx)
-        val d = layer?.drawable
-        val resId = currentAssetRes
-        if (d == null) {
-            glowSilhouette = null
-            glowSilhouetteRes = 0
-            glowSilhouetteFallback = false
-            return
-        }
-        val bmp = Bitmap.createBitmap(frameW, frameH, Bitmap.Config.ARGB_8888)
-        var opaque = drawGlowSilhouetteInto(bmp)
-        var fallback = false
-        if (opaque == 0 && resId != 0) {
-            // AnimatedImageDrawable の描画が不発な環境向け: 静止画の
-            // 先頭フレームからシルエットを作る（形は素材内でほぼ共通）。
-            val frame = try {
-                BitmapFactory.decodeResource(resources, resId)
-            } catch (e: Exception) {
-                null
-            }
-            if (frame != null) {
-                val rect = glowDrawableRect(frame.width, frame.height, frameW, frameH)
-                val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-                Canvas(bmp).drawBitmap(frame, null, rect, paint)
-                opaque = countGlowOpaqueSamples(bmp)
-                fallback = opaque > 0
-                if (frame !== bmp) frame.recycle()
-            }
-        }
-        glowSilhouette = if (opaque > 0) bmp else null
-        glowSilhouetteRes = resId
-        glowSilhouetteFallback = fallback
-        Log.i(
-            "GlowDiag",
-            "silhouette res=$resId opaqueSamples=$opaque fallback=$fallback " +
-                "size=${frameW}x$frameH drawable=${d.javaClass.simpleName}"
-        )
-        effectView?.invalidate()
-    }
-
-    /**
-     * 表示中レイヤーの Drawable を、フレーム寸法の Bitmap へ
-     * シルエットとしてラスタライズし、不透明サンプル数を返す。
-     * updateGlowSilhouette（素材切替時）だけが使う。Drawable の
-     * bounds／alpha／colorFilter は描画後に必ず元へ戻す。
-     * v3.9.12: v3.9.10 で入れた「描画ごとの追随」での共用は廃止した
-     * （描画パスの負荷が本体を固まらせる原因だったため）。
-     */
-    private fun drawGlowSilhouetteInto(bmp: Bitmap): Int {
-        val layer = layerViews.getOrNull(currentLayerIdx)
-            ?: layerViews.getOrNull(settledLayerIdx)
-        val d = layer?.drawable ?: return 0
-        val iw = d.intrinsicWidth
-        val ih = d.intrinsicHeight
-        if (iw <= 0 || ih <= 0) return 0
-        val rect = glowDrawableRect(iw, ih, bmp.width, bmp.height)
-        val oldBounds = Rect(d.bounds)
-        val oldFilter = d.colorFilter
-        val oldAlpha = d.alpha
-        try {
-            d.colorFilter = null
-            d.alpha = 255
-            d.setBounds(
-                rect.left.toInt(), rect.top.toInt(),
-                rect.right.toInt(), rect.bottom.toInt()
-            )
-            d.draw(Canvas(bmp))
-        } finally {
-            d.setBounds(oldBounds)
-            d.colorFilter = oldFilter
-            d.alpha = oldAlpha
-        }
-        return countGlowOpaqueSamples(bmp)
-    }
-
-    /**
-     * v3.9.12: 本体の再生開始に合わせてグロー時計を開始する。
-     * armAnimWatchdog（全ての再生開始点が通る）から、現在レイヤーの
-     * Drawable の開始時のみ呼ばれる。フレームセットがキャッシュに
-     * 無ければ構築を開始する（完成までは静止シルエットで表示する）。
-     *
-     * v3.9.10 の「GlowView の描画のたびに表示中 Drawable を別
-     * キャンバスへ再描画してシルエットを作り直す」方式は廃止した。
-     * エフェクトの明滅アニメーターが vsync 頻度で GlowView を
-     * invalidate するため、描画のたびに「フレーム寸法 Bitmap の
-     * 消去＋アニメ WebP 1フレーム分のソフト描画＋全画素 getPixel
-     * 走査」がメインスレッドで走り、本体側の描画・無効化処理が
-     * 飢餓状態になって本体だけ固まって見えた（本人の実機報告
-     * 「グローだけ動いて本体が固まってる」）。さらに描画順はグローが
-     * 本体より先のため、境界を跨ぐとシルエットが1フレームずれる
-     * 構造でもあった。v3.9.12 ではシルエットを素材の全フレーム分
-     * 事前に作り、本体と同じ時計で選ぶだけにする。
-     */
-    private fun noteGlowPlaybackStarted(resId: Int) {
-        glowClockResId = resId
-        glowClockStartElapsedMs = SystemClock.elapsedRealtime()
-        val cached = glowFrameCache.remove(resId)
-        if (cached != null) {
-            // LRU: 末尾へ付け直してから適用する
-            glowFrameCache[resId] = cached
-            glowFrameSet = cached
-            effectView?.invalidate()
-            return
-        }
-        if (glowFrameSet?.resId == resId) return
-        glowFrameSet = null
-        requestGlowFrameSet(resId)
-    }
-
-    /** v3.9.12: フレームセットの構築を専用スレッドへ依頼する。 */
-    private fun requestGlowFrameSet(resId: Int) {
-        if (!glowBuildInFlight.add(resId)) return
-        val exec = glowExecutor ?: java.util.concurrent.Executors
-            .newSingleThreadExecutor { r ->
-                Thread(r, "glow-frame-builder").apply { isDaemon = true }
-            }.also { glowExecutor = it }
-        exec.execute {
-            val set = buildGlowFrameSet(resId)
-            handler.post {
-                glowBuildInFlight.remove(resId)
-                if (set == null) {
-                    Log.i(
-                        "GlowDiag",
-                        "frame set unavailable res=$resId (static silhouette)"
-                    )
-                    return@post
-                }
-                glowFrameCache[resId] = set
-                while (glowFrameCache.size > GLOW_FRAME_CACHE_MAX) {
-                    val eldestKey = glowFrameCache.keys
-                        .firstOrNull { it != glowClockResId } ?: break
-                    glowFrameCache.remove(eldestKey)?.recycle()
-                }
-                if (resId == glowClockResId && rootView != null) {
-                    glowFrameSet = set
-                    effectView?.invalidate()
-                }
-                Log.i(
-                    "GlowDiag",
-                    "frame set ready res=$resId frames=${set.frames.size} " +
-                        "total=${set.totalMs}ms"
-                )
-            }
-        }
-    }
-
-    /**
-     * v3.9.12: 素材 WebP を全フレーム合成し、フレーム単位のシルエット
-     * セットを作る（バックグラウンドスレッドで呼ぶ）。ANMF チャンクを
-     * 自前で解析し、各フレームを VP8X 付きの単体 WebP へ包んで
-     * デコードし、disposal（bit0: 前フレーム矩形を透明へ戻す）／
-     * blending（bit1: 0=アルファ合成、1=上書き）の意味どおりに
-     * キャンバスへ合成する。この合成ロジックは libwebp の合成結果と
-     * 全フレーム画素一致（差分0）で検証済み（2026-11-21、検証対象は
-     * idle／work／browser／drag_release／arrival の5素材・全フレーム。
-     * qc_v3912 参照）。失敗時は null を返し、呼び出し側は静止
-     * シルエットのままにする。
-     */
-    private fun buildGlowFrameSet(resId: Int): GlowFrameSet? {
-        return try {
-            val bytes = resources.openRawResource(resId).use { it.readBytes() }
-            parseGlowWebp(bytes, resId)
-        } catch (e: Exception) {
-            Log.w("GlowDiag", "frame set build failed res=$resId: ${e.message}")
-            null
-        }
-    }
-
-    private fun parseGlowWebp(data: ByteArray, resId: Int): GlowFrameSet? {
-        if (data.size < 20) return null
-        if (String(data, 0, 4) != "RIFF" || String(data, 8, 4) != "WEBP") {
-            return null
-        }
-        var canvasW = 0
-        var canvasH = 0
-        val rawFrames = ArrayList<RawGlowFrame>()
-        var pos = 12
-        while (pos + 8 <= data.size) {
-            val fourcc = String(data, pos, 4)
-            val size = u32leGlow(data, pos + 4)
-            if (size < 0 || pos + 8 + size > data.size) return null
-            when (fourcc) {
-                "VP8X" -> {
-                    if (size < 10) return null
-                    canvasW = u24leGlow(data, pos + 8 + 4) + 1
-                    canvasH = u24leGlow(data, pos + 8 + 7) + 1
-                }
-                "ANMF" -> {
-                    if (size < 16) return null
-                    val p = pos + 8
-                    val flags = data[p + 15].toInt() and 0xFF
-                    rawFrames.add(
-                        RawGlowFrame(
-                            x = u24leGlow(data, p) * 2,
-                            y = u24leGlow(data, p + 3) * 2,
-                            w = u24leGlow(data, p + 6) + 1,
-                            h = u24leGlow(data, p + 9) + 1,
-                            durMs = u24leGlow(data, p + 12).toLong(),
-                            dispose = flags and 1 != 0,
-                            noBlend = flags and 2 != 0,
-                            imgOff = p + 16,
-                            imgLen = size - 16
-                        )
-                    )
-                }
-            }
-            pos += 8 + size + (size and 1)
-        }
-        if (canvasW <= 0 || canvasH <= 0 || rawFrames.isEmpty()) return null
-        // シルエット解像度とメモリ予算。グローは柔らかい光なので低解像度で
-        // 足りる。長尺素材は予算内に収まるようフレームを間引く（間引きは
-        // 開始時刻を保持するため、形の遅れは間引き幅が上限になる）。
-        val scale = minOf(
-            1f,
-            GLOW_SIL_MAX_DIM.toFloat() / maxOf(canvasW, canvasH)
-        )
-        val silW = (canvasW * scale).toInt().coerceAtLeast(1)
-        val silH = (canvasH * scale).toInt().coerceAtLeast(1)
-        var step = 1
-        while (rawFrames.size / step > 1 &&
-            (rawFrames.size / step).toLong() * silW * silH > GLOW_SIL_BUDGET_PX
-        ) {
-            step *= 2
-        }
-        val canvasBmp = Bitmap.createBitmap(
-            canvasW, canvasH, Bitmap.Config.ARGB_8888
-        )
-        val silPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-        val clearPaint = Paint().apply {
-            xfermode = android.graphics.PorterDuffXfermode(
-                android.graphics.PorterDuff.Mode.CLEAR
-            )
-        }
-        val srcPaint = Paint().apply {
-            xfermode = android.graphics.PorterDuffXfermode(
-                android.graphics.PorterDuff.Mode.SRC
-            )
-        }
-        val canvasC = Canvas(canvasBmp)
-        val silRect = RectF(0f, 0f, silW.toFloat(), silH.toFloat())
-        val frames = ArrayList<Bitmap>()
-        val starts = ArrayList<Long>()
-        var built: GlowFrameSet? = null
-        try {
-            var t = 0L
-            var prevRect: Rect? = null
-            var prevDispose = false
-            for ((idx, rf) in rawFrames.withIndex()) {
-                if (prevDispose && prevRect != null) {
-                    canvasC.drawRect(prevRect, clearPaint)
-                }
-                val frameBmp = decodeGlowFrameImage(data, rf) ?: return null
-                try {
-                    if (rf.noBlend) {
-                        canvasC.drawBitmap(
-                            frameBmp, rf.x.toFloat(), rf.y.toFloat(), srcPaint
-                        )
-                    } else {
-                        canvasC.drawBitmap(
-                            frameBmp, rf.x.toFloat(), rf.y.toFloat(), null
-                        )
-                    }
-                } finally {
-                    frameBmp.recycle()
-                }
-                if (idx % step == 0) {
-                    val sil = Bitmap.createBitmap(
-                        silW, silH, Bitmap.Config.ALPHA_8
-                    )
-                    Canvas(sil).drawBitmap(canvasBmp, null, silRect, silPaint)
-                    frames.add(sil)
-                    starts.add(t)
-                }
-                prevRect = Rect(rf.x, rf.y, rf.x + rf.w, rf.y + rf.h)
-                prevDispose = rf.dispose
-                t += rf.durMs
-            }
-            if (frames.isNotEmpty()) {
-                built = GlowFrameSet(
-                    resId, canvasW, canvasH,
-                    frames.toTypedArray(), starts.toLongArray(),
-                    maxOf(t, starts.last() + 1)
-                )
-            }
-        } finally {
-            canvasBmp.recycle()
-            if (built == null) for (f in frames) f.recycle()
-        }
-        return built
-    }
-
-    /**
-     * v3.9.12: ANMF の画像チャンク列を VP8X 付きの単体 WebP へ包んで
-     * デコードする。ALPH チャンクを含む場合は VP8X の alpha フラグを
-     * 立てる（VP8X 無しの ALPH 始まりはデコーダが受理しない）。
-     */
-    private fun decodeGlowFrameImage(
-        data: ByteArray,
-        rf: RawGlowFrame
-    ): Bitmap? {
-        if (rf.imgLen < 8) return null
-        val firstFourcc = String(data, rf.imgOff, 4)
-        if (firstFourcc == "VP8X") return null // 想定外の入れ子は諦める
-        val hasAlpha = firstFourcc == "ALPH"
-        val bodyLen = 18 + rf.imgLen
-        val total = 12 + bodyLen + (bodyLen and 1)
-        val out = ByteArray(total)
-        fun putAscii(off: Int, s: String) {
-            for (i in s.indices) out[off + i] = s[i].code.toByte()
-        }
-        fun putU32(off: Int, v: Int) {
-            out[off] = (v and 0xFF).toByte()
-            out[off + 1] = ((v shr 8) and 0xFF).toByte()
-            out[off + 2] = ((v shr 16) and 0xFF).toByte()
-            out[off + 3] = ((v shr 24) and 0xFF).toByte()
-        }
-        fun putU24(off: Int, v: Int) {
-            out[off] = (v and 0xFF).toByte()
-            out[off + 1] = ((v shr 8) and 0xFF).toByte()
-            out[off + 2] = ((v shr 16) and 0xFF).toByte()
-        }
-        putAscii(0, "RIFF")
-        putU32(4, 4 + bodyLen + (bodyLen and 1))
-        putAscii(8, "WEBP")
-        putAscii(12, "VP8X")
-        putU32(16, 10)
-        out[20] = if (hasAlpha) 0x10 else 0x00
-        putU24(24, rf.w - 1)
-        putU24(27, rf.h - 1)
-        System.arraycopy(data, rf.imgOff, out, 30, rf.imgLen)
-        return BitmapFactory.decodeByteArray(out, 0, out.size)
-    }
-
-    private fun u24leGlow(b: ByteArray, o: Int): Int =
-        (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8) or
-            ((b[o + 2].toInt() and 0xFF) shl 16)
-
-    private fun u32leGlow(b: ByteArray, o: Int): Int =
-        (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8) or
-            ((b[o + 2].toInt() and 0xFF) shl 16) or
-            ((b[o + 3].toInt() and 0xFF) shl 24)
-
-    /** v3.9.12: ANMF 1フレーム分の解析結果（画像データは元配列への参照）。 */
-    private class RawGlowFrame(
-        val x: Int,
-        val y: Int,
-        val w: Int,
-        val h: Int,
-        val durMs: Long,
-        val dispose: Boolean,
-        val noBlend: Boolean,
-        val imgOff: Int,
-        val imgLen: Int
-    )
-
-    /**
-     * v3.9.12: 素材1本分のフレーム単位シルエット。素材キャンバス空間で
-     * 低解像度化した ALPHA_8 の列で、cumStartMs[i] がフレーム i の
-     * 開始時刻（素材先頭からの ms）。GlowView は本体と同じ経過時間で
-     * ここを引くため、形は常に表示中フレームと一致する（誤差は再生
-     * 開始タイミングの最大1フレーム分と、間引いた素材では間引き幅）。
-     */
-    private class GlowFrameSet(
-        val resId: Int,
-        val canvasW: Int,
-        val canvasH: Int,
-        val frames: Array<Bitmap>,
-        val cumStartMs: LongArray,
-        val totalMs: Long
-    ) {
-        fun frameIndexAt(elapsedMs: Long): Int {
-            if (elapsedMs <= 0L) return 0
-            if (elapsedMs >= totalMs) return frames.size - 1
-            var lo = 0
-            var hi = frames.size - 1
-            while (lo < hi) {
-                val mid = (lo + hi + 1) / 2
-                if (cumStartMs[mid] <= elapsedMs) lo = mid else hi = mid - 1
-            }
-            return lo
-        }
-
-        fun recycle() {
-            for (f in frames) if (!f.isRecycled) f.recycle()
-        }
-    }
-
-    /** FIT_CENTER 配置の矩形（レイヤー ImageView と同じ計算＋素材オフセット）。 */
-    private fun glowDrawableRect(iw: Int, ih: Int, frameW: Int, frameH: Int): RectF {
-        val scale = minOf(frameW.toFloat() / iw, frameH.toFloat() / ih)
-        val dw = iw * scale
-        val dh = ih * scale
-        val left = artworkOffsetX + (frameW - dw) / 2f
-        val top = artworkOffsetY + (frameH - dh) / 2f
-        return RectF(left, top, left + dw, top + dh)
-    }
-
-    /** シルエットに不透明画素が実在するかをサンプリングで数える。 */
-    private fun countGlowOpaqueSamples(bmp: Bitmap): Int {
-        var count = 0
-        val step = 4
-        var y = 0
-        while (y < bmp.height) {
-            var x = 0
-            while (x < bmp.width) {
-                if (Color.alpha(bmp.getPixel(x, y)) > 10) count++
-                x += step
-            }
-            y += step
-        }
-        return count
-    }
-
-    /**
-     * v3.8: 種別ごとの明滅・脈動パターンを開始する。
-     * - 承認待ち: 最も明瞭な、ゆっくりした明滅（1.8秒周期）＋わずかな脈動
-     * - ブラウザ作業中: 細いリングの弧を回す
-     * - 作業中: 3本のバーの高さを変える（1.2秒周期）
-     */
-    /**
-     * v3.9.6: 種別ごとの明滅パターンを開始する。アニメーターは位相を
-     * グロービューへ渡すだけにし、色・半径・濃さの計算は GlowView 側が
-     * 行う（ビュー自体の alpha や scale は動かさない。輪郭の位置が
-     * 本体とずれないようにするため）。
-     * - 承認待ち: 最も明瞭なゆっくりした明滅（1.8秒周期、強め）
-     * - ブラウザ作業中: 1.0秒周期の穏やかな脈動
-     * - 作業中: 1.2秒周期
-     * - 対応待ち: 1.6秒周期の穏やかな明滅
-     * v3.9.13: 明滅の周期を全体に伸ばして穏やかにした
-     * （承認待ち 2.6秒／ブラウザ 1.7秒／作業中 1.9秒／対応待ち 2.2秒）。
-     */
-    private fun startEffectPattern(kind: Int) {
+        if (kind == effectKind && kind != EFFECT_NONE) return
         effectAnimator?.cancel()
         effectAnimator = null
-        val view = effectView ?: return
+        effectKind = kind
+        renderGlow(0f)
         val duration = when (kind) {
             EFFECT_APPROVAL -> 2600L
             EFFECT_BROWSER -> 1700L
             EFFECT_WAITING -> 2200L
-            else -> 1900L
+            EFFECT_WORKING -> 1900L
+            else -> return
         }
-        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+        effectAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             this.duration = duration
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.RESTART
-            if (kind != EFFECT_APPROVAL) interpolator = LinearInterpolator()
-            addUpdateListener { anim ->
-                val t = anim.animatedValue as Float
-                view.setAnimationPhase(t, anim.currentPlayTime / duration)
+            interpolator = LinearInterpolator()
+            addUpdateListener { renderGlow(it.animatedValue as Float) }
+        }.also { it.start() }
+    }
+
+    private fun renderGlow(phase: Float) {
+        val view = glowView ?: return
+        val color = when (effectKind) {
+            EFFECT_BROWSER -> 0xFF6FA8E8.toInt()
+            EFFECT_WORKING -> 0xFFE57373.toInt()
+            EFFECT_APPROVAL -> 0xFFF2C94C.toInt()
+            EFFECT_WAITING -> 0xFFF0A35E.toInt()
+            EFFECT_BROWSER_COMPLETED -> 0xFF93DCEC.toInt()
+            else -> {
+                view.setGlow(0, 0f, 0)
+                return
             }
         }
-        effectAnimator = animator
-        animator.start()
+        val wave = 0.5 - 0.5 * kotlin.math.cos(phase * 2.0 * Math.PI)
+        val alpha = when (effectKind) {
+            EFFECT_APPROVAL -> (95 + 55 * wave).toInt()
+            EFFECT_BROWSER_COMPLETED -> (140 * phase).toInt()
+            else -> (65 + 30 * wave).toInt()
+        }
+        val radiusDp = if (effectKind == EFFECT_APPROVAL || effectKind == EFFECT_BROWSER_COMPLETED) 6 else 5
+        view.setGlow(color, dp(radiusDp).toFloat(), alpha)
     }
 
     /**
@@ -2381,11 +1828,8 @@ class MascotService : Service() {
         // v3.8: 状態エフェクトの印も畳む（アニメーター停止＋参照解除。§57）
         effectAnimator?.cancel()
         effectAnimator = null
-        effectView = null
+        glowView = null
         effectKind = EFFECT_NONE
-        glowSilhouette = null
-        glowSilhouetteRes = 0
-        glowSilhouetteFallback = false
         removeBubbleView()
         removeBrowserTextWindow()
         // v3.0: 保留中のデコード結果を無効化してから素材を止める
@@ -3137,18 +2581,10 @@ class MascotService : Service() {
         animWrap = wrap
         artwork.addView(wrap)
         artworkContainer = artwork
-        container.addView(artwork)
-        // v3.9.6: 状態エフェクトはエッジグローへ作り替えた（subtask 690）。
-        // グロービューは artwork の最背面（キャラ本体より後ろ）に置き、
-        // キャラのアルファ形状の輪郭だけを光らせる。タッチは受けない。
-        // 表示の同期は refreshEffect が担う。
-        val effect = GlowView(this).apply {
-            visibility = View.GONE
-            isClickable = false
-            isFocusable = false
-        }
-        artwork.addView(effect, 0, FrameLayout.LayoutParams(1, 1))
-        effectView = effect
+        val glow = MascotGlowLayout(this)
+        glow.addView(artwork)
+        glowView = glow
+        container.addView(glow)
         // v2.6: 判定ビューを同じ窓の子として最前面に置く（当たり矩形の範囲だけを占める）
         setupGestureView(container)
 
@@ -3157,6 +2593,7 @@ class MascotService : Service() {
             baseHeightPx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
                 // 座標計算（実画面サイズ）とウィンドウ配置の基準を一致させ、下端見切れを防ぐ
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
@@ -3189,11 +2626,8 @@ class MascotService : Service() {
             // v3.8: エフェクトの印も畳む
             effectAnimator?.cancel()
             effectAnimator = null
-            effectView = null
+            glowView = null
             effectKind = EFFECT_NONE
-            glowSilhouette = null
-            glowSilhouetteRes = 0
-            glowSilhouetteFallback = false
             bubbleView = null
             bubbleText = null
             // v3.8.6: 反映済み本文の記録も解く（§63）
@@ -3367,8 +2801,6 @@ class MascotService : Service() {
             return
         }
         layoutGestureView()
-        // v3.8: サイズが変わったらエフェクトの印も追従させる（§57）
-        layoutEffectView()
         layoutAuxiliaryWindows("geometry")
         // v3.6.1: 位置・サイズが変わったら半透明化の条件も変わる
         updateTopFade()
@@ -3504,8 +2936,6 @@ class MascotService : Service() {
             layer.translationX = artworkOffsetX
             layer.translationY = artworkOffsetY
         }
-        // v3.9.8: 素材オフセットが変わるとシルエットの位置も変わるため作り直す
-        updateGlowSilhouette()
     }
 
     /** 現在描画している素材の矩形。クロスフェード中は新旧2素材の和集合。 */
@@ -4850,14 +4280,6 @@ class MascotService : Service() {
         }
         animWatchdog = watchdog
         handler.postDelayed(watchdog, animDurationMs(resId) + ANIM_WATCHDOG_MARGIN_MS)
-        // v3.9.12: グロー時計も同じ開始点で進める。呼び出し元は全て
-        // 「現在レイヤーの Drawable の再生開始」だが、pinSettledLayer が
-        // 非表示側レイヤーへ resId=0 で張る分だけは対象外にする。
-        if (resId != 0 &&
-            layerViews.getOrNull(currentLayerIdx)?.drawable === drawable
-        ) {
-            noteGlowPlaybackStarted(resId)
-        }
     }
 
     /** v3.1: 見張りタイマーを無効化する（ウィンドウ除去時）。 */
@@ -5084,8 +4506,6 @@ class MascotService : Service() {
         // v3.5.7: フェードが畳まれたので、小窓のアンカー（描画矩形）は
         // 新素材だけの矩形へ戻す
         fadingOutAssetRes = 0
-        // v3.8: 素材が確定したらエフェクトの印も新しい描画領域へ追従（§57）
-        layoutEffectView()
         layoutAuxiliaryWindows("fadeEnd")
         prefetchNext()
     }
@@ -5156,7 +4576,6 @@ class MascotService : Service() {
         if (!animate) {
             fadingOutAssetRes = 0
             pinSettledLayer(incomingIdx)
-            layoutEffectView()
             layoutAuxiliaryWindows("assetSet")
             prefetchNext()
             return
@@ -5193,8 +4612,6 @@ class MascotService : Service() {
         handler.postDelayed(fallback, fadeMs + 100L)
         // v3.5.7: フェード開始で描画矩形が新旧の和集合へ広がるため、
         // 小窓のアンカーを取り直す
-        // v3.8: エフェクトの印も和集合の描画領域へ追従させる（§57）
-        layoutEffectView()
         layoutAuxiliaryWindows("fadeStart")
     }
 
@@ -5238,7 +4655,7 @@ class MascotService : Service() {
         }
         syncBrowserTextWindow()
         handler.removeCallbacks(browserCompletionReadRunnable)
-        handler.postDelayed(browserCompletionReadRunnable, BROWSER_COMPLETION_DISPLAY_MS)
+        handler.postDelayed(browserCompletionReadRunnable, bubbleDurationMsFor(browserCompletionStatusText))
     }
 
     /** v3.9.6: 表示時間を満了した完了タスクを一括で既読化する（subtask 666）。 */
@@ -5668,7 +5085,7 @@ class MascotService : Service() {
 
     private fun playBrowserCompletion() {
         if (!isOverlayShown || suppressed || Prefs.isHidden(this) ||
-            approvalRequestIds.isNotEmpty() || effectView == null
+            approvalRequestIds.isNotEmpty() || glowView == null
         ) return
         playHop(ValueAnimator.ofFloat(0f, 1f), 500L, browserCompletion = true)
     }
@@ -5686,7 +5103,7 @@ class MascotService : Service() {
             val frame = animator.animatedValue as Float
             val rise = if (browserCompletion) {
                 val pulse = kotlin.math.sin(frame * Math.PI).toFloat().coerceAtLeast(0f)
-                effectView?.alpha = pulse
+                renderGlow(pulse)
                 dp(6) * pulse
             } else {
                 frame
@@ -5723,11 +5140,7 @@ class MascotService : Service() {
         browserCompletionPlaying = false
         hop.cancel()
         stopBreathing()
-        // v3.9.8: 完了跳ねの中断時は effectView の alpha が pulse の途中値や
-        // 0 で残る。完了状態はここで畳まれているため不透明へ戻し、表示の
-        // 同期自体は呼び出し側の refreshEffect に任せる（refreshEffect から
-        // 呼ばれる経路もあるので、ここでは再帰させない）。
-        effectView?.alpha = 1f
+
     }
 
     /** 上隅の跳ね・伸縮・傾きを合成し、耳が窓の上辺を越えるフレームだけ補正する。 */
@@ -6204,7 +5617,6 @@ class MascotService : Service() {
             Prefs.setCornerId(this, target)
             layoutMascotArtwork()
             layoutGestureView()
-            layoutEffectView()
         }
         val cp = cornerPoint(target)
         if (cp.first == logicalX && cp.second == logicalY) {
@@ -7662,139 +7074,6 @@ class MascotService : Service() {
      *   一切手を入れていない（速度の受け渡しは追加のみ）。ACTION_CANCEL や
      *   ピンチ移行では速度を発火しない。
      */
-    /**
-     * v3.9.6: 状態エフェクトのエッジグロー（subtask 690。旧 EffectMarkView
-     * の3本バー／青スピナー／「！」バッジは全廃した）。
-     * キャラ本体より背面に敷き、キャラのアルファ形状の輪郭の外側へ
-     * にじむ光を作る。
-     * v3.9.8: 描画方式を変更。v3.9.6 は表示中レイヤーの Drawable を
-     * 単色化（SRC_IN）してずらして再描画する方式だったが、実機では
-     * グローが一切出なかった（AnimatedImageDrawable はネイティブ
-     * -backed で、所有ビュー以外からの bounds／alpha／colorFilter を
-     * 書き換えての再描画が成立しない）。表示中素材のシルエットを
-     * あらかじめ Bitmap へラスタライズしておき（updateGlowSilhouette、
-     * 画素検証と静止画フォールバック付き）、ここではその Bitmap を
-     * 単色化してずらして重ね描きする。通常の drawBitmap なので
-     * 描画の成立が環境に左右されない。シルエットは素材切替のたびに
-     * 作り直されるため、アニメのポーズ変化にも素材単位で追随する。
-     * v3.9.12: 追随はフレーム単位へ作り替えた。素材の全フレームを
-     * 事前に合成した低解像度シルエット列（GlowFrameSet）を、本体の
-     * 再生時計と同じ経過時間で選んで描く。描画パスで Drawable の
-     * 再描画や画素走査は一切しない（v3.9.10 の描画ごと再生成は、
-     * メインスレッドを飽和させて本体を固まらせる原因だった）。
-     * 色: ブラウザ作業中=青 #3399FF、作業中=赤 #FF3333、
-     * 承認待ち=黄色 #FFCC00（太め＋明滅強め）、対応待ち=オレンジ #FF8800、
-     * ブラウザ完了=水色（跳ね演出の一回限り）。
-     * v3.9.13: 本人の実機評価「原色の枠があるだけみたいで不自然・
-     * うるさい」を受けて、見た目だけを穏やかにした。色分けの判別は
-     * 維持したまま彩度を落とした色へ差し替え、濃さ（アルファ）は
-     * 従来の約半分へ、にじみは半径を広げて4段の減衰にし、明滅の
-     * 周期も伸ばした。描画方式（事前生成シルエット＋本体と同じ
-     * 時計で選択）は v3.9.12 のまま無変更。
-     */
-    inner class GlowView(context: Context) : View(context) {
-        var kind: Int = EFFECT_NONE
-            set(value) {
-                field = value
-                invalidate()
-            }
-
-        private var phase = 0f
-
-        private val glowPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-
-        fun setAnimationPhase(phase: Float, cycle: Long) {
-            this.phase = phase
-            invalidate()
-        }
-
-        private fun glowColor(): Int = when (kind) {
-            // v3.9.13: 原色をやめ、色相は保ったまま彩度を落とした
-            // 柔らかい色へ差し替え（判別は色相で維持する）。
-            EFFECT_BROWSER -> 0xFF6FA8E8.toInt()
-            EFFECT_WORKING -> 0xFFE57373.toInt()
-            EFFECT_APPROVAL -> 0xFFF2C94C.toInt()
-            EFFECT_WAITING -> 0xFFF0A35E.toInt()
-            EFFECT_BROWSER_COMPLETED -> 0xFF93DCEC.toInt()
-            else -> 0x00000000
-        }
-
-        /** v3.9.12: フレームセット描画用の使い回し矩形（描画中の確保を避ける）。 */
-        private val glowDstRect = RectF()
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            if (kind == EFFECT_NONE || width <= 0 || height <= 0) return
-            val color = glowColor()
-            if (color == 0) return
-            // 明滅: v3.9.13 で全体に穏やかにした。濃さは従来の約半分、
-            // 脈動の振れ幅も小さい。承認待ちは相対的に一番目立つ
-            // （濃さ・太さとも他より上）という関係は維持する。
-            val wave = 0.5 + 0.5 * kotlin.math.sin(phase * 2.0 * Math.PI - Math.PI / 2)
-            val (baseAlpha, baseRadiusDp) = when (kind) {
-                EFFECT_APPROVAL -> (95 + (55 * wave)).toInt() to (5.5f + 1.5f * wave.toFloat())
-                EFFECT_BROWSER_COMPLETED -> 140 to 6f
-                else -> (65 + (30 * wave)).toInt() to 5f
-            }
-            val radius = baseRadiusDp * resources.displayMetrics.density
-            glowPaint.colorFilter = android.graphics.PorterDuffColorFilter(
-                color, android.graphics.PorterDuff.Mode.SRC_IN
-            )
-            val offsets = arrayOf(
-                -1f to -1f, 0f to -1f, 1f to -1f,
-                -1f to 0f, 1f to 0f,
-                -1f to 1f, 0f to 1f, 1f to 1f
-            )
-            // v3.9.12: 描画パスではシルエットを作らない。フレームセットが
-            // あれば本体と同じ時計で選んだフレームを、無ければ素材切替時に
-            // 作った静止シルエットを描くだけ（drawBitmap のみ）。
-            // フレームセットの ALPHA_8 は SRC_IN フィルタがアルファだけを
-            // 使うため、単色化の結果は従来の ARGB シルエットと同一になる。
-            // v3.9.13: にじみは外へ行くほど薄くなる4段の減衰にした
-            // （従来は2段で輪郭が硬く「枠」に見えた）。外周の到達距離は
-            // 半径×1.8 で、内周ほど濃いが合計でも従来の単段より薄い。
-            val passes = listOf(1.8f to 0.13f, 1.25f to 0.22f, 0.75f to 0.36f, 0.35f to 0.55f)
-            val set = glowFrameSet
-            if (set != null && set.resId == glowClockResId &&
-                set.resId == currentAssetRes
-            ) {
-                val elapsed = SystemClock.elapsedRealtime() -
-                    glowClockStartElapsedMs
-                val bmp = set.frames[set.frameIndexAt(elapsed)]
-                // 配置は本体 ImageView の FIT_CENTER と同じ計算（素材
-                // キャンバス全体を表示枠へ収める矩形＋素材オフセット）。
-                val rect = glowDrawableRect(set.canvasW, set.canvasH, width, height)
-                for ((scaleR, alphaMul) in passes) {
-                    glowPaint.alpha =
-                        (baseAlpha * alphaMul).toInt().coerceIn(0, 255)
-                    val r = radius * scaleR
-                    for ((ox, oy) in offsets) {
-                        glowDstRect.set(rect)
-                        glowDstRect.offset(ox * r, oy * r)
-                        canvas.drawBitmap(bmp, null, glowDstRect, glowPaint)
-                    }
-                }
-            } else {
-                val bmp = glowSilhouette
-                if (bmp != null && glowSilhouetteRes == currentAssetRes) {
-                    // 外側のにじみ: 4段の減衰（外周ほど薄く）。
-                    // シルエット Bitmap はフレーム寸法で配置済みなので、
-                    // ずらしは平行移動だけ。
-                    for ((scaleR, alphaMul) in passes) {
-                        glowPaint.alpha =
-                            (baseAlpha * alphaMul).toInt().coerceIn(0, 255)
-                        val r = radius * scaleR
-                        for ((ox, oy) in offsets) {
-                            canvas.drawBitmap(bmp, ox * r, oy * r, glowPaint)
-                        }
-                    }
-                }
-            }
-            glowPaint.colorFilter = null
-            glowPaint.alpha = 255
-        }
-    }
-
     inner class MascotTouchView(context: Context) : View(context) {
         var onTap: (() -> Unit)? = null
         var onDoubleTap: (() -> Unit)? = null
@@ -8335,6 +7614,7 @@ class MascotService : Service() {
         const val ACTION_WORKING_REMOVED = "jp.hiromu.myuchan.mascot.WORKING_REMOVED"
         const val ACTION_BROWSER_REMOVED = "jp.hiromu.myuchan.mascot.BROWSER_REMOVED"
         private const val ACTION_BROWSER_COMPLETED = "jp.hiromu.myuchan.mascot.BROWSER_COMPLETED"
+        private const val ACTION_CLEAR_LOCAL_APPROVAL = "jp.hiromu.myuchan.mascot.CLEAR_LOCAL_APPROVAL"
         const val ACTION_WORKING_ALIVE = "jp.hiromu.myuchan.mascot.WORKING_ALIVE"
         const val ACTION_BROWSER_ALIVE = "jp.hiromu.myuchan.mascot.BROWSER_ALIVE"
         const val ACTION_UPDATE_SIZE = "jp.hiromu.myuchan.mascot.UPDATE_SIZE"
@@ -8348,6 +7628,7 @@ class MascotService : Service() {
         private const val EXTRA_TITLE = "extra_title"
         private const val EXTRA_BODY = "extra_body"
         private const val EXTRA_BROWSER_TEXT = "extra_browser_text"
+        private const val EXTRA_APPROVAL_ID = "extra_approval_id"
         private const val EXTRA_TASK_KEY = "extra_task_key"
         // v3.7.2: 通知の分類結果（KIND_*）を SpeechListener から伝える（§55）
         private const val EXTRA_KIND = "extra_kind"
@@ -8424,8 +7705,6 @@ class MascotService : Service() {
         /** v3.9.10: 到着後モーションを発火させる最小の実移動距離（dp）。
          *  IME開閉に伴う追随の微小スライドでは発火させない。 */
         private const val ARRIVAL_MOTION_MIN_TRAVEL_DP = 24
-        /** v3.9.6: ブラウザ完了ステータスの表示時間（満了で既読化、subtask 666）。 */
-        private const val BROWSER_COMPLETION_DISPLAY_MS = 5_000L
         /** v3.9.6: 同一ファイル名のダウンロード完了を二重表示しない間隔（subtask 278）。 */
         private const val DOWNLOAD_DEDUPE_WINDOW_MS = 600_000L
 
@@ -8441,12 +7720,6 @@ class MascotService : Service() {
         /** v3.1: 再生見張りタイマーの余裕分。素材の実尺にこれを足した時刻に発火させる。 */
         private const val ANIM_WATCHDOG_MARGIN_MS = 1_500L
 
-        /** v3.9.12: フレーム単位シルエットの最大辺（px、素材キャンバス空間）。 */
-        private const val GLOW_SIL_MAX_DIM = 192
-        /** v3.9.12: フレームセット1件当たりのシルエット総画素数の予算。 */
-        private const val GLOW_SIL_BUDGET_PX = 5_000_000L
-        /** v3.9.12: フレームセットのキャッシュ保持件数。 */
-        private const val GLOW_FRAME_CACHE_MAX = 3
         private const val FG_POLL_INTERVAL_MS = 900L
         private const val IME_POLL_INTERVAL_MS = 250L
 
@@ -9054,18 +8327,23 @@ class MascotService : Service() {
         private fun isBrowserSuccess(title: String, body: String): Boolean {
             fun statusLine(text: String): String = text.trim().lineSequence().first()
                 .trim().trimEnd('.', '。', '!', '！')
-            fun header(line: String): String = line.substringBefore(':').substringBefore('：').trim()
             fun matchesSuccess(line: String, pattern: Regex): Boolean {
-                val status = header(line)
-                val detail = line.substring(status.length).trimStart(' ', '　', ':', '：')
-                return pattern.matches(line) || (pattern.matches(status) &&
-                    !BROWSER_FAILURE_HEADER.matches(detail) && !BROWSER_FAILURE_DETAIL.matches(detail))
+                if (pattern.matches(line)) return true
+                // 完了ラベルの区切りだけを探す。長い返答の本文は走査しない。
+                for (i in 0 until minOf(line.length, 80)) {
+                    if (line[i] !in ":：・·•") continue
+                    if (!pattern.matches(line.substring(0, i).trim())) continue
+                    val detail = line.substring(i + 1).trimStart()
+                    return !BROWSER_FAILURE_HEADER.matches(detail) && !BROWSER_FAILURE_DETAIL.matches(detail)
+                }
+                return false
             }
             val t = statusLine(title)
             val b = statusLine(body)
             if (BROWSER_FAILURE_HEADER.matches(t) || BROWSER_FAILURE_HEADER.matches(b)) return false
+            val browserTitle = BROWSER_LABEL.matches(t) || isBrowserNotification(t, "")
             return matchesSuccess(t, BROWSER_SUCCESS_HEADER) || matchesSuccess(b, BROWSER_SUCCESS_HEADER) ||
-                (BROWSER_LABEL.matches(t) && matchesSuccess(b, BROWSER_SUCCESS_STATUS)) ||
+                (browserTitle && matchesSuccess(b, BROWSER_SUCCESS_STATUS)) ||
                 (BROWSER_LABEL.matches(b) && matchesSuccess(t, BROWSER_SUCCESS_STATUS))
         }
 
@@ -9236,6 +8514,23 @@ class MascotService : Service() {
         @Volatile
         var isOverlayShown: Boolean = false
             private set
+
+        @Volatile
+        var pendingApprovalIds: List<String> = emptyList()
+            private set
+
+        fun clearLocalApproval(context: Context, id: String) {
+            if (!isRunning) return
+            val intent = Intent(context, MascotService::class.java).apply {
+                action = ACTION_CLEAR_LOCAL_APPROVAL
+                putExtra(EXTRA_APPROVAL_ID, id)
+            }
+            try {
+                context.startService(intent)
+            } catch (e: RuntimeException) {
+                Log.w("MascotService", "Unable to clear approval display", e)
+            }
+        }
 
         /**
          * v2.4 機能2: 通知を自動消去してよい状態かどうか（SpeechListener が判定に使う）。
