@@ -1812,10 +1812,21 @@ class MascotService : Service() {
         val wave = 0.5 - 0.5 * kotlin.math.cos(phase * 2.0 * Math.PI)
         val alpha = when (effectKind) {
             EFFECT_APPROVAL -> (95 + 55 * wave).toInt()
+            // subtask 953: 未読（紫）も承認と同じ濃さの帯へ引き上げる。
+            // 紫 CE93D8 は全種で最も淡く彩度が低く、
+            // 従来の 65〜95 帯では RenderEffect 側の減衰（ぼかした
+            // シルエットの alpha との積＋本体に覆われる分）と重なって
+            // 実機で「光っていない」ように見えた（2026-11-22 実機報告と
+            // スクショの画素計測：輪郭外側の色ズレがオレンジ実測の
+            // 約1/4以下）。未読は期限なしで残り続ける唯一の種別なので、
+            // 本人が確実に見られた承認と同じ 95〜150 帯＋半径 6dp に揃える。
+            EFFECT_UNREAD -> (95 + 55 * wave).toInt()
             EFFECT_BROWSER_COMPLETED -> (140 * phase).toInt()
             else -> (65 + 30 * wave).toInt()
         }
-        val radiusDp = if (effectKind == EFFECT_APPROVAL || effectKind == EFFECT_BROWSER_COMPLETED) 6 else 5
+        val radiusDp = if (effectKind == EFFECT_APPROVAL || effectKind == EFFECT_BROWSER_COMPLETED ||
+            effectKind == EFFECT_UNREAD
+        ) 6 else 5
         view.setGlow(color, dp(radiusDp).toFloat(), alpha)
     }
 
@@ -3517,6 +3528,9 @@ class MascotService : Service() {
         val bodyBounds = bodyWindowBounds
         val full = !moving && bodyBounds != null
         val gap = dp(BUBBLE_GAP_DP)
+        // v3.9.20: 吹き出しの縦間隔は専用の bubbleGap（subtask 954）。
+        // gap はステータス小窓の横間隔（statusInnerEdge）用に残す
+        val bubbleGap = dp(BUBBLE_VERTICAL_GAP_DP)
         val safe = safeAreas().auxiliary
         // v3.6.3: アンカー／排除矩形は、表示中1素材の外接矩形ではなく
         // 現プール全素材＋表示中素材の和集合（auxVisualBoundsOnScreen）
@@ -3623,17 +3637,21 @@ class MascotService : Service() {
         val cornerForLayout = currentCorner()
         val cornerLeft = cornerIsLeft(cornerForLayout)
         val cornerTop = cornerIsTop(cornerForLayout)
-        // v3.9.19: 尾の狙い先と吹き出しの端揃えの基準（subtask 928）。
+        // v3.9.19: 尾の狙い先の基準（subtask 928）。
         // プール和集合（visual）は素材ごとの張り出し（しっぽ・耳・
         // 前足）に引っ張られ、その中心はマスコットの見た目の中心
         // から最大で約9dpずれる（実測：承認プール−9.1dp／待機
         // プール+4.7dp／ブラウザプール+3.6dp。qc_bubble_tail2.md）。
-        // 見た目の中心と端は、全素材で共有される基準ポーズ
-        // （フレーム0）から取る。配置の非交差判定には従来どおり
-        // 和集合（visualRect）を使う。
+        // 配置の非交差判定には従来どおり和集合（visualRect）を使う。
         // canvasRect はキャンバス全体の画面上の矩形で、その中心が
-        // 基準ポーズのアルファ重心（実測でキャンバス中心と一致）と
+        // 基準ポーズのアルファ重心（実測でキャンバス中心と一致。
+        // 基準ポーズの不透明外接矩形は左 0.2359／右 0.7897）と
         // 重なるため、尾の狙い先は canvasRect の中心とする。
+        // v3.9.20: 吹き出しの横位置は、v3.9.19 の端揃え（基準ポーズ
+        // の見た目の端へ揃える方式、subtask 928 の本人案）を廃止し、
+        // 尾がこの中心の真上／真下に来るよう、吹き出し自体を中心へ
+        // 合わせる方式へ変更した（subtask 954、本人のやり直し指示。
+        // 候補生成側のコメントと qc_bubble_reposition_954.md）。
         val canvasRect = artworkBoundsInFrame(CANVAS_FULL_BOUNDS)
         canvasRect.offset(
             mascotScreenX() + artworkOffsetX,
@@ -3646,12 +3664,6 @@ class MascotService : Service() {
             )
         }
         val tailAnchorCenterX = canvasRect.centerX()
-        // 吹き出しを揃えるマスコット側の端（基準ポーズの見た目の端）
-        val basePoseEdgeX = if (cornerLeft) {
-            canvasRect.left + BASE_POSE_LEFT_NORM * canvasRect.width()
-        } else {
-            canvasRect.left + BASE_POSE_RIGHT_NORM * canvasRect.width()
-        }
         // ログ・出現アニメーション互換: 吹き出しが右寄せか
         val bubbleOnRight = !cornerLeft
         bubbleHAlign = if (cornerLeft) BubbleHAlign.LEFT else BubbleHAlign.RIGHT
@@ -3711,9 +3723,9 @@ class MascotService : Service() {
                     minOf(frameRect.top, visualRect.top, chosenStatus?.top ?: frameRect.top)
                 }
                 val availH = if (cornerTop) {
-                    bubbleBottomLimit - (rowOuterEdge + gap)
+                    bubbleBottomLimit - (rowOuterEdge + bubbleGap)
                 } else {
-                    (rowOuterEdge - gap) - safe.top
+                    (rowOuterEdge - bubbleGap) - safe.top
                 }
                 // v3.9.6: 横幅の上限は読みやすい幅（画面幅の78%と320dpの
                 // 小さい方。subtask 698）。短文は自然幅のまま測る
@@ -3731,26 +3743,24 @@ class MascotService : Service() {
                         val w = fullSize.first
                         val h = minOf(fullSize.second, availH)
                         if (w > 0 && h >= measureBubbleWithLines(capW, 1).second) {
-                            // v3.9.19: 横は画面端ではなく、マスコット
-                            // （基準ポーズ）のマスコット側の端へ揃える
-                            // （subtask 928、本人案）。揃えた位置が吹き
-                            // 出しの許容範囲（withinBubbleBounds の左右
-                            // 限界）へ収まらない場合だけ、収まる位置まで
-                            // 画面端側へ戻す（従来の端寄せはその場合の
-                            // 安全網として残る）
-                            val alignedX = if (cornerLeft) {
-                                Math.round(basePoseEdgeX)
-                            } else {
-                                Math.round(basePoseEdgeX) - w
-                            }
-                            val x = alignedX.coerceIn(
+                            // v3.9.20: 横は、尾がキャンバス中心
+                            // （tailAnchorCenterX）の真上／真下に来る
+                            // よう、吹き出しの中心をアンカーへ合わせる
+                            // （subtask 954、本人のやり直し指示。
+                            // v3.9.19 の端揃えは廃止）。画面の左右限界
+                            // へはみ出す場合だけ吹き出し自体をクランプ
+                            // する。その場合も尾の窓内位置はアンカーへ
+                            // 追随する（positionBubbleTail）ため、尾が
+                            // 中心からずれることはない
+                            val centeredX = Math.round(tailAnchorCenterX) - w / 2
+                            val x = centeredX.coerceIn(
                                 bubbleLeftLimit,
                                 (bubbleRightLimit - w).coerceAtLeast(bubbleLeftLimit)
                             )
                             val y = if (cornerTop) {
-                                rowOuterEdge + gap
+                                rowOuterEdge + bubbleGap
                             } else {
-                                rowOuterEdge - gap - h
+                                rowOuterEdge - bubbleGap - h
                             }
                             val r = Rect(x, y, x + w, y + h)
                             if (r.withinBubbleBounds() && r.avoidsVisual() && r.avoidsObstacles()) {
@@ -3768,22 +3778,19 @@ class MascotService : Service() {
                         for (lines in BUBBLE_MAX_LINES downTo 1) {
                             val (w, h) = measureBubbleWithLines(capW, lines)
                             if (w <= 0 || h <= 0 || h > availH) continue
-                            // v3.9.19: 横はマスコット（基準ポーズ）の
-                            // マスコット側の端へ揃える（subtask 928、
-                            // 本人案。展開時と同じ規則）
-                            val alignedX = if (cornerLeft) {
-                                Math.round(basePoseEdgeX)
-                            } else {
-                                Math.round(basePoseEdgeX) - w
-                            }
-                            val x = alignedX.coerceIn(
+                            // v3.9.20: 横は尾がキャンバス中心の
+                            // 真上／真下に来るよう、吹き出しの中心を
+                            // アンカーへ合わせる（subtask 954。
+                            // 展開時と同じ規則。経緯は展開側のコメント）
+                            val centeredX = Math.round(tailAnchorCenterX) - w / 2
+                            val x = centeredX.coerceIn(
                                 bubbleLeftLimit,
                                 (bubbleRightLimit - w).coerceAtLeast(bubbleLeftLimit)
                             )
                             val y = if (cornerTop) {
-                                rowOuterEdge + gap
+                                rowOuterEdge + bubbleGap
                             } else {
-                                rowOuterEdge - gap - h
+                                rowOuterEdge - bubbleGap - h
                             }
                             val r = Rect(x, y, x + w, y + h)
                             if (r.withinBubbleBounds() && r.avoidsVisual() &&
@@ -3865,13 +3872,16 @@ class MascotService : Service() {
                     BubblePlacement.BELOW
                 }
                 // v3.9.16: 尾の帯を窓へ足す（subtask 915）。尾はカード
-                // から 7dp だけ出す設計のため、窓はカードより
-                // 尾側へ 7dp だけ高くする。ABOVE（吹き出しが本体の上）では
-                // 下端を、BELOW（吹き出しが本体の下）では上端を伸ばす。
+                // から BUBBLE_TAIL_HALF_DP だけ出す設計のため、窓は
+                // カードより尾側へその分だけ高くする。ABOVE（吹き出し
+                // が本体の上）では下端を、BELOW（吹き出しが本体の下）
+                // では上端を伸ばす。
                 // 伸ばすのは検証（安全領域・本体との非交差）の後なので、
-                // 判定自体はカード矩形のまま行われる。尾の先端は本体方向へ
-                // 7dp 出て、6dp の間隔を 1dp だけ越えて本体の描画矩形の
-                // 余白（4dp）に触れる（不透明ピクセルには届かない）。
+                // 判定自体はカード矩形のまま行われる。
+                // v3.9.20（subtask 954）: 突出 5dp・縦間隔 2dp となり、
+                // 尾の先端は間隔を 3dp だけ越えて本体の描画矩形の
+                // 余白（4dp）の内側に触れる（不透明ピクセルには
+                // 届かない。従来の不変条件を維持）。
                 // 窓の寸法（bubbleWidthPx / bubbleHeightPx）は伸ばした
                 // 後の窓全体の寸法にする。
                 val tailHalf = dp(BUBBLE_TAIL_HALF_DP)
@@ -7004,8 +7014,8 @@ class MascotService : Service() {
         val frame = bubbleView ?: return 0 to 0
         val text = bubbleText
         // カードの上マージンは測定に参加させない。BELOW 時のカード上
-        // マージン（尾の帯 7dp）が測定高へ入ると、配置のたびに窓が
-        // 7dp ずつ伸びるラチェットになるため、測る前に 0 へ戻す
+        // マージン（尾の帯）が測定高へ入ると、配置のたびに窓が
+        // 帯の分だけ伸びるラチェットになるため、測る前に 0 へ戻す
         // （v3.9.16 subtask 915 の対策を維持）。カードの位置と尾の
         // 輪郭は、配置が確定したあと positionBubbleTail が決める。
         // v3.9.19: 尾は背景 Drawable が描くため、測定時に隠す対象は
@@ -7058,6 +7068,12 @@ class MascotService : Service() {
      * （パスの形を守るための下限。既定サイズでは発生しない）。
      * カードの位置（BELOW のときだけ尾の帯だけ下へずらす）は従来
      * どおり。
+     * v3.9.20: 吹き出しの横位置がアンカー中心合わせになった
+     * （subtask 954）。窓ローカルの尾位置は通常は窓幅の中央付近に
+     * 来るため、上記のクランプは、画面端で吹き出し自体がクランプ
+     * された場合でもアンカーとの距離が 23dp を切るような病的な
+     * 形状（極端に狭い窓など）でのみ働く構造的な下限として残る
+     * （成立条件の検討は qc_bubble_reposition_954.md）。
      */
     private fun positionBubbleTail(bubble: Rect, anchorCenterX: Float) {
         val drawable = bubbleOutlineDrawable ?: return
@@ -7764,7 +7780,14 @@ class MascotService : Service() {
                     bubbleAppearPending = false
                     // v3.2: 出現アニメーションの横基点は揃え方向に合わせる
                     // （右端揃えは右端、左端揃えは左端）。縦基点は従来どおり下端。
-                    frame.pivotX = if (bubbleHAlign == BubbleHAlign.LEFT) {
+                    // v3.9.20（subtask 954）: 吹き出しが尾を中心に配置
+                    // されるようになったため、横基点は尾の位置（窓
+                    // ローカル）を優先し、尾位置が未確定の場合だけ
+                    // 従来の揃え方向の端へ倒す
+                    val tailPivotX = bubbleOutlineDrawable?.tailCenterXPx
+                        ?.takeIf { it > 0f }
+                        ?.coerceIn(0f, bubbleWidthPx.toFloat())
+                    frame.pivotX = tailPivotX ?: if (bubbleHAlign == BubbleHAlign.LEFT) {
                         0f
                     } else {
                         bubbleWidthPx.toFloat()
@@ -8727,8 +8750,24 @@ class MascotService : Service() {
          */
         private const val BUBBLE_MIN_READABLE_WIDTH_DP = 120
 
-        /** v2.6: 吹き出しと本体の間隔dp（同窓化後も v2.2 以来の 6dp を維持）。 */
+        /** v2.6: 小窓と本体の間隔dp（同窓化後も v2.2 以来の 6dp を維持）。
+         *  v3.9.20（subtask 954）からはステータス小窓の横間隔
+         *  （statusInnerEdge）専用。吹き出しの縦間隔は
+         *  BUBBLE_VERTICAL_GAP_DP へ分離した（statusInnerEdge は
+         *  visualRect の余白 4dp より大きい間隔を前提に本体の枠から
+         *  位置を決めるため、共通の間隔まで下げるとステータス小窓が
+         *  検証用矩形へ交差しうる）。 */
         private const val BUBBLE_GAP_DP = 6
+
+        /** v3.9.20: 吹き出しと本体の縦間隔dp（subtask 954、本人の
+         *  やり直し指示「吹き出しをもっとキャラに寄せて」）。
+         *  従来の共通間隔 6dp から 2dp へ詰める。尾の突出
+         *  （BUBBLE_TAIL_HALF_DP=5）との差 3dp が、尾先端の検証用
+         *  矩形（visualRect）への入り込み量で、余白
+         *  （AUX_VISUAL_MARGIN_DP=4）以内に収まるため、先端がプール
+         *  和集合の不透明外接矩形へ届かない従来の不変条件を維持
+         *  できる（根拠は qc_bubble_reposition_954.md）。 */
+        private const val BUBBLE_VERTICAL_GAP_DP = 2
 
         /**
          * v2.3: 吹き出し本文の最大行数。名前行を廃した分、v2.2までの5行から8行へ拡大。
@@ -8759,21 +8798,18 @@ class MascotService : Service() {
         private const val BUBBLE_CORNER_RADIUS_DP = 16
         /** v3.9.16: 尾のうちカードから出す高さdp（subtask 915）。
          *  窓を尾側へ広げる量でもある。v3.9.19（subtask 928）からは
-         *  三角の尾の突出量そのものを指す。 */
-        private const val BUBBLE_TAIL_HALF_DP = 7
-        /** v3.9.19: 尾の付け根の半幅dp（subtask 928）。突出量と同値
-         *  にして尾の斜辺を45°に保つ（付け根の全幅は14dp）。 */
+         *  三角の尾の突出量そのものを指す。
+         *  v3.9.20（subtask 954）: 縦間隔を詰めるのに合わせ 7→5 へ
+         *  短縮する。付け根半幅（7dp）は不変のため斜辺は約35.5°に
+         *  なる。縦間隔（2dp）との差 3dp が visualRect の余白
+         *  （4dp）以内に収まり、尾先端が不透明画素へ届かない
+         *  不変条件を維持する。 */
+        private const val BUBBLE_TAIL_HALF_DP = 5
+        /** v3.9.19: 尾の付け根の半幅dp（subtask 928）。当初は突出量
+         *  と同値にして尾の斜辺を45°に保った（付け根の全幅は14dp）。
+         *  v3.9.20（subtask 954）で突出量が 5dp へ変わり、斜辺は
+         *  約35.5°になる。付け根の全幅は不変。 */
         private const val BUBBLE_TAIL_BASE_HALF_DP = 7
-        /** v3.9.19: 基準ポーズ（全素材のフレーム0で共通の基本姿勢）
-         *  の不透明外接矩形の左端・右端（キャンバス780x779に対する
-         *  正規化座標。2026-11-22 に同梱素材のフレーム0を実測し、
-         *  idle_main／msg_normal1／msg_normal5／browser_typing／
-         *  work_main で一致を確認）。吹き出しの端揃えの基準に使う。
-         *  なお基準ポーズのアルファ重心は実測で 0.4999〜0.5003 と
-         *  キャンバス中心と一致するため、「マスコットの中心」は
-         *  キャンバス中心として扱う（subtask 928、qc_bubble_tail2.md）。 */
-        private const val BASE_POSE_LEFT_NORM = 0.2359f
-        private const val BASE_POSE_RIGHT_NORM = 0.7897f
         private const val BUBBLE_BODY_TEXT_SP = 14f
 
         /** v3.5.7: 小窓の安全領域マージンdp（システムバー・カットアウトを除いた領域へさらに取る余白）。 */

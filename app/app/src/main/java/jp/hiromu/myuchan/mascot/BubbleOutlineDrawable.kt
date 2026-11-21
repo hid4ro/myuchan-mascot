@@ -20,7 +20,9 @@ import android.graphics.drawable.Drawable
  * 本 Drawable は吹き出し窓（frame）の背景として、カード領域の
  * 角丸四角と尾の三角を1本の閉パスで描き、塗りと枠線をそのパス
  * に対して1回ずつ掛けるため、継ぎ目の線は構造的に出ない。尾は
- * 先端まで尖った三角（突出＝付け根半幅で斜辺45°）になる。
+ * 先端まで尖った三角になる（斜辺の角度は突出量と付け根半幅の比で
+ * 決まる。MascotService の定数では、当初は突出＝付け根半幅で45°、
+ * v3.9.20（subtask 954）からは突出5dp・付け根半幅7dpで約35.5°）。
  *
  * 座標は窓ローカル（Drawable の bounds がそのまま窓全体）。
  * 尾の向きと中心Xは配置計算（MascotService.positionBubbleTail）
