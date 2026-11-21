@@ -264,6 +264,8 @@ class SpeechListener : NotificationListenerService() {
             if (kind == MascotService.KIND_BROWSER && MascotService.isBrowserProgress(body)) {
                 // 実行中通知で通知枠の再利用を判定し、通知キーによる履歴だけを解く。
                 completedBrowserTasks.remove(browserNotificationKey(sbn))
+                // v3.9.6: 再実行が始まったタスクは既読も取り消す（subtask 666）
+                Prefs.forgetReadBrowserTaskId(this, browserNotificationKey(sbn))
             }
             MascotService.showSpeech(this, title, body, kind)
         }
@@ -329,7 +331,9 @@ class SpeechListener : NotificationListenerService() {
             scanActiveStateCards(actives, completed = sbn, completedTaskId = taskId)
         }
         if (cards != null && !cards.hasAnyStateCard) stopAliveRecheck()
-        MascotService.notifyBrowserCompleted(this, cards?.let { it.browserActionText.orEmpty() })
+        MascotService.notifyBrowserCompleted(
+            this, cards?.let { it.browserActionText.orEmpty() }, key
+        )
     }
 
     private fun browserNotificationKey(sbn: StatusBarNotification): String = "notification:${sbn.key}"

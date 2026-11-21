@@ -42,6 +42,9 @@ object Prefs {
     private const val KEY_TOP_FADE_ENABLED = "top_fade_enabled"
     private const val KEY_SCREEN_AVOIDANCE_ENABLED = "screen_avoidance_enabled"
     private const val KEY_VERBOSE_DIAG_LOG_ENABLED = "verbose_diag_log_enabled"
+    /** v3.9.6: 既読化したブラウザ完了タスクのキー（subtask 666）。 */
+    private const val KEY_READ_BROWSER_TASKS = "read_browser_task_ids"
+    private const val MAX_READ_BROWSER_TASKS = 256
 
     /** v3.5: 表示コーナー（ホームコーナー）の値。初回配置と「位置を戻す」の行き先。 */
     const val CORNER_BOTTOM_RIGHT = 0
@@ -236,4 +239,40 @@ object Prefs {
     // 作り直しに伴い削除した（上記ヘッダー参照）。
 
     // v2.6: 診断トグルのアクセサは削除した（上記ヘッダー参照）。
+
+    // ---------- v3.9.6: ブラウザ完了の既読化（subtask 666） ----------
+    // 既読にしたタスクキーを順序付きで永続化する（上限256件、古い順に破棄）。
+    // 区切りは制御文字 U+001F（キー自体には現れない）。
+
+    private fun readBrowserTaskIdList(context: Context): MutableList<String> {
+        val raw = prefs(context).getString(KEY_READ_BROWSER_TASKS, null)
+            ?: return mutableListOf()
+        return raw.split('\u001F').filter { it.isNotEmpty() }.toMutableList()
+    }
+
+    fun readBrowserTaskIds(context: Context): Set<String> =
+        readBrowserTaskIdList(context).toSet()
+
+    fun addReadBrowserTaskIds(context: Context, ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        val list = readBrowserTaskIdList(context)
+        for (id in ids) {
+            list.remove(id)
+            list.add(id)
+        }
+        while (list.size > MAX_READ_BROWSER_TASKS) list.removeAt(0)
+        prefs(context).edit()
+            .putString(KEY_READ_BROWSER_TASKS, list.joinToString("\u001F"))
+            .apply()
+    }
+
+    /** タスクが再び実行中になったら既読を取り消す（次の完了を再表示するため）。 */
+    fun forgetReadBrowserTaskId(context: Context, id: String) {
+        val list = readBrowserTaskIdList(context)
+        if (list.remove(id)) {
+            prefs(context).edit()
+                .putString(KEY_READ_BROWSER_TASKS, list.joinToString("\u001F"))
+                .apply()
+        }
+    }
 }

@@ -1,10 +1,18 @@
 #!/bin/bash
-# みゅーちゃん常駐 手動ビルドスクリプト（v3.9.5対応）
+# v3.9.14: versionCode 71。承認待ちグローの持続化（subtask 801、2026-11-21 本人希望）: 承認待ちの120秒の安全側解除（v3.9.6 subtask 650 (a)）を廃止し、#承認終了タグ・通常メッセージ到着・チャットを開く操作でのみ解除する。描画側（無限繰り返しの明滅・v3.9.13の穏やかな色）は無変更。素材は無変更（コードのみ）。
+# v3.9.13: versionCode 70。到着モーションの速度正規化（素材の作り替えのみ: サンプリング step8→step2・45ms→55ms、39フレーム×55ms=2,145ms。実効速度は通常アニメの約7倍→約2.7倍）と、グローの穏やか化（彩度を落とした色・アルファ約半分・にじみ4段減衰・明滅周期の延長）。描画方式と色分けは v3.9.12 のまま。
+# v3.9.12: versionCode 69。グロー同期バグの修正: v3.9.10 の「描画のたびに表示中 Drawable を再描画してシルエットを作り直す」方式を廃止（明滅アニメーターの vsync 頻度 invalidate のたびに、フレーム寸法 Bitmap の消去＋WebP 1フレームのソフト描画＋全画素 getPixel 走査がメインスレッドで走り、本体の描画が飢餓して「グローだけ動いて本体が固まる」状態になっていた）。代わりに素材 WebP の ANMF を自前解析して全フレーム合成した低解像度シルエット列（ALPHA_8、キャッシュ3件）を事前に作り、本体と同じ再生時計（armAnimWatchdog の開始点）でフレームを選んで描く。合成ロジックは libwebp の合成結果と全フレーム画素一致で検証済み。到着モーション・タップ導線など v3.9.11 の他挙動は無変更。
+# v3.9.11: versionCode 68。到着後モーションを逆再生方式のフレーム素材ワンショットへ作り替え（anim_arrival_* 5種: ear/look/paw/tail/sniff、全素材フレーム0＝共通デフォポーズ・最終フレーム＝フレーム0と同一、31フレーム×45ms）。playArrivalMotion のコード変形（scale/translation/rotation）は廃止し、離しワンショットと同型の素材再生へ置換。先行デコードは次番1個だけ保持。v3.9.10 のグロー追随・タップ導線は無変更。
+# v3.9.10: versionCode 67。到着後モーション作り直し（hop／double-hop／stretch／squash／wiggle を動きの種類で分離し、上隅では下方向へ跳ねる）、IME避難・復帰で到着後モーションが出ない問題の修正（到着した隅をモーションへ渡す＋実移動距離の下限＋IME追随の補正スライドでモーションを畳まない）、作業中グローのフレーム追随（シルエットを描画ごとに現在フレームから作り直す）、吹き出し・ステータス小窓タップで対象アプリを開く導線（吹き出し省略中は最終行タップだけ展開、それ以外はチャット。ステータス小窓はタッチ透過を廃止）。
+# みゅーちゃん常駐 手動ビルドスクリプト（v3.9.9対応）
 # 背景: このVMでは生TCP（GradleデーモンIPC）とJavaのHTTPS（依存解決）が
 # サンドボックスのネットワークポリシーで遮断されるため、Gradle assembleDebug が使えない。
 # そのため aapt2 / kotlinc / d8 / zipalign / apksigner を直接使う等価パイプラインでビルドする。
 #
-# v3.9.5: versionCode 62。小窓の配置、角へのスライド、状態エフェクト、
+# v3.9.9: versionCode 66。連続メッセージの切替をクロスフェード化（subtask 773）。自動進行・見返し・×での前進・割り込みで表示メッセージが替わる際、旧本文をフェードアウト（140ms）→透明な間に本文と窓寸法を差し替え→フェードイン（200ms）する。自動進行の仕様（古い順・表示時間で次へ・最新で停止・見返し／展開中は停止・承認割り込み優先）は v3.8 系のまま不変で、単一メッセージでは遷移は発生しない。あわせて吹き出しの端寄せ（同 subtask の追加指示）: 横幅の上限（78%／320dp）は維持し、水平位置は安全領域の余分マージン（8dp）を BUBBLE_EDGE_MARGIN_DP（2dp）まで詰めて画面端へ寄せる（インセット自体は越えない。尾の追随は従来どおり）。
+# v3.9.8: versionCode 65。作業中グロー不発の修正（シルエットの Bitmap ラスタライズ方式＋画素検証・静止画フォールバック、effectView.alpha の復帰漏れ修正、GlowDiag ログ追加）。フリンジ処理済み素材6本を含む。
+# v3.9.7: versionCode 64。移動モーションの作り直し（距離比例の時間・大きな軌跡の膨らみ・無移動でローテーションを消費しない）と、IME避難／復帰のモーション保証（最低520ms・追随もスライド経路）。
+# v3.9.6: versionCode 63。小窓の配置、角へのスライド、状態エフェクト、
 # 吹き出しの幅、ダウンロード通知の認識、上隅での耳切れを更新。
 #
 # v3.9.0での変更点:
@@ -676,7 +684,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 62 --version-name 3.9.5
+  --version-code 71 --version-name 3.9.14
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -704,9 +712,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v395.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v3914.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v395.apk"
-cp "$OUT/myuchan_mascot_v395.apk" ~/workspace/your_files/myuchan_mascot_v395.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v395.apk
-echo "BUILD OK (v3.9.5)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v3914.apk"
+cp "$OUT/myuchan_mascot_v3914.apk" ~/workspace/your_files/myuchan_mascot_v3914.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v3914.apk
+echo "BUILD OK (v3.9.14)"
