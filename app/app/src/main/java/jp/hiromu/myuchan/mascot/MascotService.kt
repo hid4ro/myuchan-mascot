@@ -759,6 +759,12 @@ class MascotService : Service() {
      *  P2）、世代番号と一緒に保持し、到着後の onAnimFinished へ渡す。
      *  見張りタイマー経由など受取時刻が無い場合は -1（処理時刻で代用）。 */
     private var deferredFinishedReceivedAtMs: Long = -1L
+    /** v3.9.20 (subtask 948): リリースの復帰判定（ensureReleaseNotStuck）を
+     *  次の到着まで保留している印。cancelCornerSlide(preserveRelease = true)
+     *  で立て、finishSlideToCorner の末尾（保留分の判定地点）で下ろす。
+     *  復帰が確定した場合（completeReleaseToStatePool）も下ろす。
+     *  詳細は cancelCornerSlide 側のコメント参照。 */
+    private var releaseRecoveryDeferred = false
     /** v3.9.8: スライド中に要求されたクロスフェードの遅延保持（同上）。
      *  デコード完了が移動中に届いても表示は切り替えず、到着後に適用する。 */
     private var deferredCrossfade: DeferredCrossfade? = null
@@ -4959,6 +4965,9 @@ class MascotService : Service() {
      *   いたが、受理経路と後始末を揃えるためこちらへ移した）
      */
     private fun completeReleaseToStatePool() {
+        // v3.9.20 (subtask 948): 復帰が確定した時点で、到着まで保留した
+        // 復帰判定の印は役目を終える
+        releaseRecoveryDeferred = false
         val releaseDrawable = releasePlayDrawable
         if (releaseDrawable != null) {
             disarmAnimWatchdogFor(releaseDrawable)
@@ -6319,6 +6328,21 @@ class MascotService : Service() {
         // v3.9.20 (subtask 942): 遅延素材・遅延終了を全て消費した時点で、
         // リリースが完了不能な状態（保留素材が世代不一致で落ちた等）に
         // 陥っていないか保険をかける（Codex先生レビュー P1-2）
+        // v3.9.20 (subtask 948): cancelCornerSlide(preserveRelease = true)
+        // で保留した復帰判定は、ここが判定地点になる。到着処理（遅延終了
+        // の適用と IME 到着リリースの発火判定）を終えた後のこの保険が
+        // 保留分の判定を兼ねるため、判定前に印を下ろす。復帰した場合も、
+        // まだ再生中で完了見込みがある場合も、保留はこの到着で終わる
+        // （Codex先生 再レビュー3回目 P2）。
+        if (releaseRecoveryDeferred) {
+            releaseRecoveryDeferred = false
+            Log.d(
+                "ReleasePlay",
+                "deferred recovery judged at arrival" +
+                    " gen=$releasePlayGeneration" +
+                    " at=${SystemClock.uptimeMillis()}"
+            )
+        }
         ensureReleaseNotStuck("finishSlideToCorner")
     }
 
@@ -6336,6 +6360,9 @@ class MascotService : Service() {
      * 取り消す文脈（掴み直し・退避・破棄等）では従来どおり破棄し、
      * 完了不能になった場合は末尾の ensureReleaseNotStuck が P1-1 の
      * 復帰処理へ合流させる。
+     * v3.9.20 (subtask 948): ただし preserveRelease の場合、末尾の復帰
+     * 判定そのものは行わず、次の到着まで保留する（Codex先生
+     * 再レビュー3回目 P2。本文末尾の分岐参照）。
      */
     private fun cancelCornerSlide(preserveRelease: Boolean = false) {
         // v3.6.6: 到達後の最終再配置の予約が残っていたら無効化する（§50）
@@ -6383,9 +6410,36 @@ class MascotService : Service() {
         val animator = cornerSlideAnimator
         cornerSlideAnimator = null
         animator?.cancel()
-        // v3.9.20 (subtask 942): 破棄した結果、現在のリリースが完了不能に
-        // なっていたら復帰処理へ合流させる（P1-1／P1-2 の保険）
-        ensureReleaseNotStuck("cancelCornerSlide")
+        if (preserveRelease) {
+            // v3.9.20 (subtask 948): 移動先だけが変わる文脈では、復帰判定を
+            // この場で行わず、次の到着（finishSlideToCorner の末尾）まで
+            // 待たせる（Codex先生 再レビュー3回目 P2）。避難スライド中に
+            // リリース素材が止まり、Android の終了通知が届く前に反転すると、
+            // ここで ensureReleaseNotStuck が先に復帰してしまっていた。
+            // その後に届く終了通知は 945 のガードで正しく棄却されるものの、
+            // 復帰先の finishSlideToCorner には「反転前にリリースが終わった」
+            // という情報が届かず、到着で新しいリリースを開始して二度流しに
+            // なっていた。判定を到着まで待たせれば、反転後に届いた終了通知は
+            // スライド中の遅延として保持され、到着で deferredReleaseEnded
+            // として効く（到着では dragPhase が RELEASE のままのため、
+            // IME 到着リリースの発火条件にも入らない）。通知が一度も届かない
+            // 場合も、到着時の ensureReleaseNotStuck が保険として復帰させる
+            // ため、RELEASE は必ず抜ける。
+            if (dragPhase == DragPhase.RELEASE && !releaseRecoveryDeferred) {
+                releaseRecoveryDeferred = true
+                Log.d(
+                    "ReleasePlay",
+                    "recovery deferred to next arrival" +
+                        " gen=$releasePlayGeneration" +
+                        " at=${SystemClock.uptimeMillis()}"
+                )
+            }
+        } else {
+            releaseRecoveryDeferred = false
+            // v3.9.20 (subtask 942): 破棄した結果、現在のリリースが完了不能に
+            // なっていたら復帰処理へ合流させる（P1-1／P1-2 の保険）
+            ensureReleaseNotStuck("cancelCornerSlide")
+        }
     }
 
 
