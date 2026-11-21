@@ -470,6 +470,11 @@ class MascotService : Service() {
     private var animWatchdogToken: Int = 0
     /** v3.1: 現在張られている見張りタイマー（発火前に進行があれば張り直す）。 */
     private var animWatchdog: Runnable? = null
+    /** v3.9.20 (subtask 945): 現在張られている見張りタイマーの対象素材。
+     *  復帰時に「その再生に張られた見張り」だけを無効化するために
+     *  同一性を保持する（Codex先生 再レビュー P2-2）。armAnimWatchdog で
+     *  張るたびに更新し、disarmAnimWatchdog で解除する。 */
+    private var animWatchdogTarget: android.graphics.drawable.Drawable? = null
     /** v3.5.1: 1周再生を終えた表示中 Drawable（同一性判定用）。ワンショット
      *  素材は再生終了後に最終フレームを保持するのが正しい姿で、pinSettledLayer
      *  が「止まっているから再開する」と誤認して start() すると先頭フレームへ
@@ -494,6 +499,14 @@ class MascotService : Service() {
      *  終了コールバックと見張りタイマーの二重発火から RELEASE 復帰が
      *  二度走るのを防ぐ。再生のたびに playReleaseFromStart が解除する。 */
     private var releaseEndHandledFor: android.graphics.drawable.Drawable? = null
+    /** v3.9.20 (subtask 945): 直近に復帰済み（終了受理または再生不能で
+     *  復帰）の離し素材。復帰後も次の素材のデコードが終わるまで現行
+     *  レイヤーに残るため、その間に遅れて届く終了通知や旧見張りの発火を
+     *  「現在の表示素材の終了」と誤認しないよう、onAnimFinished の
+     *  通常ローテーションの手前で棄却するために保持する（Codex先生
+     *  再レビュー P2-2）。completeReleaseToStatePool で記録し、新しい
+     *  離し再生の開始（playReleaseFromStart）で解除する。 */
+    private var completedReleaseDrawable: android.graphics.drawable.Drawable? = null
     /** v3.9.20 (subtask 939): 現在の離し再生の世代番号（playReleaseFromStart が
      *  releasePlayId を進めた時点の値）。終了通知の受理条件の片方として、
      *  反映時の世代（releasePlayDrawableGen）と、コールバックが捕捉した
@@ -4601,10 +4614,28 @@ class MascotService : Service() {
     private fun armAnimWatchdog(drawable: android.graphics.drawable.Drawable, resId: Int) {
         if (drawable !is AnimatedImageDrawable) return
         val token = ++animWatchdogToken
+        animWatchdogTarget = drawable
+        // v3.9.20 (subtask 945): 離し素材の見張りは、張った時点の離し
+        // 再生の世代番号を捕捉し、発火時に現在の再生の世代と一致する
+        // 場合だけ進ませる（Codex先生 再レビュー P2-3「見張りは今回の
+        // 再生世代に結び付ける」）。世代が進んでいたら、それは前回の
+        // 再生に張られた見張りなので、今回の再生の終了として扱わない。
+        // 張る側の各経路（ケース1・2のクロスフェード、ケース3の明示
+        // リスタート）はいずれも releasePlayDrawable を記録した後に
+        // ここへ来るため、捕捉は現在の再生の世代になる。世代の照合を
+        // 発火側で閉じるのは、見張り経由の終了（endPlayGen = -1）と
+        // コールバック経由の終了を judgeReleaseEnd 側で区別したままに
+        // するため（isRunning による古い終了の棄却はコールバック経由
+        // だけに適用し、見張りの強制進行は妨げない）。
+        val watchdogReleaseGen =
+            if (drawable === releasePlayDrawable) releasePlayGeneration else -1
         animWatchdog?.let { handler.removeCallbacks(it) }
         val watchdog = Runnable {
             if (token != animWatchdogToken) return@Runnable
             if (layerViews[currentLayerIdx]?.drawable !== drawable) return@Runnable
+            if (watchdogReleaseGen >= 0 &&
+                watchdogReleaseGen != releasePlayGeneration
+            ) return@Runnable
             onAnimFinished(drawable)
         }
         animWatchdog = watchdog
@@ -4616,14 +4647,31 @@ class MascotService : Service() {
         animWatchdogToken++
         animWatchdog?.let { handler.removeCallbacks(it) }
         animWatchdog = null
+        animWatchdogTarget = null
+    }
+
+    /**
+     * v3.9.20 (subtask 945): 対象素材に張られた見張りタイマーだけを
+     * 無効化する。離し再生の復帰時に、その再生へ張られた「旧見張り」を
+     * 残さないために使う（Codex先生 再レビュー P2-2）。復帰後も離し
+     * 素材は次の素材のデコードが終わるまで現行レイヤーに残るため、
+     * 旧見張りが生きていると発火時に現行レイヤーと同一と判定され、
+     * 終了済みリリースの終了として通常ローテーションへ入ってしまう。
+     * 別の素材へ張られた見張りには触らない。
+     */
+    private fun disarmAnimWatchdogFor(target: android.graphics.drawable.Drawable) {
+        if (animWatchdogTarget !== target) return
+        disarmAnimWatchdog()
     }
 
     /**
      * 表示中の素材が1周再生を終えたときの処理（メインスレッドで実行される）。
      * 終了コールバック経由のほか、v3.1 では見張りタイマー経由でも呼ばれる。
      * v3.9.20 (subtask 939): endPlayGen は終了コールバックが捕捉した離し
-     * 再生の世代番号（見張りタイマー経由は -1）。RELEASE 分岐での終了の
-     * 受理条件（現在の再生の素材そのもの＋世代一致）に使う。
+     * 再生の世代番号（見張りタイマー経由は -1。離し素材の見張りは、
+     * subtask 945 で張った時点の世代との照合を発火側で行うように
+     * なったため、ここでは従来どおり -1 のまま）。RELEASE 分岐での
+     * 終了の受理条件（現在の再生の素材そのもの＋世代一致）に使う。
      * v3.9.20 (subtask 942): endReceivedAtMs は終了通知を最初に受け取った
      * 時刻（uptimeMillis。見張りタイマー経由など捕捉できない場合は -1）。
      * ケース3の古い終了へのシールドは処理時刻ではなく受取時刻で判定する
@@ -4656,6 +4704,29 @@ class MascotService : Service() {
     ): Boolean {
         if (rootView == null) return false
         if (layerViews[currentLayerIdx]?.drawable !== drawable) return false
+        // v3.9.20 (subtask 945): 復帰済みの離し素材から遅れて届いた終了
+        // 通知は、ここで棄却する。復帰後も次の素材のデコードが終わる
+        // まで離し素材は現行レイヤーに残るため、その間の通知を「現在の
+        // 表示素材が1周した」と誤認すると、保留消費やプール内
+        // ローテーション（承認待ちのような1本プールでは、現行レイヤー
+        // の離し素材自体の start()）が誤って走る（Codex先生 再レビュー
+        // P2-2）。見張りタイマー経由の発火も同じ経路でここへ来る
+        // （復帰時に旧見張りは無効化済みで、これは二重の備え）。
+        // dragPhase が RELEASE の間は現在の再生の終了として
+        // judgeReleaseEnd が判定するため、このガードは対象外にする
+        // （completedReleaseDrawable は新しい再生の開始で解除される）。
+        if (dragPhase != DragPhase.RELEASE &&
+            completedReleaseDrawable != null &&
+            drawable === completedReleaseDrawable
+        ) {
+            Log.d(
+                "ReleasePlay",
+                "late end discarded after recovery gen=$releasePlayGeneration" +
+                    " endGen=$endPlayGen" +
+                    " at=${SystemClock.uptimeMillis()}"
+            )
+            return false
+        }
         // v3.9.8: スライド移動中は再生終了処理を遅延する（本人の補足
         // 2026-11-20 22:07）。ローテーション・先頭への再生し直し・プール
         // 復帰のどれも移動中には行わず、継続中のアニメーションを途切れ
@@ -4799,7 +4870,9 @@ class MascotService : Service() {
      * へ反映済みであること (b) 反映時の世代が現在の再生の世代と一致する
      * こと (c) コールバック経由の場合は、通知が捕捉した世代も現在の再生
      * と一致すること（見張りタイマー経由は、張り直しのたびにトークンで
-     * 無効化されるため世代が担保されており、対象外とする）。
+     * 無効化されるのに加え、離し素材の見張りは張った時点の世代と
+     * 現在の再生の世代が一致しない場合は発火側で止めるため、世代が
+     * 担保されており、対象外とする）。
      * ケース3（同一インスタンスの stop()→start()）では、停止した前回
      * 再生の終了通知が非同期に混ざり得る。登録し直しを stop() の後に
      * 置くことで旧世代として弾けるのが基本だが、新コールバック側へ
@@ -4826,13 +4899,28 @@ class MascotService : Service() {
         val staleStopEnd = endPlayGen >= 0 && ownDrawable &&
             releasePlaySameInstanceRestart &&
             judgeAtMs - releasePlayStartedAtMs < RELEASE_STALE_END_WINDOW_MS
-        if (!ownDrawable || !reflectedGenOk || !carriedGenOk || staleStopEnd) {
+        // v3.9.20 (subtask 945): 500ms の窓は、アプリ内で保留された通知
+        // には効くが、Android 側で配信自体が遅れた通知は窓を越えて
+        // 届く（Codex先生 再レビュー P2-3）。同一インスタンス再利用時、
+        // 今回の再生がまだ再生中（isRunning）なら、その終了通知は
+        // 前回の stop() 由来の古い終了でしかあり得ないため、受取からの
+        // 経過時間にかかわらず棄却する。本物の終了は再生が止まって
+        // から届くため、この条件で本物が弾かれることはない。見張り
+        // タイマー経由（endPlayGen < 0）は、発火時点で再生中でも進行
+        // を強制するのが役目なので対象外とする。
+        val runningStopEnd = endPlayGen >= 0 && ownDrawable &&
+            releasePlaySameInstanceRestart &&
+            (drawable as? AnimatedImageDrawable)?.isRunning == true
+        if (!ownDrawable || !reflectedGenOk || !carriedGenOk ||
+            staleStopEnd || runningStopEnd
+        ) {
             Log.d(
                 "ReleasePlay",
                 "end discarded gen=$releasePlayGeneration" +
                     " endGen=$endPlayGen own=$ownDrawable" +
                     " reflectedGen=$releasePlayDrawableGen" +
                     " staleStop=$staleStopEnd" +
+                    " runningStop=$runningStopEnd" +
                     " where=$where" +
                     " at=${SystemClock.uptimeMillis()}"
             )
@@ -4858,8 +4946,26 @@ class MascotService : Service() {
      * 解除し、終了時点の状態フラグで再解決したプールへ切り替える。
      * onAnimFinished の受理経路と、再生できなかった場合の復帰処理
      * （recoverReleaseWithoutPlayback）で共用する。
+     * v3.9.20 (subtask 945): 復帰の後始末もここへ集約する（Codex先生
+     * 再レビュー P2-2）。復帰後も離し素材は次の素材のデコードが
+     * 終わるまで現行レイヤーに残るため、その間に遅い終了通知や
+     * 旧見張りが届くと、通常ローテーションが現行レイヤーの離し素材を
+     * 再び start() してしまう。復帰の確定時点で:
+     * - この再生に張られた見張りタイマーを無効化する
+     * - 終了済みの離し素材として記録し、後から届く通知を
+     *   onAnimFinished の通常ローテーションの手前で棄却させる
+     * - 反映済み素材の記録を消す（受理対象はもう存在しない。
+     *   subtask 942 では recoverReleaseWithoutPlayback 側で消して
+     *   いたが、受理経路と後始末を揃えるためこちらへ移した）
      */
     private fun completeReleaseToStatePool() {
+        val releaseDrawable = releasePlayDrawable
+        if (releaseDrawable != null) {
+            disarmAnimWatchdogFor(releaseDrawable)
+            completedReleaseDrawable = releaseDrawable
+            releasePlayDrawable = null
+            releasePlayDrawableGen = 0
+        }
         dragPhase = DragPhase.NONE
         // v3.6.1: 離しモーションが終わったらアイドル扱いに戻る
         updateTopFade()
@@ -4887,8 +4993,9 @@ class MascotService : Service() {
                 " reason=$reason" +
                 " at=${SystemClock.uptimeMillis()}"
         )
-        releasePlayDrawable = null
-        releasePlayDrawableGen = 0
+        // v3.9.20 (subtask 945): 反映済み素材の記録の解除・終了済み
+        // リリースとしての記録・旧見張りの無効化は、受理経路と後始末を
+        // 揃えるため completeReleaseToStatePool 側で一括して行う
         completeReleaseToStatePool()
     }
 
@@ -4914,6 +5021,15 @@ class MascotService : Service() {
             if (anim != null && anim.isRunning) return
             // 表示済みだが再生は止まっており、終了処理も走っていない
             // （終了通知が保留の上書き等で落ちた）とみなして復帰する
+            // v3.9.20 (subtask 945): この素材は実質的に1周を終えている。
+            // 最終フレーム保持を記録せずに復帰すると、復帰後のプール
+            // 切替の途中で pinSettledLayer が「止まっているから再開
+            // する」と誤認し、フェードの下で旧リリースを start() して
+            // 先頭へ巻き戻してしまう（Codex先生 再レビュー P2-1）。
+            // 受理経路（onAnimFinished）と揃え、保持と終了処理済みを
+            // 記録してから復帰させる。
+            finishedDrawable = current
+            releaseEndHandledFor = current
             recoverReleaseWithoutPlayback("end lost ($where)")
             return
         }
@@ -6390,6 +6506,10 @@ class MascotService : Service() {
         releasePlayId++
         releasePlayGeneration = releasePlayId
         releaseEndHandledFor = null
+        // v3.9.20 (subtask 945): 新しい再生が始まるので、前回の復帰済み
+        // リリースの記録は解除する（遅い終了の棄却は今回の再生には
+        // 適用しない。今回の終了判定は judgeReleaseEnd が担う）
+        completedReleaseDrawable = null
         // v3.9.20 (subtask 939): 新しい再生の素材はまだ現行レイヤーへ
         // 反映されていない。反映済み素材の記録を消し、その間（特に
         // ケース2のデコード待ち）に届く旧素材の終了通知を、受理対象から
