@@ -3861,6 +3861,36 @@ class MascotService : Service() {
             // する（設計メモの「収まらない場合は保留」）
             chosenBubble = null
         }
+        // v3.9.20 レビュー修正（subtask 977、P2-2）: 尾の帯を含む
+        // 実際の窓での最終確認。ここまでの判定はすべてカード矩形
+        // で行われるが、窓は反映時に尾の帯（BUBBLE_TAIL_HALF_DP）
+        // だけ本体側へ伸びる。吹き出し窓はタッチを受けるため、
+        // 帯の透明部分も含め、伸ばした後の窓が障害物・ステータス
+        // 小窓と交差しないことを最後に確かめる。交差する場合は
+        // 従来どおり吹き出しを保留にする。なお尾の先端が
+        // visualRect の余白（4dp）へ入り込むのは設計どおりの
+        // 不変条件のため、visualRect と安全領域の判定はカード
+        // 矩形のまま変えない（帯は本体側＝内向きにしか伸びない）。
+        val tailBandBubble = chosenBubble
+        if (tailBandBubble != null) {
+            val extendedWindow = Rect(tailBandBubble)
+            val tailBandPx = dp(BUBBLE_TAIL_HALF_DP)
+            // 帯の伸びる向きは反映側の bubblePlacement と同じ規則
+            // （カード中心が visual 中心より上なら ABOVE＝下端を、
+            // 下なら BELOW＝上端を伸ばす）
+            if (tailBandBubble.centerY().toFloat() <= visual.centerY()) {
+                extendedWindow.bottom += tailBandPx
+            } else {
+                extendedWindow.top -= tailBandPx
+            }
+            val tailWindowOk = extendedWindow.avoidsObstacles() &&
+                (chosenStatus == null ||
+                    !Rect.intersects(extendedWindow, chosenStatus))
+            if (!tailWindowOk) {
+                chosenBubble = null
+                chosenBubbleLines = 0
+            }
+        }
         if (wantBubble) {
             val b = chosenBubble
             if (b != null) {
@@ -3876,8 +3906,10 @@ class MascotService : Service() {
                 // カードより尾側へその分だけ高くする。ABOVE（吹き出し
                 // が本体の上）では下端を、BELOW（吹き出しが本体の下）
                 // では上端を伸ばす。
-                // 伸ばすのは検証（安全領域・本体との非交差）の後なので、
-                // 判定自体はカード矩形のまま行われる。
+                // 伸ばすのは検証（安全領域・本体との非交差）の後だが、
+                // 帯を含む実際の窓と障害物・ステータス小窓との交差は
+                // 直前の最終確認（subtask 977、P2-2）で別途確かめて
+                // ある。それ以外の判定はカード矩形のまま行われる。
                 // v3.9.20（subtask 954）: 突出 5dp・縦間隔 2dp となり、
                 // 尾の先端は間隔を 3dp だけ越えて本体の描画矩形の
                 // 余白（4dp）の内側に触れる（不透明ピクセルには
@@ -7074,6 +7106,16 @@ class MascotService : Service() {
      * された場合でもアンカーとの距離が 23dp を切るような病的な
      * 形状（極端に狭い窓など）でのみ働く構造的な下限として残る
      * （成立条件の検討は qc_bubble_reposition_954.md）。
+     * v3.9.20 レビュー修正（subtask 977、P2-1）：上記の下限が
+     * 実際に効く組合せが残っていた。本体はシステムバーと
+     * 切り欠きだけを避け、吹き出しは横のジェスチャー領域も
+     * 避けるため、最小サイズ（64dp）＋ジェスチャー領域 18dp
+     * ＋吹き出し幅 120dp では、付け根中心がアンカーへ届かず
+     * 先端が 9.5dp 内側へずれていた（先生の再計算）。対策として
+     * 先端X（tailTipXPx）を付け根中心から分離し、先端は窓の
+     * 範囲内でのみクランプしてアンカーそのものへ合わせる。
+     * 付け根が届かない場合は尾が斜めになるが、先端はアンカー
+     * に合う（検証は qc_bubble_tail_review_fix_977.md）。
      */
     private fun positionBubbleTail(bubble: Rect, anchorCenterX: Float) {
         val drawable = bubbleOutlineDrawable ?: return
@@ -7099,6 +7141,12 @@ class MascotService : Service() {
             BubbleOutlineDrawable.TailSide.TOP
         }
         drawable.tailCenterXPx = cx
+        // v3.9.20 レビュー修正（subtask 977、P2-1）: 先端は付け根
+        // 中心のクランプ（角丸の直線部分）を受けず、アンカー
+        // そのものへ合わせる。クランプは窓の範囲内だけに留める
+        // ため、付け根が届かない配置でも先端はアンカーに合う
+        drawable.tailTipXPx = (anchorCenterX - bubble.left)
+            .coerceIn(0f, bubble.width().toFloat())
     }
 
     // v3.5.7: 吹き出しの実寸確定と配置は layoutAuxiliaryWindows へ一元化
@@ -7784,8 +7832,12 @@ class MascotService : Service() {
                     // されるようになったため、横基点は尾の位置（窓
                     // ローカル）を優先し、尾位置が未確定の場合だけ
                     // 従来の揃え方向の端へ倒す
-                    val tailPivotX = bubbleOutlineDrawable?.tailCenterXPx
-                        ?.takeIf { it > 0f }
+                    // v3.9.20 レビュー修正（subtask 977）: 基点は尾の
+                    // 先端（アンカーに合う点）を優先し、未設定なら
+                    // 付け根中心へ倒す
+                    val outlineForPivot = bubbleOutlineDrawable
+                    val tailPivotX = (outlineForPivot?.tailTipXPx
+                        ?: outlineForPivot?.tailCenterXPx)
                         ?.coerceIn(0f, bubbleWidthPx.toFloat())
                     frame.pivotX = tailPivotX ?: if (bubbleHAlign == BubbleHAlign.LEFT) {
                         0f

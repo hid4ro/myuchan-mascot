@@ -29,6 +29,14 @@ import android.graphics.drawable.Drawable
  * が表示のたびに設定する。カード領域は、尾のある側に帯
  * （tailBandPx＝尾の突出量）を見込んで bounds から差し引いた
  * 矩形で、実コンテンツ（カード）の配置と一致させる。
+ *
+ * v3.9.20 レビュー修正（subtask 977、P2-1）：尾の先端X
+ * （tailTipXPx）を付け根中心（tailCenterXPx）から分離した。
+ * 付け根は角丸の直線部分に収まる範囲へクランプされるため、
+ * 最小サイズ＋画面端の組合せでは付け根中心がアンカーへ届かず、
+ * 従来は先端も一緒にずれていた（先生の再計算例では 9.5dp）。
+ * 先端は窓の範囲内で独立に置けるようにし、付け根が届かない
+ * 場合は尾が斜めになって先端だけがアンカーに合う形にした。
  */
 class BubbleOutlineDrawable(
     private val fillColor: Int,
@@ -51,8 +59,22 @@ class BubbleOutlineDrawable(
             }
         }
 
-    /** 尾の中心X（窓ローカル座標px）。 */
+    /** 尾の付け根中心X（窓ローカル座標px）。描画時に角丸の
+     *  直線部分へ収まる範囲へクランプされる。 */
     var tailCenterXPx: Float = 0f
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidateSelf()
+            }
+        }
+
+    /** 尾の先端X（窓ローカル座標px、subtask 977）。null のときは
+     *  付け根中心と同じ位置（左右対称の尾）。付け根中心と違い
+     *  角丸の制約を受けず、窓の描画範囲内でのみクランプされる
+     *  ため、付け根がアンカーへ届かない配置でも先端だけを
+     *  アンカーへ合わせられる。 */
+    var tailTipXPx: Float? = null
         set(value) {
             if (field != value) {
                 field = value
@@ -103,13 +125,17 @@ class BubbleOutlineDrawable(
         val lo = left + rad + tailBaseHalfPx
         val hi = right - rad - tailBaseHalfPx
         val cx = if (lo <= hi) tailCenterXPx.coerceIn(lo, hi) else (left + right) / 2f
+        // 先端は付け根中心から独立（subtask 977）。窓の描画範囲
+        // 内でのみ寄せるため、付け根がアンカーへ届かない場合も
+        // 先端はアンカーに合う（尾は斜めになる）
+        val tipX = (tailTipXPx ?: cx).coerceIn(left, right)
 
         path.reset()
         // 上辺（左→右）。TOP の尾はここで上へ折れる
         path.moveTo(left + rad, cardTop)
         if (tailSide == TailSide.TOP) {
             path.lineTo(cx - tailBaseHalfPx, cardTop)
-            path.lineTo(cx, topEdge)
+            path.lineTo(tipX, topEdge)
             path.lineTo(cx + tailBaseHalfPx, cardTop)
         }
         path.lineTo(right - rad, cardTop)
@@ -122,7 +148,7 @@ class BubbleOutlineDrawable(
         // 下辺（右→左）。BOTTOM の尾はここで下へ折れる
         if (tailSide == TailSide.BOTTOM) {
             path.lineTo(cx + tailBaseHalfPx, cardBottom)
-            path.lineTo(cx, bottomEdge)
+            path.lineTo(tipX, bottomEdge)
             path.lineTo(cx - tailBaseHalfPx, cardBottom)
         }
         path.lineTo(left + rad, cardBottom)

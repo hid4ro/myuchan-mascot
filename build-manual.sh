@@ -1,4 +1,5 @@
 #!/bin/bash
+# v3.9.21: versionCode 78。v3.9.20 本体に、subtask 977（v3.9.20レビュー指摘の修正＝954のP2×2）をまとめた版。P2-1 尾の先端X（tailTipXPx）を付け根中心から分離し、最小サイズ＋ジェスチャー領域でも先端がアンカーに合う形へ（拡張シミュレーション6,480ケースでずれ最大0.0dp）。P2-2 尾の帯を含む実際の窓で障害物・ステータス小窓との交差を最終確認（帯に重なる配置では吹き出しを保留）。素材は無変更（コードのみ）。納品前に Codex先生の再レビューを通す手順のため、本ビルド時点では未納品。詳細は qc_v3921_build.md。
 # v3.9.20: versionCode 77。v3.9.19 本体に、subtask 953（紫グロー＝未読の濃さ引き上げ、コミット f0d589b。計数・種別解決の鎖は無傷で、原因は紫ハローの実効的な淡さと特定。renderGlow で未読の alpha を 65〜95→95〜150、ぼかし半径を 5dp→6dp へ）と subtask 954（吹き出しの寄せ＋尾の中心合わせ、コミット 0273955。縦間隔を吹き出し専用定数 2dp へ分離し尾の突出を 7→5dp へ、横は端揃え（subtask 928）を廃止して吹き出し自体をキャンバス中心へ合わせ尾が真上／真下に来る配置へ）をまとめた版。素材は無変更（コードのみ）。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。詳細は qc_v3920_build.md。
 # v3.9.19: versionCode 76。v3.9.18 本体（ホップ耳切れ修正）に、subtask 928（吹き出しの尾の一筆輪郭化、コミット 3974bf1）・subtask 930（リリースモーションを v3.9.16 版へ復元、コミット 5591285。素材はバイト同一・67フレーム・2,791ms）・subtask 931（キーボード避難・復帰の到着でリリースを二度流す問題の修正、コミット 9ba4cf5）・subtask 936（グロー不発の弱点2点の修正：リスナー再接続と UNKNOWN_TASK 誤判定是正、コミット 619f556）をまとめた版。バリエーション素材（subtask 935）は本人のプレビュー判定待ちのため入れていない（DRAG_RELEASE_POOL は1本のまま）。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。詳細は qc_v3919_build.md。
 # v3.9.18: versionCode 75。ホップ頂点で耳が切れる問題の修正（subtask 926、コミット b5fe548）。playHop の下隅経路に残っていた素の平行移動（translationY=-rise）を廃止し、全隅で dip 変形（中心基点の scaleY 縮小＋符号付き平行移動）へ統一した。本体窓は表示枠のみで上余白が 0、素材の上側の透明余白は実測で枠高の 1.8〜2.8%（既定180dpで約3.2〜5.1dp）しかなく、跳躍量 14dp が頂点で約 9〜11dp 窓の上辺を越えて耳が切れていた。dip 変形では素材上端が常に窓内に残り、足の浮き上がりは約13.6dp と従来どおり確保できる。通常表示の位置・サイズ・四隅配置は無変更。素材は無変更（コードのみ）。詳細は qc_hop_ears.md。
@@ -690,7 +691,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 77 --version-name 3.9.20
+  --version-code 78 --version-name 3.9.21
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -718,9 +719,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v3920.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v3921.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v3920.apk"
-cp "$OUT/myuchan_mascot_v3920.apk" ~/workspace/your_files/myuchan_mascot_v3920.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v3920.apk
-echo "BUILD OK (v3.9.20)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v3921.apk"
+cp "$OUT/myuchan_mascot_v3921.apk" ~/workspace/your_files/myuchan_mascot_v3921.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v3921.apk
+echo "BUILD OK (v3.9.21)"
