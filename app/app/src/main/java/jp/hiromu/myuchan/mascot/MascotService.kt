@@ -494,6 +494,35 @@ class MascotService : Service() {
      *  終了コールバックと見張りタイマーの二重発火から RELEASE 復帰が
      *  二度走るのを防ぐ。再生のたびに playReleaseFromStart が解除する。 */
     private var releaseEndHandledFor: android.graphics.drawable.Drawable? = null
+    /** v3.9.20 (subtask 939): 現在の離し再生の世代番号（playReleaseFromStart が
+     *  releasePlayId を進めた時点の値）。終了通知の受理条件の片方として、
+     *  反映時の世代（releasePlayDrawableGen）と、コールバックが捕捉した
+     *  世代の両方と照合する。 */
+    private var releasePlayGeneration = 0
+    /** v3.9.20 (subtask 939): 現在の離し再生の素材インスタンス（現行レイヤーへ
+     *  反映済みのもの）。playReleaseFromStart の開始時点では旧素材が表示
+     *  されたままで、その終了通知を新しいリリースの終了と取り違えない
+     *  よう、終了の受理はこのインスタンスだけに限る。反映前（ケース2の
+     *  デコード待ちの間）は null で、その間の終了通知は全て破棄される。 */
+    private var releasePlayDrawable: android.graphics.drawable.Drawable? = null
+    /** v3.9.20 (subtask 939): releasePlayDrawable を反映した時点の世代番号。
+     *  受理には releasePlayGeneration との一致を要求する。 */
+    private var releasePlayDrawableGen = 0
+    /** v3.9.20 (subtask 939): 現在の離し再生を開始した単調時計時刻
+     *  （uptimeMillis）。ケース3（同一インスタンスの stop()→start()）で、
+     *  停止した前回再生の終了通知が非同期に混ざるのを、開始直後の窓では
+     *  受理しないために使う（本物の終了は素材の実尺が経つまで来ない）。 */
+    private var releasePlayStartedAtMs = 0L
+    /** v3.9.20 (subtask 939): 現在の離し再生がケース3（表示中インスタンスの
+     *  明示リスタート）かどうか。stop() 由来の古い終了通知のシールド対象を
+     *  この経路だけに絞るための記録。 */
+    private var releasePlaySameInstanceRestart = false
+    /** v3.9.20 (subtask 939): 素材インスタンスごとに登録した終了コールバックの
+     *  参照。再生開始時に現行世代で登録し直す際、旧コールバックを解除する
+     *  ために保持する。 */
+    private val animEndCallbacks =
+        java.util.WeakHashMap<android.graphics.drawable.Drawable,
+            Animatable2.AnimationCallback>()
     /** 現在の表示素材が AnimatedImageDrawable として再生できているか。
      *  true の場合は素材が自走するのでプログラム呼吸は止める。false（API 26〜27 等）
      *  は静止画＋プログラムモーションのフォールバック。 */
@@ -703,6 +732,11 @@ class MascotService : Service() {
      *  2026-11-20 22:07「それまで継続してたアニメーションを、切り替えも
      *  再生し直しもせず流し続ける」）。到着後に finishSlideToCorner が処理する。 */
     private var deferredFinishedDrawable: android.graphics.drawable.Drawable? = null
+    /** v3.9.20 (subtask 939): 遅延した再生終了が捕捉していた離し再生の
+     *  世代番号（終了コールバック経由の値。見張りタイマー経由は -1）。
+     *  到着後の onAnimFinished へそのまま渡し、世代照合を遅延越しでも
+     *  成立させる。 */
+    private var deferredFinishedPlayGen: Int = -1
     /** v3.9.8: スライド中に要求されたクロスフェードの遅延保持（同上）。
      *  デコード完了が移動中に届いても表示は切り替えず、到着後に適用する。 */
     private var deferredCrossfade: DeferredCrossfade? = null
@@ -710,7 +744,10 @@ class MascotService : Service() {
         val drawable: android.graphics.drawable.Drawable,
         val resId: Int,
         val animate: Boolean,
-        val fadeMs: Long
+        val fadeMs: Long,
+        /** v3.9.20 (subtask 939): 保留時点の状態世代（animGen）。到着後の
+         *  適用直前に現行の世代と照合し、古い要求は適用しない。 */
+        val gen: Int
     )
     private enum class SlideAxis { HORIZONTAL, VERTICAL, DIAGONAL }
     private var slideAxis: SlideAxis? = null
@@ -4397,12 +4434,38 @@ class MascotService : Service() {
     private fun setupAnimatedDrawable(drawable: android.graphics.drawable.Drawable) {
         if (drawable is AnimatedImageDrawable) {
             drawable.repeatCount = 0
-            drawable.registerAnimationCallback(object : Animatable2.AnimationCallback() {
-                override fun onAnimationEnd(d: android.graphics.drawable.Drawable) {
-                    handler.post { onAnimFinished(d) }
-                }
-            })
+            // v3.9.20 (subtask 939): 終了通知には、その時点の離し再生の
+            // 世代番号を捕捉させる（onAnimFinished 側の世代照合用。離し
+            // 素材以外の終了では世代は使われない）。登録の実体は
+            // registerAnimEndCallback に集約し、離し再生の開始時に現行
+            // 世代で登録し直せるようにする。
+            registerAnimEndCallback(drawable, releasePlayId)
         }
+    }
+
+    /**
+     * v3.9.20 (subtask 939): 終了コールバックを、離し再生の世代番号
+     * （playGen）を捕捉した新しいものへ登録し直す。旧コールバックは
+     * 解除する（参照は animEndCallbacks に保持する）。前の再生の終了が
+     * 非同期に遅れて届いても、捕捉した世代が現在の再生と一致しない
+     * ことで onAnimFinished 側で破棄できる（Codex先生の見立て
+     * subtask 937 の候補2への対策）。
+     */
+    private fun registerAnimEndCallback(
+        drawable: android.graphics.drawable.Drawable,
+        playGen: Int
+    ) {
+        if (drawable !is AnimatedImageDrawable) return
+        animEndCallbacks.remove(drawable)?.let {
+            drawable.unregisterAnimationCallback(it)
+        }
+        val callback = object : Animatable2.AnimationCallback() {
+            override fun onAnimationEnd(d: android.graphics.drawable.Drawable) {
+                handler.post { onAnimFinished(d, playGen) }
+            }
+        }
+        drawable.registerAnimationCallback(callback)
+        animEndCallbacks[drawable] = callback
     }
 
     /**
@@ -4522,6 +4585,9 @@ class MascotService : Service() {
     /**
      * 表示中の素材が1周再生を終えたときの処理（メインスレッドで実行される）。
      * 終了コールバック経由のほか、v3.1 では見張りタイマー経由でも呼ばれる。
+     * v3.9.20 (subtask 939): endPlayGen は終了コールバックが捕捉した離し
+     * 再生の世代番号（見張りタイマー経由は -1）。RELEASE 分岐での終了の
+     * 受理条件（現在の再生の素材そのもの＋世代一致）に使う。
      * v3.3: 進行の優先順位は次のとおり。
      * 1. ドラッグ「終わり」フェーズ中なら、ドラッグ前の状態プールへ復帰する。
      * 2. 保留中の目標プールがあれば、それを消費して切り替える
@@ -4537,7 +4603,10 @@ class MascotService : Service() {
      * して先頭フレームへ戻す不具合（離しモーション末尾のループ見え）を
      * 防ぐ。
      */
-    private fun onAnimFinished(drawable: android.graphics.drawable.Drawable) {
+    private fun onAnimFinished(
+        drawable: android.graphics.drawable.Drawable,
+        endPlayGen: Int = -1
+    ) {
         if (rootView == null) return
         if (layerViews[currentLayerIdx]?.drawable !== drawable) return
         // v3.9.8: スライド移動中は再生終了処理を遅延する（本人の補足
@@ -4546,6 +4615,7 @@ class MascotService : Service() {
         // させない。実際の処理は到着後（finishSlideToCorner）に回す。
         if (cornerSlideAnimator != null) {
             deferredFinishedDrawable = drawable
+            deferredFinishedPlayGen = endPlayGen
             return
         }
         // v3.5.1: この素材の1周は終わった。最終フレーム保持の対象として記録
@@ -4553,9 +4623,62 @@ class MascotService : Service() {
         // 1. 「終わり」素材が終わったら、ドラッグ前の状態
         // （終了時点のフラグで再解決したプール）へ復帰する
         if (dragPhase == DragPhase.RELEASE) {
+            // v3.9.20 (subtask 939): 終了の受理条件を厳格化する。従来は
+            // dragPhase が RELEASE の間に届いた終了通知を、そのまま
+            // 「リリースの終了」として受理していた。しかし
+            // playReleaseFromStart は新しい素材のデコード・表示より先に
+            // RELEASE を立てるため、その間は旧素材が現行レイヤーに残って
+            // おり、旧素材の終了を取り違えるとリリースの途中が飛んで
+            // 後続へ急に移る（IME 経由だけ先読みキャッシュが無く、この
+            // 隙間に入る。Codex先生の見立て subtask 937 の候補1・2）。
+            // 受理条件: (a) 終了したのが現在の再生の素材そのもので、
+            // 現行レイヤーへ反映済みであること (b) 反映時の世代が現在の
+            // 再生の世代と一致すること (c) コールバック経由の場合は、
+            // 通知が捕捉した世代も現在の再生と一致すること（見張り
+            // タイマー経由は、張り直しのたびにトークンで無効化される
+            // ため世代が担保されており、対象外とする）。
+            // 満たさない終了通知は、状態を変えずに破棄し、ログに残す。
+            val ownDrawable = drawable === releasePlayDrawable
+            val reflectedGenOk = releasePlayDrawable != null &&
+                releasePlayDrawableGen == releasePlayGeneration
+            val carriedGenOk = endPlayGen < 0 || endPlayGen == releasePlayGeneration
+            // ケース3（同一インスタンスの stop()→start()）では、停止した
+            // 前回再生の終了通知が非同期に混ざり得る。登録し直しを
+            // stop() の後に置くことで旧世代として弾けるのが基本だが、
+            // 新コールバック側へ届いた場合に備え、再開直後の窓では
+            // 受理しない（本物の終了は素材の実尺が経つまで来ないため、
+            // この窓で本物が弾かれることはない）。
+            val staleStopEnd = endPlayGen >= 0 && ownDrawable &&
+                releasePlaySameInstanceRestart &&
+                SystemClock.uptimeMillis() - releasePlayStartedAtMs <
+                    RELEASE_STALE_END_WINDOW_MS
+            if (!ownDrawable || !reflectedGenOk || !carriedGenOk || staleStopEnd) {
+                Log.d(
+                    "ReleasePlay",
+                    "end discarded gen=$releasePlayGeneration" +
+                        " endGen=$endPlayGen own=$ownDrawable" +
+                        " reflectedGen=$releasePlayDrawableGen" +
+                        " staleStop=$staleStopEnd" +
+                        " at=${SystemClock.uptimeMillis()}"
+                )
+                return
+            }
             // v3.5.5: 終了処理は再生ごとに一度だけ行う（終了コールバックと
             // 見張りタイマーの二重発火で復帰が二度走るのを防ぐ）
-            if (releaseEndHandledFor === drawable) return
+            if (releaseEndHandledFor === drawable) {
+                Log.d(
+                    "ReleasePlay",
+                    "end discarded gen=$releasePlayGeneration" +
+                        " endGen=$endPlayGen duplicate" +
+                        " at=${SystemClock.uptimeMillis()}"
+                )
+                return
+            }
+            Log.d(
+                "ReleasePlay",
+                "end accepted gen=$releasePlayGeneration endGen=$endPlayGen" +
+                    " at=${SystemClock.uptimeMillis()}"
+            )
             releaseEndHandledFor = drawable
             dragPhase = DragPhase.NONE
             // v3.6.1: 離しモーションが終わったらアイドル扱いに戻る
@@ -4767,7 +4890,7 @@ class MascotService : Service() {
             deferredCrossfade?.let {
                 (it.drawable as? AnimatedImageDrawable)?.stop()
             }
-            deferredCrossfade = DeferredCrossfade(drawable, resId, animate, fadeMs)
+            deferredCrossfade = DeferredCrossfade(drawable, resId, animate, fadeMs, animGen)
             return
         }
         // 1) 進行中フェードを畳む（cancel → 終端固定が同期的に走る）
@@ -5817,10 +5940,26 @@ class MascotService : Service() {
         val dc = deferredCrossfade
         deferredCrossfade = null
         if (dc != null) {
-            crossfadeToDrawable(dc.drawable, dc.resId, dc.animate, dc.fadeMs)
+            // v3.9.20 (subtask 939): 遅延クロスフェードは、保留時点では
+            // 有効でも適用時点では古い要求になっていることがある。
+            // 保留後に状態世代（animGen）が進んでいたら、適用直前の
+            // 再照合で弾き、古い要求は適用しない（Codex先生の見立て
+            // subtask 937 の指摘）。破棄した Drawable は止めておく。
+            if (dc.gen != animGen) {
+                (dc.drawable as? AnimatedImageDrawable)?.stop()
+                Log.d(
+                    "ArrivalRelease",
+                    "skip deferred crossfade: stale gen ${dc.gen} != $animGen" +
+                        " res=${dc.resId}"
+                )
+            } else {
+                crossfadeToDrawable(dc.drawable, dc.resId, dc.animate, dc.fadeMs)
+            }
         }
         val df = deferredFinishedDrawable
         deferredFinishedDrawable = null
+        val dfGen = deferredFinishedPlayGen
+        deferredFinishedPlayGen = -1
         // v3.9.19 (subtask 931): スライド中に終わったのが離しモーション
         // そのものだったかを、遅延終了の適用前に記録しておく。遅延終了は
         // onAnimFinished の RELEASE 分岐で状態プールへ復帰させるが、
@@ -5837,7 +5976,7 @@ class MascotService : Service() {
         val deferredReleaseEnded = df != null &&
             dragPhase == DragPhase.RELEASE &&
             layerViews[currentLayerIdx]?.drawable === df
-        if (df != null) onAnimFinished(df)
+        if (df != null) onAnimFinished(df, dfGen)
         // v3.9.8: 実移動があった到着でのみ、移動中に保留したプール切替を
         // 流す（本人の設計指示 2026-11-20 22:03。無移動の内部呼び出し
         // では行わない）。
@@ -5903,6 +6042,7 @@ class MascotService : Service() {
         }
         deferredCrossfade = null
         deferredFinishedDrawable = null
+        deferredFinishedPlayGen = -1
         val animator = cornerSlideAnimator
         cornerSlideAnimator = null
         animator?.cancel()
@@ -6008,6 +6148,10 @@ class MascotService : Service() {
      *    再生世代と DragPhase がまだ RELEASE の場合にのみ反映する。
      * 終了監視は見張りタイマー経由で、世代＋インスタンス＋RELEASE の一致を
      * 一度だけ確認する（onAnimFinished 側で releaseEndHandledFor を使う）。
+     * v3.9.20 (subtask 939): 終了の受理条件を「現在の再生の素材そのもの
+     * （現行レイヤーへ反映済み）＋世代一致」へ厳格化した。デコード・表示
+     * より先に RELEASE が立つ隙間で、旧素材の終了を取り違えるのを防ぐ
+     * （受理条件の詳細は onAnimFinished の RELEASE 分岐を参照）。
      */
     private fun playReleaseFromStart() {
         animGen++
@@ -6015,7 +6159,16 @@ class MascotService : Service() {
         animPool = DRAG_RELEASE_POOL
         dragPhase = DragPhase.RELEASE
         releasePlayId++
+        releasePlayGeneration = releasePlayId
         releaseEndHandledFor = null
+        // v3.9.20 (subtask 939): 新しい再生の素材はまだ現行レイヤーへ
+        // 反映されていない。反映済み素材の記録を消し、その間（特に
+        // ケース2のデコード待ち）に届く旧素材の終了通知を、受理対象から
+        // 外す。反映のたびに各経路が記録し直す。
+        releasePlayDrawable = null
+        releasePlayDrawableGen = 0
+        releasePlayStartedAtMs = SystemClock.uptimeMillis()
+        releasePlaySameInstanceRestart = false
         // switchAnimPool と同じく、前プールの先読みは破棄する
         releasePendingDrawable()
         layoutGestureView()
@@ -6029,7 +6182,18 @@ class MascotService : Service() {
             // subtask 931: 実機での切り分け用に経路をログへ残す
             // （通常のドラッグ離しはほぼこちら。IME到着は先読みが無いため
             // ほぼケース2になる）。
-            Log.d("ReleasePlay", "case1 cached instance")
+            Log.d(
+                "ReleasePlay",
+                "case1 cached instance gen=$releasePlayGeneration" +
+                    " at=$releasePlayStartedAtMs"
+            )
+            // v3.9.20 (subtask 939): この再生の素材として記録し、終了
+            // コールバックを現行世代で登録し直す（先行デコード時点の
+            // コールバックは古い世代を捕捉しているため、そのままだと
+            // 本物の終了まで世代不一致で弾かれてしまう）。
+            releasePlayDrawable = cached
+            releasePlayDrawableGen = releasePlayGeneration
+            registerAnimEndCallback(cached, releasePlayGeneration)
             finishedDrawable = null
             crossfadeToDrawable(cached, DRAG_RELEASE_RES, true, RELEASE_FADE_MS)
             return
@@ -6042,10 +6206,25 @@ class MascotService : Service() {
                 // 遅延したリリース終了の直後に IME 到着が重なると二度流しに
                 // なるため、finishSlideToCorner 側で該当する到着を弾いている。
                 // それ以外の到達（ドラッグ中の再離し等）は従来どおり。
-                Log.d("ReleasePlay", "case3 restart current instance")
+                Log.d(
+                    "ReleasePlay",
+                    "case3 restart current instance gen=$releasePlayGeneration" +
+                        " at=${SystemClock.uptimeMillis()}"
+                )
                 pinCurrentAnimLayer()
                 finishedDrawable = null
                 (drawable as? AnimatedImageDrawable)?.stop()
+                // v3.9.20 (subtask 939): 停止した前回再生の終了通知が
+                // 非同期に届く場合、旧世代のコールバック経由なら世代
+                // 不一致で弾けるよう、終了コールバックの登録し直しは
+                // stop() の後に行う。新コールバック側へ届いた場合の
+                // 備えは、onAnimFinished 側の再開直後シールド
+                // （RELEASE_STALE_END_WINDOW_MS）。
+                registerAnimEndCallback(drawable, releasePlayGeneration)
+                releasePlayDrawable = drawable
+                releasePlayDrawableGen = releasePlayGeneration
+                releasePlaySameInstanceRestart = true
+                releasePlayStartedAtMs = SystemClock.uptimeMillis()
                 (drawable as? AnimatedImageDrawable)?.start()
                 armAnimWatchdog(drawable, DRAG_RELEASE_RES)
                 return
@@ -6053,7 +6232,11 @@ class MascotService : Service() {
         }
         // subtask 931: ケース2（非同期デコード）。IME到着は先読みが無いため
         // ほぼこちらになり、到着から再生開始までデコード待ちが入る。
-        Log.d("ReleasePlay", "case2 async decode")
+        Log.d(
+            "ReleasePlay",
+            "case2 async decode gen=$releasePlayGeneration" +
+                " at=$releasePlayStartedAtMs"
+        )
         // ケース2・4: デコード要求（反映は世代と状態の確認付き。
         // 見送ったインスタンスは停止して破棄する）
         val myPlayId = releasePlayId
@@ -6066,6 +6249,13 @@ class MascotService : Service() {
                 (drawable as? AnimatedImageDrawable)?.stop()
                 return@requestDecode
             }
+            // v3.9.20 (subtask 939): 反映時点で、この再生の素材として
+            // 記録し、終了コールバックを現行世代で登録し直す。ここで
+            // 記録するまでは releasePlayDrawable が null のため、デコード
+            // 待ちの間に届いた旧素材の終了通知は全て破棄される。
+            releasePlayDrawable = drawable
+            releasePlayDrawableGen = myPlayId
+            registerAnimEndCallback(drawable, myPlayId)
             finishedDrawable = null
             crossfadeToDrawable(drawable, DRAG_RELEASE_RES, true, RELEASE_FADE_MS)
         }
@@ -8040,6 +8230,13 @@ class MascotService : Service() {
 
         /** v3.1: 再生見張りタイマーの余裕分。素材の実尺にこれを足した時刻に発火させる。 */
         private const val ANIM_WATCHDOG_MARGIN_MS = 1_500L
+
+        /** v3.9.20 (subtask 939): ケース3（同一インスタンスの stop()→start()）
+         *  で、停止した前回再生の終了通知が非同期に混ざるのを弾く窓の幅。
+         *  古い終了通知は stop() の時点で既に発信済みで、この窓内に届く。
+         *  本物の終了は素材の実尺（離し素材は 2,791ms）が経つまで来ない
+         *  ため、窓は実尺より十分に小さく取る。 */
+        private const val RELEASE_STALE_END_WINDOW_MS = 500L
 
         private const val FG_POLL_INTERVAL_MS = 900L
         private const val IME_POLL_INTERVAL_MS = 250L
