@@ -992,7 +992,17 @@ class MascotService : Service() {
          * （subtask 1092 でライブ経路にも投稿時刻を通した）。0 は不明
          * （その場合は時刻ガードを掛けない）。
          */
-        val startedAtMs: Long = 0L
+        val startedAtMs: Long = 0L,
+        /**
+         * v3.9.22 レビュー6回目修正（subtask 1103、P1・988/989）:
+         * この回の開始を届けた通知のキー（StatusBarNotification.key）。
+         * AOSP では同じ通知の更新でも新しい postTime が付くため、
+         * 投稿時刻の新旧では回の同一性を決められない。同じキーの
+         * 再配信は同じ回の更新として扱い、開始時刻を進めない。
+         * null はキーが分からない経路（その場合も開始時刻は
+         * 進めない側に倒す）。
+         */
+        val startNotificationKey: String? = null
     )
 
     /**
@@ -1035,6 +1045,19 @@ class MascotService : Service() {
         requestId: String, taskId: String?,
         resolvedAtMs: Long = System.currentTimeMillis()
     ) {
+        // v3.9.22 レビュー6回目修正（subtask 1103、P2・988/989）:
+        // 同じ解決の再処理では墓標を増やさない。復元の走査では、
+        // 別の回として残したエントリに対して同じ完了が何度も照合
+        // され、そのたびに同じ（要求ID・タスクID・解決時刻）の
+        // 墓標が積まれていた。上限（MAX_RESOLVED_BROWSER_ACTIONS）
+        // で古い墓標から押し出されるため、別の解決済み要求の墓標
+        // まで消えて、古い開始通知から復活する実例があった
+        // （同じ完了を128回処理した後の復活を先生が再現）。
+        val exists = resolvedBrowserActions.any {
+            it.requestId == requestId && it.taskId == taskId &&
+                it.resolvedAtMs == resolvedAtMs
+        }
+        if (exists) return
         resolvedBrowserActions.add(
             ResolvedBrowserAction(requestId, taskId, resolvedAtMs)
         )
@@ -1088,9 +1111,10 @@ class MascotService : Service() {
     }
 
     /**
-     * v3.9.22: ブラウザ対応必須の要求を登録する。戻り値は新規登録
-     * だったか（同じ要求の再通知では到着演出を繰り返さないため、
-     * 呼び出し側は新規のときだけ吹き出しへ割り込ませる）。
+     * v3.9.22: ブラウザ対応必須の要求を登録する。戻り値は登録結果
+     * （BrowserActionRegisterResult。同旨の再通知では到着演出を
+     * 繰り返さないため、呼び出し側は NEW／NEW_ROUND のときだけ
+     * 吹き出しへ割り込ませる）。
      * v3.9.22 レビュー修正（subtask 1076）: 再通知でタスクIDが
      * 読めなかった場合でも、判明済みのタスクIDを失わない。
      * v3.9.22 再レビュー修正（subtask 1079）: タスクIDが後から判明
@@ -1099,11 +1123,31 @@ class MascotService : Service() {
      * v3.9.22 再々レビュー修正（subtask 1084、P1・988/989）: 開始
      * 通知の投稿時刻（startedAtMs）も保持する。復元時の解除は
      * 開始時刻より後の解除通知だけが効く（下の各 resolve 系参照）。
+     * v3.9.22 レビュー6回目修正（subtask 1103、P1/P2・988/989）:
+     * 開始を届けた通知のキー（notificationKey）も保持し、回の
+     * 同一性は通知キーで判定する（投稿時刻の新旧では決めない）。
+     * 別の回と確定した場合は、旧回の未表示の開始文を取り下げて
+     * NEW_ROUND を返す。
      */
+    /**
+     * v3.9.22 レビュー6回目修正（subtask 1103、P2・988/989）:
+     * registerBrowserActionRequest の結果。NEW は新規登録、
+     * SAME_ROUND は同じ回の再通知（開始時刻は進めない）、
+     * NEW_ROUND は別の通知の開始が届いて新しい回へ進めた場合。
+     * 呼び出し側は NEW と NEW_ROUND のときだけ開始文を吹き出しへ
+     * 積む（NEW_ROUND では旧回の未表示文は登録側で取り下げ済み）。
+     */
+    private enum class BrowserActionRegisterResult {
+        NEW, SAME_ROUND, NEW_ROUND
+    }
+
     private fun registerBrowserActionRequest(
-        requestId: String, taskId: String?, startedAtMs: Long = 0L
-    ): Boolean {
-        if (requestId.isBlank()) return false
+        requestId: String, taskId: String?, startedAtMs: Long = 0L,
+        notificationKey: String? = null
+    ): BrowserActionRegisterResult {
+        if (requestId.isBlank()) {
+            return BrowserActionRegisterResult.SAME_ROUND
+        }
         // v3.9.22 再々レビュー修正（subtask 1084、P1・988/989）: 開始
         // 時刻は判明している中で最も古いものを保持する。再通知で新しい
         // 時刻に上書きすると、古い解除通知との時系列照合が崩れるため。
@@ -1127,43 +1171,86 @@ class MascotService : Service() {
         }
         if (match != null) {
             val knownTaskId = taskId ?: match.value.taskId
-            val knownStartMs = when {
-                // v3.9.22 レビュー5回目修正（subtask 1097、P1-1・
-                // 988/989）: 登録済みより新しい投稿時刻の開始は「別の
-                // 回」の開始として扱い、開始時刻をその投稿時刻へ進める。
-                // 間に投稿された解決（完了・終了タグ等）は前の回への
-                // ものであり、後から復元されても新しい回を消しては
-                // いけない（開始100が登録済みの間に開始300がライブで
-                // 届き、その後で古い完了200が復元されると、開始時刻が
-                // 100のままのため完了200で新しい要求まで消えた実例）。
-                // 開始時刻を進めておくことで、解除側の時系列照合
-                // （開始時刻より後の解除だけが効く）が回ごとに効く。
-                // 同じ開始通知の再登録は同じ投稿時刻で届くため開始
-                // 時刻は動かず、1092 の「巻き戻さない」も維持される。
-                // 投稿時刻が不明（0）の経路では進めない（処理時刻で
-                // 回を進めると、復元時の古い開始まで新しい回に取り
-                // 込んでしまう）。
-                startedAtMs > match.value.startedAtMs -> startedAtMs
-                match.value.startedAtMs > 0L -> match.value.startedAtMs
-                else -> effectiveStartMs
+            val stored = match.value
+            // v3.9.22 レビュー6回目修正（subtask 1103、P1・988/989）:
+            // 回の同一性は投稿時刻の新旧では決めない。AOSP では同じ
+            // 通知の更新でも新しい postTime が付くため、1097 の
+            // 「新しい投稿時刻＝別の回」は、開始100 → 同じ通知の
+            // 更新300 → 完了200（復元）の順で完了200を古い回のもの
+            // と見なして解除が効かなくなった（先生が切り出しで再現）。
+            // 投稿時刻はイベントの順序にだけ使い、回の識別には通知
+            // キー（同じ通知の更新かどうか）を使う:
+            // - 同じキー: 同じ回の更新。開始時刻は進めない
+            // - 別のキー＋登録済みより新しい投稿時刻: 別の通知として
+            //   届いた新しい回（1097 の合格ケースはこちらで維持する）
+            // - キーがどちらか不明: 確定できないため、同じ回の更新側
+            //   に倒して開始時刻を進めない（解除漏れ＝グロー残りが
+            //   最悪の失敗のため。先生の処方どおり、発行側の明示ID
+            //   ＝タグの要求IDと、確認できた解決の境界を優先する）
+            val differentNotification = notificationKey != null &&
+                stored.startNotificationKey != null &&
+                notificationKey != stored.startNotificationKey
+            val newRound = differentNotification &&
+                startedAtMs > stored.startedAtMs
+            if (newRound) {
+                // v3.9.22 レビュー6回目修正（subtask 1103、P2・
+                // 988/989）: 別の回と確定したら、旧回の未表示の開始文
+                // を取り下げる。従来は開始時刻を進める分岐が false を
+                // 返し、呼び出し側が再通知として扱ったため、新しい
+                // 開始文が積まれず旧回の未表示文が残り続けていた。
+                // 取り下げは複合キーと要求ID単独の両方の形で行う
+                // （resolveBrowserActionEntry と同じ扱い）。新しい
+                // 開始文は、呼び出し側が NEW_ROUND を見て積む。
+                withdrawUndisplayedApprovalStart(
+                    match.key, browserAction = true
+                )
+                if (match.key != requestId) {
+                    withdrawUndisplayedApprovalStart(
+                        requestId, browserAction = true
+                    )
+                }
+                browserActionRequests.remove(match.key)
+                browserActionRequests[
+                    browserActionKeyOf(requestId, knownTaskId)
+                ] = BrowserActionRequest(
+                    requestId, knownTaskId, startedAtMs, notificationKey
+                )
+                syncPendingBrowserActionIds()
+                refreshEffect()
+                refreshAnimState()
+                return BrowserActionRegisterResult.NEW_ROUND
             }
+            // 同じ回: 開始時刻は進めない（不明な場合だけ今回の値で
+            // 埋める）。開始通知キーが未記録なら今回のキーを採用し、
+            // 以後の同一性判定に使えるようにする。
+            val knownStartMs =
+                if (stored.startedAtMs > 0L) stored.startedAtMs
+                else effectiveStartMs
+            val knownNotificationKey =
+                stored.startNotificationKey ?: notificationKey
             val newKey = browserActionKeyOf(requestId, knownTaskId)
             if (newKey != match.key ||
-                knownStartMs != match.value.startedAtMs
+                knownStartMs != stored.startedAtMs ||
+                knownNotificationKey != stored.startNotificationKey
             ) {
                 browserActionRequests.remove(match.key)
                 browserActionRequests[newKey] =
-                    BrowserActionRequest(requestId, knownTaskId, knownStartMs)
+                    BrowserActionRequest(
+                        requestId, knownTaskId, knownStartMs,
+                        knownNotificationKey
+                    )
                 syncPendingBrowserActionIds()
             }
-            return false
+            return BrowserActionRegisterResult.SAME_ROUND
         }
         browserActionRequests[browserActionKeyOf(requestId, taskId)] =
-            BrowserActionRequest(requestId, taskId, effectiveStartMs)
+            BrowserActionRequest(
+                requestId, taskId, effectiveStartMs, notificationKey
+            )
         syncPendingBrowserActionIds()
         refreshEffect()
         refreshAnimState()
-        return true
+        return BrowserActionRegisterResult.NEW
     }
 
     /**
@@ -1661,7 +1748,11 @@ class MascotService : Service() {
                     // と同じ時系列で照合できる（登録時刻で埋めると、
                     // 復元時に古い投稿時刻で補正する経路が残り、開始
                     // 時刻の巻き戻しが起きていた）。
-                    intent.getLongExtra(EXTRA_POST_TIME, 0L)
+                    intent.getLongExtra(EXTRA_POST_TIME, 0L),
+                    // v3.9.22 レビュー6回目修正（subtask 1103、P1・
+                    // 988/989）: 開始を届けた通知のキーも渡す（回の
+                    // 同一性判定用）
+                    intent.getStringExtra(EXTRA_NOTIFICATION_KEY)
                 )
             }
             ACTION_NOTIFICATION_REMOVED -> {
@@ -1782,8 +1873,12 @@ class MascotService : Service() {
                                 " id=$restoredId task=$restoredTaskId"
                         )
                     } else {
+                        // v3.9.22 レビュー6回目修正（subtask 1103、
+                        // P1・988/989）: 復元元の通知のキーも渡す
+                        // （回の同一性判定用）
                         registerBrowserActionRequest(
-                            restoredId, restoredTaskId, postTime
+                            restoredId, restoredTaskId, postTime,
+                            intent.getStringExtra(EXTRA_NOTIFICATION_KEY)
                         )
                     }
                 }
@@ -1985,7 +2080,10 @@ class MascotService : Service() {
      */
     private fun handleSpeech(
         title: String, body: String, kind: Int, taskId: String? = null,
-        notificationPostTimeMs: Long = 0L
+        notificationPostTimeMs: Long = 0L,
+        // v3.9.22 レビュー6回目修正（subtask 1103、P1・988/989）:
+        // 開始を届けた通知のキー（回の同一性判定用）
+        notificationKey: String? = null
     ) {
         if (kind == KIND_UNKNOWN_TASK || kind == KIND_BROWSER_COMPLETED) return
         // v3.9.22 (subtask 989): 失敗カードは表示・状態に触れない
@@ -1994,7 +2092,9 @@ class MascotService : Service() {
         // v3.9.22 (subtask 988): ブラウザ対応必須の文型検知は専用処理
         // （通常メッセージ経路の承認一括解除や状態解除に巻き込まない）
         if (kind == KIND_BROWSER_ACTION) {
-            handleBrowserActionNotice(title, body, taskId, notificationPostTimeMs)
+            handleBrowserActionNotice(
+                title, body, taskId, notificationPostTimeMs, notificationKey
+            )
             return
         }
         val isBrowser = kind == KIND_BROWSER
@@ -2090,9 +2190,17 @@ class MascotService : Service() {
                         // （割り込み吹き出し＋要求IDのひもづけ）。
                         // v3.9.22 レビュー4回目修正（subtask 1092、P1）:
                         // 開始通知の投稿時刻を開始時刻として登録する。
-                        val isNew = registerBrowserActionRequest(
-                            sp.payload, sp.taskId, notificationPostTimeMs
+                        // v3.9.22 レビュー6回目修正（subtask 1103、P2・
+                        // 988/989）: 戻り値は登録結果。別の回と確定した
+                        // （NEW_ROUND）場合も、旧回の未表示文は登録側で
+                        // 取り下げ済みなので、NEW と同じく新しい開始文
+                        // を積む
+                        val registerResult = registerBrowserActionRequest(
+                            sp.payload, sp.taskId, notificationPostTimeMs,
+                            notificationKey
                         )
+                        val isNew = registerResult !=
+                            BrowserActionRegisterResult.SAME_ROUND
                         previewOverride = sp.displayText.ifBlank {
                             "ブラウザ操作の対応が必要です"
                         }
@@ -2274,7 +2382,10 @@ class MascotService : Service() {
      */
     private fun handleBrowserActionNotice(
         title: String, body: String, taskId: String?,
-        notificationPostTimeMs: Long = 0L
+        notificationPostTimeMs: Long = 0L,
+        // v3.9.22 レビュー6回目修正（subtask 1103、P1・988/989）:
+        // 開始を届けた通知のキー（回の同一性判定用）
+        notificationKey: String? = null
     ) {
         val text = if (body.isNotBlank()) body else title
         val requestId = when {
@@ -2283,9 +2394,12 @@ class MascotService : Service() {
         }
         // v3.9.22 レビュー4回目修正（subtask 1092、P1）: 開始通知の
         // 投稿時刻を開始時刻として登録する（タグ経路と同じ扱い）。
+        // v3.9.22 レビュー6回目修正（subtask 1103、P2・988/989）:
+        // 別の回と確定した（NEW_ROUND）場合も新しい開始文を積む
+        // （旧回の未表示文は登録側で取り下げ済み）
         val isNew = registerBrowserActionRequest(
-            requestId, taskId, notificationPostTimeMs
-        )
+            requestId, taskId, notificationPostTimeMs, notificationKey
+        ) != BrowserActionRegisterResult.SAME_ROUND
         when {
             Prefs.isHidden(this) -> {
                 // 退避中は呼び戻し通知に内容だけ反映する（未読には数えない）
@@ -9829,6 +9943,10 @@ class MascotService : Service() {
         private const val EXTRA_TASK_ID = "extra_task_id"
         // v3.7.2: 通知の分類結果（KIND_*）を SpeechListener から伝える（§55）
         private const val EXTRA_KIND = "extra_kind"
+        // v3.9.22 レビュー6回目修正（subtask 1103、P1・988/989）:
+        // 開始を届けた通知のキー（StatusBarNotification.key）。回の
+        // 同一性判定（同じ通知の更新かどうか）に使う
+        private const val EXTRA_NOTIFICATION_KEY = "extra_notification_key"
 
         /**
          * v3.7.2: 通知の4状態分類（仕様書 §55）。SpeechListener が投稿時に
@@ -11185,7 +11303,10 @@ class MascotService : Service() {
          */
         fun notifyBrowserActionRestored(
             context: Context, requestId: String, taskId: String?,
-            postTimeMs: Long = 0L
+            postTimeMs: Long = 0L,
+            // v3.9.22 レビュー6回目修正（subtask 1103、P1・988/989）:
+            // 復元元の通知のキー（回の同一性判定用）
+            notificationKey: String? = null
         ) {
             if (!isRunning) return
             val intent = Intent(context, MascotService::class.java).apply {
@@ -11193,6 +11314,9 @@ class MascotService : Service() {
                 putExtra(EXTRA_REQUEST_ID, requestId)
                 if (taskId != null) putExtra(EXTRA_TASK_ID, taskId)
                 if (postTimeMs > 0L) putExtra(EXTRA_POST_TIME, postTimeMs)
+                if (notificationKey != null) {
+                    putExtra(EXTRA_NOTIFICATION_KEY, notificationKey)
+                }
             }
             try {
                 context.startService(intent)
@@ -11377,7 +11501,10 @@ class MascotService : Service() {
          */
         fun showSpeech(
             context: Context, title: String, body: String, kind: Int,
-            taskId: String? = null, postTimeMs: Long = 0L
+            taskId: String? = null, postTimeMs: Long = 0L,
+            // v3.9.22 レビュー6回目修正（subtask 1103、P1・988/989）:
+            // 元通知のキー（回の同一性判定用）
+            notificationKey: String? = null
         ) {
             if (!Prefs.isResidentEnabled(context)) return
             val intent = Intent(context, MascotService::class.java).apply {
@@ -11392,6 +11519,9 @@ class MascotService : Service() {
                 // 元通知の投稿時刻も渡す。ライブ登録でも開始時刻が
                 // 投稿時刻になり、再接続の走査と同じ時系列で照合できる
                 if (postTimeMs > 0L) putExtra(EXTRA_POST_TIME, postTimeMs)
+                if (notificationKey != null) {
+                    putExtra(EXTRA_NOTIFICATION_KEY, notificationKey)
+                }
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

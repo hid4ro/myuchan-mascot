@@ -372,7 +372,12 @@ class SpeechListener : NotificationListenerService() {
             // v3.9.22 レビュー4回目修正（subtask 1092、P1・988）:
             // 開始通知の投稿時刻も渡す（ライブ登録の開始時刻を投稿
             // 時刻にそろえ、再接続の走査と同じ時系列で照合するため）
-            MascotService.showSpeech(this, title, body, kind, speechTaskId, sbn.postTime)
+            // v3.9.22 レビュー6回目修正（subtask 1103、P1・988/989）:
+            // 通知のキーも渡す。AOSP では同じ通知の更新でも新しい
+            // postTime が付くため、回の同一性はキーで判定する
+            MascotService.showSpeech(
+                this, title, body, kind, speechTaskId, sbn.postTime, sbn.key
+            )
         }
         // v2.4 機能2: 内容を取り込んだ後でのみ消去する（順序が重要。
         // ステータスの維持はサービス側の状態として保持されるため、
@@ -784,15 +789,20 @@ class SpeechListener : NotificationListenerService() {
                     } else {
                         "text:${text.hashCode()}"
                     }
+                    // v3.9.22 レビュー6回目修正（subtask 1103、P1・
+                    // 988/989）: 通知のキーも渡す（回の同一性判定用）
                     MascotService.notifyBrowserActionRestored(
-                        this, requestId, taskId, sbn.postTime
+                        this, requestId, taskId, sbn.postTime, sbn.key
                     )
                 }
                 MascotService.KIND_SPECIAL -> {
                     val start = MascotService.parseBrowserActionStart(title, body)
                     if (start != null) {
+                        // v3.9.22 レビュー6回目修正（subtask 1103、
+                        // P1・988/989）: 通知のキーも渡す
                         MascotService.notifyBrowserActionRestored(
-                            this, start.payload, start.taskId, sbn.postTime
+                            this, start.payload, start.taskId, sbn.postTime,
+                            sbn.key
                         )
                     } else {
                         val end = MascotService.parseBrowserActionEnd(title, body)
