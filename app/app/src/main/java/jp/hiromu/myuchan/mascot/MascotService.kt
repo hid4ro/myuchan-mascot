@@ -1104,7 +1104,18 @@ class MascotService : Service() {
                 val grown = LinkedHashSet(mergedKeys)
                 grown.add(startNotificationKey)
                 while (grown.size > MAX_RESOLVED_ROUND_KEYS) {
-                    grown.remove(grown.first())
+                    // v3.9.22 レビュー9回目修正（subtask 1124、P2-2・
+                    // 988/989）: 押し出しは、再取得されないと確認
+                    // できたキー（削除が観測されたキー）から先に
+                    // 行う。通知欄に残っているキーまで一律に古い順
+                    // で落とすと、残っている古い開始がキー照合を
+                    // 抜けて復活する（異なるキーで17回解決した
+                    // 再現）。削除済みのキーは復元走査に現れない
+                    // ため、落としても復活の根拠にはならない。
+                    val evict = grown.firstOrNull {
+                        it in removedBrowserActionPosts
+                    } ?: grown.first()
+                    grown.remove(evict)
                 }
                 mergedKeys = grown
             }
@@ -1176,9 +1187,18 @@ class MascotService : Service() {
         // ここで記録が残っているのは「削除されたが、まだ再投稿
         // として登録されていない」開始だけである（登録済みの回
         // の開始を新しい回と誤認することはない）。
-        if (notificationKey != null &&
-            notificationKey in removedBrowserActionKeys
-        ) {
+        // v3.9.22 レビュー9回目修正（subtask 1124、P1・988/989）:
+        // ただし照合はキーだけでなく「削除された版の投稿時刻」と
+        // 組み合わせる。記録があるだけで素通りさせると、削除前に
+        // 取得した古い版の復元まで再投稿とみなされ、再投稿が無い
+        // のに解決済みの要求が復活する（開始K/100→解決200→削除
+        // →古いK/100の復元、という再現）。素通りさせるのは、復元
+        // 対象が削除された版より新しい投稿の時だけ。古い版は記録
+        // を消費せず、この後の墓標の判定へ進む。
+        val removedPostTime = notificationKey?.let {
+            removedBrowserActionPosts[it]
+        }
+        if (removedPostTime != null && postTimeMs > removedPostTime) {
             return false
         }
         return resolvedBrowserActions.any {
@@ -1252,8 +1272,34 @@ class MascotService : Service() {
      * 新しい回を捨てていた。記録は解決済みの回を開始した通知の
      * 削除も対象にし、解除では掃除せず、再投稿が登録された
      * 時点でのみ消費する。
+     * v3.9.22 レビュー9回目修正（subtask 1124、P1・988/989）:
+     * 記録はキーの集合から「キー→削除された版の投稿時刻
+     * （sbn.postTime）」の対応へ作り替えた。キーの有無だけで
+     * 照合すると、削除前に取得した古い版の復元が記録を消費し、
+     * 再投稿が無いのに解決済みの要求が復活したり、本物の再投稿
+     * が同じ回の更新に化けて前回の完了で消されたりする。消費と
+     * 素通りは「削除された版より新しい投稿を受理した時」だけに
+     * 限る（isRemovedBrowserActionRepost 参照）。変数名も
+     * removedBrowserActionPosts へ改めた。
      */
-    private val removedBrowserActionKeys = LinkedHashSet<String>()
+    private val removedBrowserActionPosts = LinkedHashMap<String, Long>()
+
+    /**
+     * v3.9.22 レビュー9回目修正（subtask 1124、P1・988/989）:
+     * 届いた投稿が「削除された版より新しい再投稿」と確定できる
+     * か。削除の記録があり、投稿時刻が削除された版の投稿時刻
+     * より新しい場合だけ真になる。削除の記録の消費は、呼び出し
+     * 側でこの判定が真の時だけ行う（古い版の復元・再配信では
+     * 消費せず、本物の再投稿を見分ける根拠として残す）。
+     */
+    private fun isRemovedBrowserActionRepost(
+        notificationKey: String?, postTimeMs: Long
+    ): Boolean {
+        if (notificationKey == null) return false
+        val removedPostTime = removedBrowserActionPosts[notificationKey]
+            ?: return false
+        return postTimeMs > removedPostTime
+    }
 
     /**
      * v3.9.22 レビュー7回目修正（subtask 1111、P1-2・988/989）:
@@ -1265,8 +1311,14 @@ class MascotService : Service() {
      * 削除も対象に加えた。削除が解決の前後どちらで観測されても、
      * 後から復元で届く再投稿を新しい回と判定できるようにする
      * ため（1111 では解決後の削除は記録されなかった）。
+     * v3.9.22 レビュー9回目修正（subtask 1124、P1・988/989）:
+     * 削除された版の投稿時刻（removedPostTimeMs）も一緒に記録
+     * する。同じキーの削除が重なった場合は新しい方の時刻を
+     * 残す（時刻不明の再記録で、判明済みの時刻を潰さない）。
      */
-    private fun noteBrowserActionNotificationRemoved(notificationKey: String?) {
+    private fun noteBrowserActionNotificationRemoved(
+        notificationKey: String?, removedPostTimeMs: Long = 0L
+    ) {
         if (notificationKey.isNullOrBlank()) return
         val relevant = browserActionRequests.values.any {
             it.startNotificationKey == notificationKey
@@ -1274,12 +1326,15 @@ class MascotService : Service() {
             notificationKey in it.resolvedStartKeys
         }
         if (!relevant) return
-        removedBrowserActionKeys.add(notificationKey)
-        while (removedBrowserActionKeys.size >
+        removedBrowserActionPosts[notificationKey] = maxOf(
+            removedBrowserActionPosts[notificationKey] ?: 0L,
+            removedPostTimeMs
+        )
+        while (removedBrowserActionPosts.size >
             MAX_REMOVED_BROWSER_ACTION_KEYS
         ) {
-            removedBrowserActionKeys.remove(
-                removedBrowserActionKeys.first()
+            removedBrowserActionPosts.remove(
+                removedBrowserActionPosts.keys.first()
             )
         }
     }
@@ -1409,10 +1464,19 @@ class MascotService : Service() {
             // v3.9.22 レビュー8回目修正（subtask 1118、P1-1・
             // 988/989）: 記録は removedBrowserActionKeys（解除後も
             // 保持される）へ移行した。消費の位置は従来どおり登録時。
-            val reposted = notificationKey != null &&
-                notificationKey in removedBrowserActionKeys
-            if (notificationKey != null) {
-                removedBrowserActionKeys.remove(notificationKey)
+            // v3.9.22 レビュー9回目修正（subtask 1124、P1・
+            // 988/989）: 再投稿の確定と記録の消費は、削除された版
+            // より新しい投稿の時だけ（記録は removedBrowserAction
+            // Posts へ改名し、版の投稿時刻つきになった）。削除前
+            // に取得した古い版の復元・再配信では消費しない。消費
+            // してしまうと、続いて届く本物の再投稿が同じ回の更新
+            // に化け、遅れて届いた前回の完了で新しい要求まで消さ
+            // れてしまう（先生の再現ケース(2)）。
+            val reposted = isRemovedBrowserActionRepost(
+                notificationKey, startedAtMs
+            )
+            if (reposted && notificationKey != null) {
+                removedBrowserActionPosts.remove(notificationKey)
             }
             val newRound = (differentNotification || reposted) &&
                 startedAtMs > stored.startedAtMs
@@ -1474,11 +1538,19 @@ class MascotService : Service() {
                 BrowserActionRegisterResult.SAME_ROUND, false
             )
         }
-        // 新規登録: このキーに対する古い削除の記録が残っていたら
-        // 掃除する（今回の登録自体が新しい回の始まりであり、記録が
-        // 次の投稿へ持ち越されると通常の更新を新しい回と誤認する）。
-        if (notificationKey != null) {
-            removedBrowserActionKeys.remove(notificationKey)
+        // 新規登録: このキーに対する削除の記録は、今回の登録が
+        // 「削除された版より新しい投稿」の受理である時だけ消費
+        // する（v3.9.22 レビュー9回目修正、subtask 1124、P1・
+        // 988/989）。古い版の復元で登録された場合は記録を残し、
+        // 後から届く本物の再投稿を見分けられるようにする。通常の
+        // 新しい回の登録は投稿時刻が削除された版より新しいため、
+        // 従来どおり消費され、次の投稿へは持ち越されない。
+        if (notificationKey != null &&
+            isRemovedBrowserActionRepost(
+                notificationKey, effectiveStartMs
+            )
+        ) {
+            removedBrowserActionPosts.remove(notificationKey)
         }
         browserActionRequests[browserActionKeyOf(requestId, taskId)] =
             BrowserActionRequest(
@@ -1516,7 +1588,7 @@ class MascotService : Service() {
             removed.startNotificationKey, removed.startedAtMs
         )
         // v3.9.22 レビュー8回目修正（subtask 1118、P1-1・988/989）:
-        // 削除の記録（removedBrowserActionKeys）はここでは掃除
+        // 削除の記録（removedBrowserActionPosts）はここでは掃除
         // しない。1111 では解除時に印を消していたため、削除が
         // 解決より前に観測されていたケースで、その後の再投稿を
         // 復元で初めて取得した時に「削除→再投稿」の根拠が消えて
@@ -2155,8 +2227,12 @@ class MascotService : Service() {
                 // v3.9.22 レビュー8回目修正（subtask 1118、P1-1）:
                 // 記録は解決済みの回を開始した通知の削除も対象に
                 // なり、解除後も保持される（同関数のコメント参照）。
+                // v3.9.22 レビュー9回目修正（subtask 1124、P1）:
+                // 削除された版の投稿時刻も渡す（古い版の復元と
+                // 本物の再投稿を時刻で見分けるため）。
                 noteBrowserActionNotificationRemoved(
-                    intent.getStringExtra(EXTRA_NOTIFICATION_KEY)
+                    intent.getStringExtra(EXTRA_NOTIFICATION_KEY),
+                    intent.getLongExtra(EXTRA_POST_TIME, 0L)
                 )
             }
             ACTION_BROWSER_ACTION_END_TAG -> {
@@ -11632,14 +11708,20 @@ class MascotService : Service() {
          * 同じ通知枠（キー）が別の回に再利用された場合に、キーと
          * 投稿時刻だけでは「同じ通知の更新」と区別できないため、
          * 削除→再投稿という事実を回の区切りとして記録させる。
+         * v3.9.22 レビュー9回目修正（subtask 1124、P1・988/989）:
+         * 削除された版の投稿時刻（postTimeMs）も渡す。サービス側
+         * はこの時刻より新しい投稿だけを再投稿として扱い、削除
+         * 前に取得した古い版の復元では記録を消費しない。
          */
         fun notifyBrowserActionNotificationRemoved(
-            context: Context, notificationKey: String
+            context: Context, notificationKey: String,
+            postTimeMs: Long = 0L
         ) {
             if (!isRunning) return
             val intent = Intent(context, MascotService::class.java).apply {
                 action = ACTION_BROWSER_ACTION_KEY_REMOVED
                 putExtra(EXTRA_NOTIFICATION_KEY, notificationKey)
+                if (postTimeMs > 0L) putExtra(EXTRA_POST_TIME, postTimeMs)
             }
             try {
                 context.startService(intent)

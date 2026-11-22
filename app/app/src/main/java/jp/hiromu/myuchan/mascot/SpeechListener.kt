@@ -331,12 +331,25 @@ class SpeechListener : NotificationListenerService() {
         if (fingerprint == lastFingerprint && now - lastPostedAtMs < DEDUPE_WINDOW_MS) return
         lastFingerprint = fingerprint
         lastPostedAtMs = now
+        // v3.9.22 レビュー9回目修正（subtask 1124、P2-1）: スロットを
+        // 占めた通知のキーも記録する（削除時の解除はキーで照合する）
+        lastPostedKey = sbn.key
 
         // v3.7.2: 分類をここで一元的に確定し、結果を Intent の extra で
         // MascotService へ伝える（仕様書 §55）。従来は showSpeech が
         // 無条件に送られ、分類不能のタスク通知がサービス側で通常
         // メッセージとして処理されていた（状態の両解除＋吹き出し表示）。
         val kind = MascotService.classifyNotification(title, body)
+        // v3.9.22 レビュー9回目修正（subtask 1124、P2-1・988）:
+        // 開始通知と分類できたキーを投稿時点で記録する。削除時は
+        // 文面の再分類が失敗し得るため、削除された通知が開始通知
+        // だったかはこの記録で照合する（onNotificationRemoved）。
+        if (kind == MascotService.KIND_BROWSER_ACTION ||
+            (kind == MascotService.KIND_SPECIAL &&
+                MascotService.parseBrowserActionStart(title, body) != null)
+        ) {
+            recordPostedBrowserActionKey(sbn.key)
+        }
         if (kind == MascotService.KIND_BROWSER_COMPLETED) {
             deliverBrowserCompletion(sbn)
         } else if (kind == MascotService.KIND_BROWSER_FAILED) {
@@ -610,9 +623,18 @@ class SpeechListener : NotificationListenerService() {
         // 空けて次の投稿を通す。対象は削除された通知そのものの
         // フィンガープリントが一致した場合だけ（他の通知の重複
         // 判定には触れない）。
-        if (sbn.key + "|" + title + "|" + body == lastFingerprint) {
+        // v3.9.22 レビュー9回目修正（subtask 1124、P2-1・988）:
+        // 解除の照合はフィンガープリントではなく通知キーで行う。
+        // 削除時は AOSP が削除通知を軽量化して EXTRA_MESSAGES の
+        // 配列を落とすため、本文は投稿時（配列の末尾）と削除時
+        // （EXTRA_TEXT）で取り方が変わり、両者が異なる通知では
+        // フィンガープリントが一致せず重複判定が残っていた。
+        // スロットは直近に投稿された1件分だけなので、その通知の
+        // キーと一致したら空ける（他の通知の重複判定には触れない）。
+        if (sbn.key != null && sbn.key == lastPostedKey) {
             lastFingerprint = null
             lastPostedAtMs = 0L
+            lastPostedKey = null
         }
         // v3.9.22 レビュー7回目修正（subtask 1111、P1-2・988/989）:
         // 対応必須の開始通知（文型検知のカード／明示タグの開始）が
@@ -622,12 +644,26 @@ class SpeechListener : NotificationListenerService() {
         // サービス側で回の区切りとして記録する。状態の解除自体は
         // 従来どおり下の分岐（存在ベース）に任せ、ここでは印だけを
         // 送る。
-        if (kind == MascotService.KIND_BROWSER_ACTION ||
+        // v3.9.22 レビュー9回目修正（subtask 1124、P2-1・988）:
+        // 開始通知だったかは、削除時の文面の再分類だけでなく、
+        // 投稿時に記録したキー（postedBrowserActionKeys）でも
+        // 照合する。再分類は本文の取り方の変化で失敗し得る。
+        // あわせて、削除された版の投稿時刻（sbn.postTime）も
+        // サービスへ渡す（サービス側で古い版の復元と本物の
+        // 再投稿を時刻で見分けるため。1124 の P1）。
+        val removedNotificationKey = sbn.key
+        val wasPostedBrowserActionStart =
+            removedNotificationKey != null &&
+                postedBrowserActionKeys.remove(removedNotificationKey)
+        if (wasPostedBrowserActionStart ||
+            kind == MascotService.KIND_BROWSER_ACTION ||
             (kind == MascotService.KIND_SPECIAL &&
                 MascotService.parseBrowserActionStart(title, body) != null)
         ) {
             sbn.key?.let {
-                MascotService.notifyBrowserActionNotificationRemoved(this, it)
+                MascotService.notifyBrowserActionNotificationRemoved(
+                    this, it, sbn.postTime
+                )
             }
         }
         when {
@@ -931,6 +967,39 @@ class SpeechListener : NotificationListenerService() {
 
         @Volatile
         private var lastPostedAtMs: Long = 0L
+
+        /**
+         * v3.9.22 レビュー9回目修正（subtask 1124、P2-1）: 重複判定
+         * スロットを占めている通知のキー。削除時の解除はキーで
+         * 照合する（削除時は AOSP が EXTRA_MESSAGES を落とすため
+         * 本文の取り方が投稿時と変わり、フィンガープリントでは
+         * 一致しないことがある）。
+         */
+        @Volatile
+        private var lastPostedKey: String? = null
+
+        private const val MAX_POSTED_BROWSER_ACTION_KEYS = 64
+
+        /**
+         * v3.9.22 レビュー9回目修正（subtask 1124、P2-1・988）:
+         * 投稿時点で「対応必須の開始通知」と分類できた通知のキー。
+         * 削除時は文面の再分類が失敗し得る（本文の取り方の変化）
+         * ため、削除された通知が開始通知だったかはこちらで照合
+         * する。削除を観測したらその場で除く。
+         */
+        private val postedBrowserActionKeys = LinkedHashSet<String>()
+
+        private fun recordPostedBrowserActionKey(key: String?) {
+            if (key.isNullOrBlank()) return
+            postedBrowserActionKeys.add(key)
+            while (postedBrowserActionKeys.size >
+                MAX_POSTED_BROWSER_ACTION_KEYS
+            ) {
+                postedBrowserActionKeys.remove(
+                    postedBrowserActionKeys.first()
+                )
+            }
+        }
 
         /** v2.4: 機能2で自分が消去した通知キーと消去時刻。再投稿と区別するため時刻付き。 */
         private val selfDismissedKeys = HashMap<String, Long>()
