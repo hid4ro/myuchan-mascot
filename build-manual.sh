@@ -1,4 +1,5 @@
 #!/bin/bash
+# v3.9.22: versionCode 79。v3.9.21 本体への同梱5件（コードのみ、素材は無変更）。987 グロー色入れ替え（承認系＝オレンジ／対応待ち＝黄色へ。未読の紫は色を濃く AB47BC＋alpha 110〜160 で視認性アップ、半径は据え置き）と、承認・ブラウザ対応必須の表示判定の共通化（hasUrgentAttention）。988・989 ブラウザ対応必須（明示タグ #ブラウザ対応必須／#ブラウザ対応終了＋文型の補助検知を専用カテゴリ KIND_BROWSER_ACTION にし、承認と同じグローと本体プールで表示。状態は承認と別管理で、解除は同じタスクの完了・失敗・再開、終了タグ、設定画面の手動解除だけ）。996 ステータス小窓の常駐廃止（状態変化時だけ短時間表示し、期限後は青グローだけ残す。完了ステータスの既読化タイマーは独立のまま）。1050 到着リリースの保留（ハイブリッド案。到着識別子つきの要求を最新1件だけ持ち、到着末尾と先行再生の復帰時に消費。931 の二度流し対策は識別子照合で維持）。1051 前面抑制の抜け封じ（判定の3値化、起動時は初回判定まで表示待ち、初回遡りを24時間へ拡大、ユーザー補助の窓通知による即時経路、入る時は3窓を即時除去、開く操作では仮抑制）。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。
 # v3.9.21: versionCode 78。v3.9.20 本体に、subtask 977（v3.9.20レビュー指摘の修正＝954のP2×2）をまとめた版。P2-1 尾の先端X（tailTipXPx）を付け根中心から分離し、最小サイズ＋ジェスチャー領域でも先端がアンカーに合う形へ（拡張シミュレーション6,480ケースでずれ最大0.0dp）。P2-2 尾の帯を含む実際の窓で障害物・ステータス小窓との交差を最終確認（帯に重なる配置では吹き出しを保留）。素材は無変更（コードのみ）。納品前に Codex先生の再レビューを通す手順のため、本ビルド時点では未納品。詳細は qc_v3921_build.md。
 # v3.9.20: versionCode 77。v3.9.19 本体に、subtask 953（紫グロー＝未読の濃さ引き上げ、コミット f0d589b。計数・種別解決の鎖は無傷で、原因は紫ハローの実効的な淡さと特定。renderGlow で未読の alpha を 65〜95→95〜150、ぼかし半径を 5dp→6dp へ）と subtask 954（吹き出しの寄せ＋尾の中心合わせ、コミット 0273955。縦間隔を吹き出し専用定数 2dp へ分離し尾の突出を 7→5dp へ、横は端揃え（subtask 928）を廃止して吹き出し自体をキャンバス中心へ合わせ尾が真上／真下に来る配置へ）をまとめた版。素材は無変更（コードのみ）。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。詳細は qc_v3920_build.md。
 # v3.9.19: versionCode 76。v3.9.18 本体（ホップ耳切れ修正）に、subtask 928（吹き出しの尾の一筆輪郭化、コミット 3974bf1）・subtask 930（リリースモーションを v3.9.16 版へ復元、コミット 5591285。素材はバイト同一・67フレーム・2,791ms）・subtask 931（キーボード避難・復帰の到着でリリースを二度流す問題の修正、コミット 9ba4cf5）・subtask 936（グロー不発の弱点2点の修正：リスナー再接続と UNKNOWN_TASK 誤判定是正、コミット 619f556）をまとめた版。バリエーション素材（subtask 935）は本人のプレビュー判定待ちのため入れていない（DRAG_RELEASE_POOL は1本のまま）。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。詳細は qc_v3919_build.md。
@@ -691,7 +692,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 78 --version-name 3.9.21
+  --version-code 79 --version-name 3.9.22
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -719,9 +720,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v3921.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v3922.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v3921.apk"
-cp "$OUT/myuchan_mascot_v3921.apk" ~/workspace/your_files/myuchan_mascot_v3921.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v3921.apk
-echo "BUILD OK (v3.9.21)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v3922.apk"
+cp "$OUT/myuchan_mascot_v3922.apk" ~/workspace/your_files/myuchan_mascot_v3922.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v3922.apk
+echo "BUILD OK (v3.9.22)"

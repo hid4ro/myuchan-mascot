@@ -291,14 +291,33 @@ class SpeechListener : NotificationListenerService() {
         val kind = MascotService.classifyNotification(title, body)
         if (kind == MascotService.KIND_BROWSER_COMPLETED) {
             deliverBrowserCompletion(sbn)
+        } else if (kind == MascotService.KIND_BROWSER_FAILED) {
+            // v3.9.22 (subtask 989): 失敗・キャンセル・タイムアウトは、
+            // 表示や状態には出さず、同じタスクのブラウザ対応必須の
+            // 解除信号としてだけサービスへ渡す
+            deliverBrowserFailure(sbn)
         } else {
             if (kind == MascotService.KIND_BROWSER && MascotService.isBrowserProgress(body)) {
                 // 実行中通知で通知枠の再利用を判定し、通知キーによる履歴だけを解く。
                 completedBrowserTasks.remove(browserNotificationKey(sbn))
                 // v3.9.6: 再実行が始まったタスクは既読も取り消す（subtask 666）
                 Prefs.forgetReadBrowserTaskId(this, browserNotificationKey(sbn))
+                // v3.9.22 (subtask 989): エージェントへ返却されて同じ
+                // タスクが再開したことも、対応必須の解除信号になる
+                browserTaskId(sbn)?.let {
+                    MascotService.notifyBrowserActionResolved(
+                        this, "task:${sbn.packageName}:$it"
+                    )
+                }
             }
-            MascotService.showSpeech(this, title, body, kind)
+            // v3.9.22 (subtask 988): 対応必須の要求をタスクへひもづける
+            // ため、通知から読めたタスクIDも一緒に渡す
+            val speechTaskId = if (kind == MascotService.KIND_BROWSER_ACTION) {
+                browserTaskId(sbn)
+            } else {
+                null
+            }
+            MascotService.showSpeech(this, title, body, kind, speechTaskId)
         }
         // v2.4 機能2: 内容を取り込んだ後でのみ消去する（順序が重要。
         // ステータスの維持はサービス側の状態として保持されるため、
@@ -319,8 +338,11 @@ class SpeechListener : NotificationListenerService() {
                 // カードが残る間は定期存在確認の対象にする（§55）
                 ensureAliveRecheck()
             }
-            MascotService.KIND_BROWSER_COMPLETED, MascotService.KIND_SPECIAL -> {
-                // 成功・制御通知は通知欄に残す。実行中カードにも数えない。
+            MascotService.KIND_BROWSER_COMPLETED, MascotService.KIND_SPECIAL,
+            MascotService.KIND_BROWSER_ACTION, MascotService.KIND_BROWSER_FAILED -> {
+                // 成功・制御・対応必須・失敗通知は通知欄に残す。
+                // 実行中カードにも数えない（対応必須は専用カテゴリとして
+                // サービス側の状態だけで保持する。v3.9.22、subtask 988）
             }
             else -> {
                 // ブラウザ／ステータス: 状態カードが出ている間は定期
@@ -364,6 +386,18 @@ class SpeechListener : NotificationListenerService() {
         if (cards != null && !cards.hasAnyStateCard) stopAliveRecheck()
         MascotService.notifyBrowserCompleted(
             this, cards?.let { it.browserActionText.orEmpty() }, key
+        )
+    }
+
+    /**
+     * v3.9.22 (subtask 989): 失敗・キャンセル・タイムアウトのカードを、
+     * 同じタスクのブラウザ対応必須の解除信号としてサービスへ渡す。
+     * タスクIDが読めないカードは、どの要求の話か特定できないため送らない。
+     */
+    private fun deliverBrowserFailure(sbn: StatusBarNotification) {
+        val taskId = browserTaskId(sbn) ?: return
+        MascotService.notifyBrowserActionResolved(
+            this, "task:${sbn.packageName}:$taskId"
         )
     }
 

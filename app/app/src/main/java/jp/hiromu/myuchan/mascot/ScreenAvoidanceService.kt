@@ -51,6 +51,17 @@ scheduleScan()
 
 override fun onAccessibilityEvent(event: AccessibilityEvent?) {
 if (event == null) return
+// v3.9.22 (subtask 1051): 窓の切り替えでフォーカス窓のパッケージ名を
+// 前面判定の即時経路へ渡す。読むのはパッケージ名だけで、本文・画面
+// 内容は読まない。自アプリと通知シェード（前面の変化ではない）は
+// 対象外にし、キーボード等の重なりでは直前のアプリを維持させる
+// （IMEパッケージの除外は MascotService 側で行う）。
+if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+val pkg = event.packageName?.toString()
+if (pkg != null && pkg != packageName && pkg != "com.android.systemui") {
+ForegroundPackageRepository.update(pkg)
+}
+}
 // v3.9.0: IMEウィンドウの矩形は画面回避トグルの ON/OFF と無関係に
 // 取得する（四隅配置のキーボード持ち上げ用。仕様書 §64）。読むのは
 // ウィンドウの矩形だけで、入力内容は一切読まない。
@@ -73,6 +84,7 @@ override fun onInterrupt() {
 handler.removeCallbacks(pendingScan)
 ScreenObstacleRepository.clear()
 ImeWindowRepository.clear()
+ForegroundPackageRepository.clear()
 }
 
 /**
@@ -112,6 +124,7 @@ ImeWindowRepository.clear()
 override fun onUnbind(intent: android.content.Intent?): Boolean {
 handler.removeCallbacks(pendingScan)
 ImeWindowRepository.clear()
+ForegroundPackageRepository.clear()
 ScreenObstacleRepository.onServiceDisconnected()
 Log.d(TAG, "unbound")
 return super.onUnbind(intent)
@@ -120,6 +133,7 @@ return super.onUnbind(intent)
 override fun onDestroy() {
 handler.removeCallbacks(pendingScan)
 ImeWindowRepository.clear()
+ForegroundPackageRepository.clear()
 ScreenObstacleRepository.onServiceDisconnected()
 super.onDestroy()
 }

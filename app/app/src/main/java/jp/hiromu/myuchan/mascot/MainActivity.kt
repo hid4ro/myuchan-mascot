@@ -368,7 +368,7 @@ class MainActivity : Activity() {
         workingCard.addView(
             actionRow(
                 "承認待ちの表示を解除",
-                "終了通知が届かなかった要求を選んで、マスコットの表示を解除します",
+                "終了通知が届かなかった要求（承認待ち・ブラウザ対応必須）を選んで、マスコットの表示を解除します",
                 null
             ) { chooseApprovalToClear() }.root
         )
@@ -406,9 +406,11 @@ class MainActivity : Activity() {
     }
 
     private fun chooseApprovalToClear() {
-        val ids = MascotService.pendingApprovalIds
+        // v3.9.22: ブラウザ対応必須の要求も同じ一覧で解除できるようにする
+        val ids = MascotService.pendingApprovalIds +
+            MascotService.pendingBrowserActionIds
         if (ids.isEmpty()) {
-            Toast.makeText(this, "承認待ちの表示はありません", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "承認待ち・ブラウザ対応必須の表示はありません", Toast.LENGTH_SHORT).show()
             return
         }
         AlertDialog.Builder(this)

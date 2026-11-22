@@ -744,6 +744,34 @@ class MascotService : Service() {
      *  させない。旧 v3.9.10 の到着モーション用ゲートの転用）。 */
     private var slideStartX = 0
     private var slideStartY = 0
+    // --- v3.9.22: 到着リリースの保留（subtask 1050、ハイブリッド案） ---
+    /**
+     * 到着リリースの再生要求（最新1件だけ保持）。フラグではなく
+     * 「どの到着に対する要求か」を識別子で持つ（Codex先生の設計、
+     * codex_v3922_design_consult_20261122.md）。先行リリースの再生中や
+     * 遅延終了の適用で到着時に即時再生できない場合に登録し、到着処理
+     * の末尾と先行再生の復帰時（completeReleaseToStatePool）に、同じ
+     * 条件で消費する。
+     */
+    private data class ArrivalReleaseRequest(
+        val arrivalId: Long,
+        val targetCorner: Int
+    )
+    private var pendingArrivalRelease: ArrivalReleaseRequest? = null
+    /** 到着識別子の採番。IME避難・復帰の「移動のまとまり」ごとに進める。 */
+    private var arrivalReleaseSeq = 0L
+    /** 現在のIME移動（避難または復帰のまとまり）の到着識別子。
+     *  同じ移動の座標補正や再計算のスライドはこの識別子を共有する。 */
+    private var imeMoveArrivalId = 0L
+    /** 進行中スライドの到着識別子（IME変種以外は0）。 */
+    private var slideArrivalId = 0L
+    /** 再生中のリリースが属する到着識別子（ドラッグ由来は0）。 */
+    private var currentReleaseArrivalId = 0L
+    /** 再生済みの到着識別子（同じ到着の再計算で二重に流さない）。 */
+    private var lastPlayedArrivalId = 0L
+    /** finishSlideToCorner の到着処理中か。復帰経路での消費は到着側の
+     *  末尾へ譲る（到着処理の途中で割り込ませない）ための印。 */
+    private var arrivalFinishInProgress = false
     /** v3.9.8: スライド中に届いた素材再生終了の遅延保持（本人の補足
      *  2026-11-20 22:07「それまで継続してたアニメーションを、切り替えも
      *  再生し直しもせず流し続ける」）。到着後に finishSlideToCorner が処理する。 */
@@ -937,6 +965,78 @@ class MascotService : Service() {
      */
     private val approvalRequestIds = LinkedHashSet<String>()
 
+    // --- v3.9.22: ブラウザ対応必須（subtask 988・989） ---
+    /**
+     * ブラウザ対応必須の要求（要求ID→要求）。承認待ちとは別に管理し、
+     * 表示の判定（グロー・本体プール・完了ホップの抑止・吹き出しの
+     * 自動進行抑制）だけを承認と共通化する（Codex先生の設計、
+     * codex_browser_action_design_20261122.md）。解除は、同じタスクの
+     * 完了・失敗・再開の信号、専用の終了タグ、設定画面からの手動
+     * 解除だけ。通常メッセージの到着やチャットを開く操作では解除
+     * しない（clearAllApprovalRequests には混ぜない。混ぜると通常
+     * 返信のたびに誤って解除される）。
+     */
+    private data class BrowserActionRequest(
+        val requestId: String,
+        val taskId: String?
+    )
+    private val browserActionRequests = LinkedHashMap<String, BrowserActionRequest>()
+
+    /** v3.9.22: 承認待ちとブラウザ対応必須の合算判定（表示系の共通判定）。 */
+    private fun hasUrgentAttention(): Boolean =
+        approvalRequestIds.isNotEmpty() || browserActionRequests.isNotEmpty()
+
+    /** v3.9.22: 要求IDが承認・ブラウザ対応必須のどちらかで未解決か。 */
+    private fun isUrgentRequestActive(id: String): Boolean =
+        id in approvalRequestIds || id in browserActionRequests
+
+    /** v3.9.22: 設定画面の解除一覧（companion）へブラウザ対応必須の要求IDを同期する。 */
+    private fun syncPendingBrowserActionIds() {
+        pendingBrowserActionIds = browserActionRequests.keys.toList()
+    }
+
+    /**
+     * v3.9.22: ブラウザ対応必須の要求を登録する。戻り値は新規登録
+     * だったか（同じ要求の再通知では到着演出を繰り返さないため、
+     * 呼び出し側は新規のときだけ吹き出しへ割り込ませる）。
+     */
+    private fun registerBrowserActionRequest(requestId: String, taskId: String?): Boolean {
+        if (requestId.isBlank()) return false
+        val isNew = browserActionRequests.put(
+            requestId, BrowserActionRequest(requestId, taskId)
+        ) == null
+        if (isNew) {
+            syncPendingBrowserActionIds()
+            refreshEffect()
+            refreshAnimState()
+        }
+        return isNew
+    }
+
+    /**
+     * v3.9.22: ブラウザ対応必須の要求を1件解除する。未表示の開始文の
+     * 取り下げ（withdrawUndisplayedApprovalStart は要求IDの照合だけで
+     * 動くため承認と共用できる）まで承認の解除と揃える。戻り値は
+     * 吹き出しキューが変わったか。
+     */
+    private fun resolveBrowserActionRequest(requestId: String): Boolean {
+        if (browserActionRequests.remove(requestId) == null) return false
+        syncPendingBrowserActionIds()
+        val queueChanged = withdrawUndisplayedApprovalStart(requestId)
+        refreshEffect()
+        refreshAnimState()
+        if (!hasUrgentAttention()) refreshBubbleTimer()
+        return queueChanged
+    }
+
+    /** v3.9.22: 同じタスクのブラウザ対応必須をすべて解除する（完了・失敗・再開の信号から）。 */
+    private fun resolveBrowserActionRequestsForTask(taskId: String) {
+        val ids = browserActionRequests.values
+            .filter { it.taskId == taskId }
+            .map { it.requestId }
+        for (id in ids) resolveBrowserActionRequest(id)
+    }
+
     // --- v3.9.14: 承認待ちの時間切れ解除を廃止（subtask 801、2026-11-21 本人希望） ---
     // v3.9.6（subtask 650）で入れていた開始から120秒の安全側解除は廃止した。
     // 承認待ちのグローは、承認が確認されるまで光り続ける。開始時刻の記録も
@@ -957,6 +1057,19 @@ class MascotService : Service() {
     /** 完了ステータス文（件数まとめ表示用）。空なら完了表示は出ていない。 */
     private var browserCompletionStatusText = ""
     private val browserCompletionReadRunnable = Runnable { markBrowserCompletionsRead() }
+
+    // --- v3.9.22: ステータス小窓の短時間表示（subtask 996） ---
+    /**
+     * アクション文の小窓を出してよい期限（elapsedRealtime 基準）。
+     * 小窓は常駐させず、意味のある状態変化（ブラウザ開始・アクション
+     * 文の変化）のときだけ短く出す。同じ文面の再配信・存在確認・
+     * 再配置では延長しない。期限が来たら表示要否を再評価し、小窓だけ
+     * 消す（ブラウザ作業中そのものは続き、青グローが残る）。完了
+     * ステータスの表示・既読化は従来どおり独立の寿命
+     * （browserCompletionReadRunnable）で、ここには混ぜない。
+     */
+    private var browserPeekDeadlineElapsedMs = 0L
+    private val browserPeekRunnable = Runnable { syncBrowserTextWindow() }
 
     // --- v3.9.6: ダウンロード完了の二重表示抑止（subtask 278） ---
     private var lastDownloadName: String? = null
@@ -1053,6 +1166,42 @@ class MascotService : Service() {
     @Volatile
     private var suppressed = false
     private var currentForegroundPkg: String? = null
+    // --- v3.9.22: 前面判定の3値化（subtask 1051） ---
+    /** 前面判定の結果。イベント未取得は「判定不能」として扱い、
+     *  対象アプリ確認後の一時的な判定不能では非表示を維持する。 */
+    private enum class FgVerdict { UNKNOWN, TARGET, OTHER }
+    private var fgVerdict = FgVerdict.UNKNOWN
+    /** 起動直後、最初の前面判定が済んだか。済むまで本体窓は出さない
+     *  （使用状況アクセスがある場合だけ onCreate で false にする）。 */
+    private var fgInitialCheckDone = true
+    /**
+     * ユーザー補助サービスからの前面パッケージ通知（即時経路）。
+     * ポーリングより先に届いたら、その時点で判定へ反映する。
+     * キーボード（IME）のパッケージは前面の変化として扱わない
+     * （キーボードが重なる間は直前のアプリを維持する）。
+     */
+    private val fgPackageListener: () -> Unit = {
+        handler.post {
+            val pkg = ForegroundPackageRepository.snapshot()
+                ?: return@post
+            if (pkg == currentImePackage()) return@post
+            fgVerdict = verdictFor(pkg)
+            if (pkg != currentForegroundPkg) {
+                currentForegroundPkg = pkg
+                onForegroundChanged(pkg)
+            }
+            completeInitialForegroundCheck()
+        }
+    }
+    /** 仮抑制（対象アプリを開く操作）の安全網。前面が対象アプリに
+     *  ならないまま一定時間が過ぎたら解除する。 */
+    private val provisionalSuppressTimeout = Runnable {
+        if (suppressed && fgVerdict != FgVerdict.TARGET &&
+            currentForegroundPkg != Prefs.targetPackage(this)
+        ) {
+            unsuppressOverlay()
+        }
+    }
     private var lastPollEventTs = 0L
     private var firstPoll = true
     /** v3.9.19: リスナー健全性チェックの前回実行時刻（単調時計。subtask 936）。 */
@@ -1110,7 +1259,17 @@ class MascotService : Service() {
         startForegroundWithNotification()
         if (Prefs.isHidden(this)) {
             showRecallNotification()
+            fgInitialCheckDone = true
+        } else if (hasUsageAccess()) {
+            // v3.9.22 (subtask 1051): 最初の前面判定が済むまで窓表示を
+            // 待たせる。対象アプリを開いたままサービスだけが再起動した
+            // 場合に、判定前に一瞬見えてしまう経路を塞ぐため。判定は
+            // 直後に始まるポーリングの初回実行（と、使える場合は
+            // ユーザー補助の窓通知）で行い、済んだら
+            // completeInitialForegroundCheck が表示を判断する。
+            fgInitialCheckDone = false
         } else {
+            fgInitialCheckDone = true
             showOverlay()
             cancelRecallNotification()
         }
@@ -1129,6 +1288,8 @@ class MascotService : Service() {
         // v3.9.0: IME矩形（ユーザー補助経由のフォールバック）の変化でも
         // 再配置する（仕様書 §64）
         ImeWindowRepository.setListener(imeRepositoryListener)
+        // v3.9.22 (subtask 1051): 前面パッケージの即時経路
+        ForegroundPackageRepository.setListener(fgPackageListener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1151,7 +1312,10 @@ class MascotService : Service() {
                 } else {
                     classifyNotification(title, body)
                 }
-                handleSpeech(title, body, kind)
+                handleSpeech(
+                    title, body, kind,
+                    intent.getStringExtra(EXTRA_TASK_ID)
+                )
             }
             ACTION_NOTIFICATION_REMOVED -> {
                 // 対象アプリの通知が消えたら作業中表示を解除する（処理完了の目安）。
@@ -1180,6 +1344,16 @@ class MascotService : Service() {
                 clearBrowserStatus()
             }
             ACTION_BROWSER_COMPLETED -> {
+                // v3.9.22 (subtask 989): 完了したタスクのブラウザ対応
+                // 必須は、完了演出の可否を判定する前に解除する（別の
+                // 要対応が残る間は色が優先され、ホップは出ない）。
+                val completedTaskKey = intent.getStringExtra(EXTRA_TASK_KEY)
+                val completedTaskId = completedTaskKey
+                    ?.takeIf { it.startsWith("task:") }
+                    ?.substringAfterLast(':')
+                if (completedTaskId != null) {
+                    resolveBrowserActionRequestsForTask(completedTaskId)
+                }
                 // 別のブラウザカードが残っていれば、その作業を表示し続ける。
                 if (intent.hasExtra(EXTRA_BROWSER_TEXT)) {
                     val remaining = intent.getStringExtra(EXTRA_BROWSER_TEXT).orEmpty()
@@ -1196,10 +1370,25 @@ class MascotService : Service() {
                     playBrowserCompletion()
                 }
             }
+            ACTION_BROWSER_ACTION_RESOLVED -> {
+                // v3.9.22 (subtask 989): 同じタスクの失敗・再開の信号。
+                // そのタスクのブラウザ対応必須だけを解除する。
+                val resolvedTaskId = intent.getStringExtra(EXTRA_TASK_KEY)
+                    ?.takeIf { it.startsWith("task:") }
+                    ?.substringAfterLast(':')
+                if (resolvedTaskId != null) {
+                    resolveBrowserActionRequestsForTask(resolvedTaskId)
+                }
+            }
             ACTION_CLEAR_LOCAL_APPROVAL -> {
+                // v3.9.22: 設定画面からの手動解除は、ブラウザ対応必須の
+                // 要求も対象にする（終了信号が得られない場合の受け皿）
                 val id = intent.getStringExtra(EXTRA_APPROVAL_ID)
                 if (id != null && id in approvalRequestIds) {
                     val queueChanged = resolveApprovalRequest(id)
+                    if (queueChanged && isOverlayShown) syncBubbleView()
+                } else if (id != null && id in browserActionRequests) {
+                    val queueChanged = resolveBrowserActionRequest(id)
                     if (queueChanged && isOverlayShown) syncBubbleView()
                 }
             }
@@ -1250,6 +1439,9 @@ class MascotService : Service() {
         ScreenObstacleRepository.setListener(null)
         // v3.9.0: IME矩形リスナーも解除する（仕様書 §64）
         ImeWindowRepository.setListener(null)
+        // v3.9.22 (subtask 1051): 前面パッケージの即時経路も解除する
+        ForegroundPackageRepository.setListener(null)
+        handler.removeCallbacks(provisionalSuppressTimeout)
         if (screenOnReceiverRegistered) {
             try {
                 unregisterReceiver(screenOnReceiver)
@@ -1271,7 +1463,10 @@ class MascotService : Service() {
         browserTimeout?.let { handler.removeCallbacks(it) }
         browserTimeout = null
         handler.removeCallbacks(browserCompletionReadRunnable)
+        // v3.9.22 (subtask 996): 小窓の短時間表示の予約も止める
+        handler.removeCallbacks(browserPeekRunnable)
         pendingApprovalIds = emptyList()
+        pendingBrowserActionIds = emptyList()
         // v3.0: 素材デコード用スレッドを畳む（保留中のデコード結果は世代管理で
         // 破棄されるため、ここでは新規投入を止めるだけでよい）
         animGen++
@@ -1341,8 +1536,19 @@ class MascotService : Service() {
      *   状態を変更せず、吹き出しにも呼び戻しプレビューにも出さない。
      *   Completed／Failed のカードが来ても作業中状態を ON にはしない。
      */
-    private fun handleSpeech(title: String, body: String, kind: Int) {
+    private fun handleSpeech(
+        title: String, body: String, kind: Int, taskId: String? = null
+    ) {
         if (kind == KIND_UNKNOWN_TASK || kind == KIND_BROWSER_COMPLETED) return
+        // v3.9.22 (subtask 989): 失敗カードは表示・状態に触れない
+        // （解除は SpeechListener 経由の専用シグナルが担う）
+        if (kind == KIND_BROWSER_FAILED) return
+        // v3.9.22 (subtask 988): ブラウザ対応必須の文型検知は専用処理
+        // （通常メッセージ経路の承認一括解除や状態解除に巻き込まない）
+        if (kind == KIND_BROWSER_ACTION) {
+            handleBrowserActionNotice(title, body, taskId)
+            return
+        }
         val isBrowser = kind == KIND_BROWSER
         val isStatus = kind == KIND_WORKING
         val hidden = Prefs.isHidden(this)
@@ -1425,6 +1631,36 @@ class MascotService : Service() {
                             bubbleInterrupt = true
                             bubbleApprovalNotice = true
                             bubbleApprovalStartId = sp.payload
+                        }
+                    }
+                    SPECIAL_BROWSER_ACTION_START -> {
+                        // v3.9.22 (subtask 988): ブラウザ対応必須の開始。
+                        // 登録は承認とは別の集合へ。表示は承認開始と同じ
+                        // （割り込み吹き出し＋要求IDのひもづけ）。
+                        val isNew = registerBrowserActionRequest(sp.payload, sp.taskId)
+                        previewOverride = sp.displayText.ifBlank {
+                            "ブラウザ操作の対応が必要です"
+                        }
+                        if (isNew && !hidden && !suppressed &&
+                            sp.displayText.isNotBlank()
+                        ) {
+                            bubbleText = sp.displayText
+                            bubbleInterrupt = true
+                            bubbleApprovalNotice = true
+                            bubbleApprovalStartId = sp.payload
+                        }
+                    }
+                    SPECIAL_BROWSER_ACTION_END -> {
+                        // v3.9.22 (subtask 989): ブラウザ対応必須の終了。
+                        // 同じ要求IDの分だけ解除する。
+                        bubbleQueueChanged =
+                            resolveBrowserActionRequest(sp.payload) || bubbleQueueChanged
+                        previewOverride = sp.displayText.ifBlank {
+                            "ブラウザ操作の対応が終わりました"
+                        }
+                        if (!hidden && !suppressed && sp.displayText.isNotBlank()) {
+                            bubbleText = sp.displayText
+                            bubbleApprovalNotice = true
                         }
                     }
                     SPECIAL_APPROVAL_END -> {
@@ -1546,6 +1782,43 @@ class MascotService : Service() {
                     if (bubbleBecameCurrent) playReactHop()
                 }
                 // 状態系・ブラウザ系の通知は吹き出しに出さない（アニメ切替だけに使う）
+            }
+        }
+    }
+
+    /**
+     * v3.9.22: ブラウザ対応必須の文型検知（タグなし）の処理（subtask 988）。
+     * 要求IDは、タスクIDが分かればタスク単位で、無ければ文面から決定的に
+     * 作る（同じ通知の再配信で同じIDになり、到着演出を繰り返さない）。
+     * 承認待ちと違い、通常メッセージ扱いの副作用（承認の一括解除・
+     * 作業中／ブラウザ状態の解除・未読カウント）は一切起こさない。
+     */
+    private fun handleBrowserActionNotice(title: String, body: String, taskId: String?) {
+        val text = if (body.isNotBlank()) body else title
+        val requestId = when {
+            taskId != null -> "task:$taskId"
+            else -> "text:${text.hashCode()}"
+        }
+        val isNew = registerBrowserActionRequest(requestId, taskId)
+        when {
+            Prefs.isHidden(this) -> {
+                // 退避中は呼び戻し通知に内容だけ反映する（未読には数えない）
+                showRecallNotification(previewText("", text))
+            }
+            suppressed -> {
+                // 対象アプリ前面。状態の登録だけ（表示は復帰時に解決される）
+            }
+            isNew -> {
+                val becameCurrent = enqueueBubbleMessage(
+                    text, null, interrupt = true,
+                    approvalNotice = true, approvalStartRequestId = requestId
+                )
+                refreshAnimState()
+                syncBubbleView()
+                if (becameCurrent) playReactHop()
+            }
+            else -> {
+                // 同じ要求の再通知: 演出は繰り返さない
             }
         }
     }
@@ -1708,7 +1981,9 @@ class MascotService : Service() {
         val queueChanged = withdrawUndisplayedApprovalStart(id)
         refreshEffect()
         refreshAnimState()
-        if (approvalRequestIds.isEmpty()) refreshBubbleTimer()
+        // v3.9.22: ブラウザ対応必須が残っている間は自動進行の抑制が
+        // 続くため、合算で空になったときだけタイマーを張り直す
+        if (!hasUrgentAttention()) refreshBubbleTimer()
         return queueChanged
     }
 
@@ -1751,8 +2026,11 @@ class MascotService : Service() {
     /** v3.8: エフェクト種別を現在の状態から解決する（最優先の1種だけ）。 */
     // v3.9.6: 優先順位は 承認待ち＞ブラウザ完了＞ブラウザ＞作業中＞対応待ち。
     // 同時に立っても出すのは最優先の色だけ（subtask 690）
+    // v3.9.22 (subtask 987・988): 最上位は承認待ちとブラウザ対応必須の
+    // 合算（hasUrgentAttention）で、色はオレンジ。優先順位は
+    // 承認系＞ブラウザ完了＞ブラウザ作業中＞作業中＞対応待ち＞未読。
     private fun resolveEffectKind(): Int = when {
-        approvalRequestIds.isNotEmpty() -> EFFECT_APPROVAL
+        hasUrgentAttention() -> EFFECT_APPROVAL
         browserCompletionPlaying -> EFFECT_BROWSER_COMPLETED
         browserActive -> EFFECT_BROWSER
         workingActive -> EFFECT_WORKING
@@ -1765,7 +2043,7 @@ class MascotService : Service() {
 
     /** 最優先の状態だけを、描画済みの本体に適用する。 */
     private fun refreshEffect() {
-        if (browserCompletionPlaying && approvalRequestIds.isNotEmpty()) {
+        if (browserCompletionPlaying && hasUrgentAttention()) {
             cancelReactHop()
             startBreathing()
         }
@@ -1798,12 +2076,18 @@ class MascotService : Service() {
         val color = when (effectKind) {
             EFFECT_BROWSER -> 0xFF6FA8E8.toInt()
             EFFECT_WORKING -> 0xFFE57373.toInt()
-            EFFECT_APPROVAL -> 0xFFF2C94C.toInt()
-            EFFECT_WAITING -> 0xFFF0A35E.toInt()
+            // v3.9.22 (subtask 987): 承認系（承認待ち＋ブラウザ対応必須）
+            // はオレンジ、対応待ちは黄色へ入れ替えた（進捗ボードの色
+            // 対応に揃える。旧: 承認=黄 F2C94C／対応待ち=オレンジ F0A35E）。
+            EFFECT_APPROVAL -> 0xFFF0A35E.toInt()
+            EFFECT_WAITING -> 0xFFF2C94C.toInt()
             EFFECT_BROWSER_COMPLETED -> 0xFF93DCEC.toInt()
             // v3.9.15: 未読の知らせはみゅーちゃん色の紫（subtask 843）。
             // 既存の青・赤・黄・オレンジ・水色と被らない色にする。
-            EFFECT_UNREAD -> 0xFFCE93D8.toInt()
+            // v3.9.22 (subtask 987): 明るい背景で埋もれる対策として、
+            // まず色を濃くする（CE93D8→AB47BC。ぼかし半径の拡大は
+            // しない）。alpha 帯も下記で引き上げる。
+            EFFECT_UNREAD -> 0xFFAB47BC.toInt()
             else -> {
                 view.setGlow(0, 0f, 0)
                 return
@@ -1820,7 +2104,9 @@ class MascotService : Service() {
             // スクショの画素計測：輪郭外側の色ズレがオレンジ実測の
             // 約1/4以下）。未読は期限なしで残り続ける唯一の種別なので、
             // 本人が確実に見られた承認と同じ 95〜150 帯＋半径 6dp に揃える。
-            EFFECT_UNREAD -> (95 + 55 * wave).toInt()
+            // v3.9.22 (subtask 987): 色を濃くした上で alpha 帯も
+            // 110〜160 へ引き上げる（半径は 6dp のまま）。
+            EFFECT_UNREAD -> (110 + 50 * wave).toInt()
             EFFECT_BROWSER_COMPLETED -> (140 * phase).toInt()
             else -> (65 + 30 * wave).toInt()
         }
@@ -1891,12 +2177,27 @@ class MascotService : Service() {
      * v3.8: タイマーは作業中状態と同じ世代＋期限方式で管理する（仕様書 §57）。
      */
     private fun updateBrowserStatus(actionText: String) {
+        // v3.9.22 (subtask 996): 小窓の短時間表示は、ブラウザ開始と
+        // アクション文の変化という「意味のある状態変化」でだけ始める
+        val wasActive = browserActive
+        val textChanged = actionText.isNotBlank() && actionText != browserActionText
         browserActive = true
         if (actionText.isNotBlank()) browserActionText = actionText
+        if (!wasActive || textChanged) armBrowserPeek()
         refreshAnimState()
         refreshEffect()
         syncBrowserTextWindow()
         armBrowserTimeout()
+    }
+
+    /** v3.9.22: ステータス小窓の短時間表示を開始する（subtask 996）。 */
+    private fun armBrowserPeek() {
+        val duration = bubbleDurationMsFor(browserActionText)
+            .coerceAtMost(BROWSER_PEEK_MAX_MS)
+        browserPeekDeadlineElapsedMs =
+            SystemClock.elapsedRealtime() + duration
+        handler.removeCallbacks(browserPeekRunnable)
+        handler.postDelayed(browserPeekRunnable, duration)
     }
 
     /** v3.8: ブラウザ状態の解除タイマーを張り直す（世代を進め、期限を記録する）。 */
@@ -1940,6 +2241,9 @@ class MascotService : Service() {
         browserDeadlineElapsedMs = 0
         browserActive = false
         browserActionText = ""
+        // v3.9.22 (subtask 996): 短時間表示の予約も一緒に畳む
+        handler.removeCallbacks(browserPeekRunnable)
+        browserPeekDeadlineElapsedMs = 0
         browserTimeout?.let { handler.removeCallbacks(it) }
         browserTimeout = null
         refreshAnimState()
@@ -1963,6 +2267,8 @@ class MascotService : Service() {
         if (Prefs.isHidden(this)) return
         // v3.6.0: 退避したら隅フリックのスライド移動は止める
         cancelCornerSlide()
+        // v3.9.22 (subtask 1050): 手動退避では到着リリースの保留も破棄する
+        pendingArrivalRelease = null
         // v3.8: 吹き出しの自動進行も止める（セッションは removeBubbleView が畳む）
         disarmBubbleTimer()
         // v2.3: 即時除去ではなく、早めのフェードアウト（160ms）で消す
@@ -2010,6 +2316,8 @@ class MascotService : Service() {
         overlayFadingOut = false
         isOverlayShown = false
         handler.removeCallbacks(placementInsetsPoll)
+        // v3.9.22 (subtask 1050): 窓の破棄では到着リリースの保留も破棄する
+        pendingArrivalRelease = null
         cancelReactHop()
         // v3.6.4: 復帰後の再配置の予約が残っていたら取り消す
         cancelAuxRelayoutRequest()
@@ -2474,30 +2782,95 @@ class MascotService : Service() {
         // 前面ポーリングのたびに単調時計の期限を確認し、過ぎていれば
         // 解除する（120秒タイマーの「期限そのもの」での満了保証）。
         reconcileStateTimeouts()
-        if (!hasUsageAccess()) return
-        val usm = getSystemService(UsageStatsManager::class.java) ?: return
-        val now = System.currentTimeMillis()
-        // 初回は少し遡って「現在の前面」を拾い、以降は前回以降のイベントだけを見る
-        val begin = if (firstPoll) now - 5 * 60 * 1000L else lastPollEventTs - 1000L
-        firstPoll = false
-        lastPollEventTs = now
-        try {
-            val events = usm.queryEvents(begin, now) ?: return
-            val event = UsageEvents.Event()
-            var latestFg: String? = null
-            while (events.hasNextEvent()) {
-                events.getNextEvent(event)
-                if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
-                    latestFg = event.packageName
+        if (hasUsageAccess()) {
+            val usm = getSystemService(UsageStatsManager::class.java)
+            if (usm != null) {
+                val now = System.currentTimeMillis()
+                // 初回は遡って「現在の前面」を拾い、以降は前回以降の
+                // イベントだけを見る。
+                // v3.9.22 (subtask 1051): 初回の遡りを5分から24時間へ
+                // 広げる。対象アプリを開いたまま5分以上経ってサービス
+                // だけが再起動すると、5分の窓では復帰イベントを拾えず
+                // 次の画面切り替えまで表示が残る抜けがあった（先生の
+                // 設計回答の「抜け1」）。24時間以内の最新の復帰が、
+                // そのまま現在の前面とみなせる。
+                val begin = if (firstPoll) {
+                    now - FG_INITIAL_LOOKBACK_MS
+                } else {
+                    lastPollEventTs - 1000L
+                }
+                firstPoll = false
+                lastPollEventTs = now
+                try {
+                    val events = usm.queryEvents(begin, now)
+                    if (events != null) {
+                        val event = UsageEvents.Event()
+                        var latestFg: String? = null
+                        while (events.hasNextEvent()) {
+                            events.getNextEvent(event)
+                            if (event.eventType ==
+                                UsageEvents.Event.ACTIVITY_RESUMED
+                            ) {
+                                latestFg = event.packageName
+                            }
+                        }
+                        // v3.9.22: イベントが取れない回は「判定不能」
+                        // として判定を据え置く（対象アプリ確認後の
+                        // 一時的な判定不能では非表示を維持する）
+                        if (latestFg != null) {
+                            fgVerdict = verdictFor(latestFg)
+                            if (latestFg != currentForegroundPkg) {
+                                currentForegroundPkg = latestFg
+                                onForegroundChanged(latestFg)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
                 }
             }
-            val fg = latestFg ?: return
-            if (fg != currentForegroundPkg) {
-                currentForegroundPkg = fg
-                onForegroundChanged(fg)
-            }
-        } catch (_: Exception) {
         }
+        // v3.9.22 (subtask 1051): 起動時の初回判定の完了処理
+        completeInitialForegroundCheck()
+    }
+
+    /** v3.9.22: パッケージ名から前面判定（3値のうち対象か否か）を決める。 */
+    private fun verdictFor(pkg: String): FgVerdict {
+        val target = Prefs.targetPackage(this)
+        return if (target != null && pkg == target && pkg != packageName) {
+            FgVerdict.TARGET
+        } else {
+            FgVerdict.OTHER
+        }
+    }
+
+    /** v3.9.22: 現在の入力メソッド（キーボード）のパッケージ名。 */
+    private fun currentImePackage(): String? {
+        return try {
+            val flat = android.provider.Settings.Secure.getString(
+                contentResolver,
+                android.provider.Settings.Secure.DEFAULT_INPUT_METHOD
+            ) ?: return null
+            android.content.ComponentName.unflattenFromString(flat)?.packageName
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * v3.9.22: 起動時の初回判定が済んだ時点で、表示するかどうかを
+     * 一度だけ決める（subtask 1051）。対象アプリが前面と分かったら
+     * 出さない（抑制は onForegroundChanged 側で入り済み）。判定不能の
+     * まま終わった場合は表示側へ倒す（権限やイベントの都合で永遠に
+     * 出なくなるのを避ける）。
+     */
+    private fun completeInitialForegroundCheck() {
+        if (fgInitialCheckDone) return
+        fgInitialCheckDone = true
+        if (fgVerdict == FgVerdict.TARGET) return
+        if (suppressed || rootView != null) return
+        if (Prefs.isHidden(this) || !Prefs.isResidentEnabled(this)) return
+        showOverlay()
+        cancelRecallNotification()
     }
 
     private fun onForegroundChanged(fgPkg: String) {
@@ -2521,8 +2894,17 @@ class MascotService : Service() {
         // v3.8: 抑制中は吹き出しタイマーを止める（残り時間はメッセージ側に
         // 保持されるが、抑制の片付けでセッション自体が畳まれる）
         disarmBubbleTimer()
-        // v2.3: 抑制入りもフェードアウトで消す（退避と同じ消滅トランジション）
-        removeOverlayViewAnimated()
+        // v3.9.22 (subtask 1051): 前面が確定したら、本体・ステータス
+        // 小窓・吹き出しの3窓を即時に取り外す（従来のフェードアウト
+        // では、消え切るまでの間も本文の上に残っていた）。あわせて
+        // 短時間表示の小窓予約と到着リリースの保留もその場で畳む
+        // （本体・小窓・吹き出しの除去と完了ホップの取消しは
+        // removeOverlayView が担う）。状態（承認・作業中など）は
+        // 裏で更新し続け、復帰時はその時点で有効な状態だけを描く。
+        pendingArrivalRelease = null
+        handler.removeCallbacks(browserPeekRunnable)
+        browserPeekDeadlineElapsedMs = 0
+        removeOverlayView()
         updateForegroundNotification()
     }
 
@@ -2539,6 +2921,10 @@ class MascotService : Service() {
         }
         if (rootView == null) {
             showOverlay() // v3.6.4: 生成経路では showOverlay 内で再配置を予約する
+            // v3.9.22 (subtask 1051): 復帰時はその時点のIME状態を読んで、
+            // 保存済みの隅から表示位置を一度だけ計算し直す（前面抑制は
+            // IME避難より優先し、抑制中に進んだ避難・復帰はここで揃える）
+            refreshImeDrivenLayout("restore")
         } else if (overlayFadingOut) {
             restoreFadingOverlay() // v2.3: 消滅フェード中なら取り消して復帰
             refreshImeDrivenLayout("restore")
@@ -3439,6 +3825,8 @@ class MascotService : Service() {
                 val back = imeEvacuationFromCorner
                 imeEvacuated = false
                 imeEvacuationFromCorner = -1
+                // v3.9.22 (subtask 1050): 復帰は新しい移動のまとまり
+                imeMoveArrivalId = ++arrivalReleaseSeq
                 Log.d("ImeLayout", "evacuation end, return to corner=$back reason=$reason")
                 if (back >= 0) {
                     slideToCorner(
@@ -3471,6 +3859,8 @@ class MascotService : Service() {
             if (isAuxMoving()) return
             imeEvacuated = true
             imeEvacuationFromCorner = currentCorner()
+            // v3.9.22 (subtask 1050): 避難は新しい移動のまとまり
+            imeMoveArrivalId = ++arrivalReleaseSeq
             val target = cornerOf(cornerIsLeft(imeEvacuationFromCorner), true)
             Log.d(
                 "ImeLayout",
@@ -4278,7 +4668,9 @@ class MascotService : Service() {
             // 本体にも固有モーションを出す。最後の要求が終了したら、
             // この解決をやり直して、その時点で有効な下位の状態
             // （ブラウザ・作業中など）へ戻る。
-            approvalRequestIds.isNotEmpty() -> POOL_KEY_APPROVAL to APPROVAL_POOL
+            // v3.9.22 (subtask 987・989): ブラウザ対応必須も承認と
+            // 同じ本体プール（承認系モーション）で知らせる
+            hasUrgentAttention() -> POOL_KEY_APPROVAL to APPROVAL_POOL
             browserActive -> POOL_KEY_BROWSER to BROWSER_POOL
             bubbleAnimActive && bubbleCategoryRes != null -> {
                 val res = bubbleCategoryRes!!
@@ -4850,7 +5242,7 @@ class MascotService : Service() {
             // 承認切替時に保留を破棄するが、承認開始と素材終了の順序に
             // 依存しないよう、消費点でも担保する。
             if (pendingKey != null && pendingKey != POOL_KEY_APPROVAL &&
-                approvalRequestIds.isNotEmpty()
+                hasUrgentAttention()
             ) {
                 pendingPoolKey = null
                 pendingPool = emptyList()
@@ -5018,8 +5410,16 @@ class MascotService : Service() {
             releasePlayDrawableGen = 0
         }
         dragPhase = DragPhase.NONE
+        // v3.9.22 (subtask 1050): 終わったリリースの到着識別子を解く
+        currentReleaseArrivalId = 0L
         // v3.6.1: 離しモーションが終わったらアイドル扱いに戻る
         updateTopFade()
+        // v3.9.22 (subtask 1050): 保留中の到着リリースがあれば、状態
+        // プールへの切り替えより先にそちらを再生する（切り替えは次の
+        // リリースの終了まで待つ。到着処理中は到着側の末尾に任せる）。
+        if (!arrivalFinishInProgress && tryConsumePendingArrivalRelease()) {
+            return
+        }
         val (key, pool) = resolveAnimPool()
         pendingPoolKey = null
         pendingPool = emptyList()
@@ -5348,7 +5748,12 @@ class MascotService : Service() {
         } else {
             browserActionText
         }
-        val shouldShow = (browserActive || browserCompletionStatusText.isNotBlank()) &&
+        // v3.9.22 (subtask 996): アクション文の小窓は短時間表示の期限内
+        // だけ出す。完了ステータスは自身の寿命（既読化タイマー）で
+        // 表示し続ける。期限切れ後は小窓だけ消え、青グローが残る。
+        val peekShowing = browserActive &&
+            SystemClock.elapsedRealtime() < browserPeekDeadlineElapsedMs
+        val shouldShow = (peekShowing || browserCompletionStatusText.isNotBlank()) &&
             rootView != null && isOverlayShown &&
             !suppressed && !Prefs.isHidden(this) && displayText.isNotBlank()
         if (!shouldShow) {
@@ -5811,8 +6216,11 @@ class MascotService : Service() {
     }
 
     private fun playBrowserCompletion() {
+        // v3.9.22 (subtask 987・989): 承認待ちだけでなくブラウザ
+        // 対応必須が残っている間も完了ホップは出さない（片方の解決で
+        // 表示を落とさないための共通判定）
         if (!isOverlayShown || suppressed || Prefs.isHidden(this) ||
-            approvalRequestIds.isNotEmpty() || glowView == null
+            hasUrgentAttention() || glowView == null
         ) return
         playHop(ValueAnimator.ofFloat(0f, 1f), 500L, browserCompletion = true)
     }
@@ -5863,6 +6271,9 @@ class MascotService : Service() {
                     refreshEffect()
                 }
                 startBreathing()
+                // v3.9.22 (subtask 1050): ホップが終わったら、保留中の
+                // 到着リリースの消費条件が揃ったかもしれないので試す
+                tryConsumePendingArrivalRelease()
             }
         })
         hopAnimator = hop
@@ -5933,6 +6344,8 @@ class MascotService : Service() {
         view.animate().cancel()
         view.animate().scaleX(1.06f).scaleY(1.06f).setDuration(150L).start()
         dragPhase = DragPhase.DRAGGING
+        // v3.9.22 (subtask 1050): 掴み直したら到着リリースの保留は破棄する
+        pendingArrivalRelease = null
         // v3.6.1: 操作中は不透明へ戻す
         updateTopFade()
         // v3.5.9: 前回ドラッグのリリース速度が残っていたら捨てる（防御）
@@ -6015,6 +6428,9 @@ class MascotService : Service() {
             // 呼ばれず、再生中・再生後の Drawable がフレーム0へ戻らないため、
             // 「離し再生中に掴んで再び離すと頭から再生されない」不具合が
             // あった（レビュー §6）。
+            // v3.9.22 (subtask 1050): この再生はドラッグ由来（到着には
+            // 属さない）として到着識別子を0に戻す
+            currentReleaseArrivalId = 0L
             playReleaseFromStart()
         } else {
             dragPhase = DragPhase.NONE
@@ -6147,6 +6563,13 @@ class MascotService : Service() {
         slideFinalCorner = targetCorner
         slideTemporary = temporary
         slideImeVariant = useImeEvacVariant
+        // v3.9.22 (subtask 1050): スライドへ到着識別子を引き継ぐ
+        // （IME変種は現在の移動のまとまりの識別子、それ以外は0）。
+        // 行き先が変わる移動が始まったら、旧到着への保留は無効にする。
+        slideArrivalId = if (useImeEvacVariant) imeMoveArrivalId else 0L
+        pendingArrivalRelease?.let {
+            if (it.targetCorner != targetCorner) pendingArrivalRelease = null
+        }
         val targetPoint = cornerPoint(targetCorner)
         // 実移動が無い呼び出し（既に目標の隅にいる復帰・吸着など）では
         // 保留プールの消費も行わない（finishSlideToCorner 側の
@@ -6255,6 +6678,13 @@ class MascotService : Service() {
     private fun finishSlideToCorner() {
         val target = slideFinalCorner
         if (target < 0) return
+        // v3.9.22 (subtask 1050): この到着の識別子を確保する。到着処理
+        // 中は復帰経路（completeReleaseToStatePool）での保留消費を止め、
+        // 消費はこの関数の末尾へ一本化する。
+        val arrivedId = slideArrivalId
+        slideArrivalId = 0L
+        val arrivedImeVariant = slideImeVariant
+        arrivalFinishInProgress = true
         // 到着時には移動を確定する。途中でIMEや画面領域が変わっても、
         // 目標との差を再びアニメーション区間へ追加しない。
         slideFinalCorner = -1
@@ -6319,6 +6749,16 @@ class MascotService : Service() {
         // が先に入って表示が替わっていた場合は、遅延終了は対象不一致で
         // 弾かれて dragPhase が RELEASE のまま残るため、その場合は
         // 下の IME 条件の dragPhase 判定が別途止める。
+        // v3.9.22 (subtask 1050): 遅延終了が受理された場合、それが
+        // 「どの到着のリリース」の終了だったかを、適用前の記録から
+        // 控える（この到着自身のリリースなら再生済み、別の到着の
+        // リリースなら、この到着の要求はまだ満たされていない）。
+        val deferredEndArrivalId =
+            if (df != null && dragPhase == DragPhase.RELEASE) {
+                currentReleaseArrivalId
+            } else {
+                0L
+            }
         val deferredReleaseEnded =
             if (df != null) onAnimFinished(df, dfGen, dfReceivedAtMs) else false
         // v3.9.8: 実移動があった到着でのみ、移動中に保留したプール切替を
@@ -6336,35 +6776,64 @@ class MascotService : Service() {
         // 再生は離しワンショットの経路（playReleaseFromStart）をそのまま
         // 使うため、終了後は onAnimFinished の RELEASE 分岐が終了時点の
         // 状態プールへ復帰させる。
+        var arrivalReleaseRegistered = false
         if (slideMoved) {
             slideMoved = false
             val travelPx = kotlin.math.hypot(
                 (logicalX - slideStartX).toFloat(),
                 (logicalY - slideStartY).toFloat()
             )
-            if (deferredReleaseEnded) {
-                // subtask 931: スライド中にリリースが終わっていた到着では
-                // 再生を重ねない（遅延終了で既に状態プールへ復帰済み）。
-                // 実機での切り分け用にログを残す。
-                Log.d(
-                    "ArrivalRelease",
-                    "skip release on ime arrival: release already ended during slide" +
-                        " target=$target"
-                )
-                refreshAnimState()
-            } else if (slideImeVariant &&
+            // v3.9.22 (subtask 1050): 到着リリースを保留方式へ切り替える。
+            // 対象は従来どおり、IME避難・復帰で実移動が下限以上の到着
+            // だけ。遅延終了で消費されたのが「この到着自身のリリース」
+            // だった場合だけ再生済みとして扱い（subtask 931 の二度
+            // 流し対策は、到着識別子の照合で維持する）、別の到着の
+            // リリースの終了だった場合はこの到着の要求として登録する
+            // （従来は deferredReleaseEnded の一律スキップで無言に
+            // 消えていた。1050 の原因2）。先行リリースがまだ再生中の
+            // 到着でも登録し、復帰時に消費する（原因1）。登録した要求
+            // は、この関数の末尾で条件を満たせば即時再生する。
+            val arrivalEligible = arrivedImeVariant &&
                 travelPx >= dp(RELEASE_MOTION_MIN_TRAVEL_DP) &&
-                dragPhase == DragPhase.NONE && !browserCompletionPlaying &&
-                isOverlayShown && rootView != null
-            ) {
-                Log.d(
-                    "ArrivalRelease",
-                    "play release on ime arrival travel=${travelPx.roundToInt()}px" +
-                        " target=$target"
-                )
-                playReleaseFromStart()
-            } else {
-                refreshAnimState()
+                arrivedId != 0L
+            val satisfiedByDeferredEnd = deferredReleaseEnded &&
+                arrivedId != 0L && deferredEndArrivalId == arrivedId
+            when {
+                satisfiedByDeferredEnd -> {
+                    Log.d(
+                        "ArrivalRelease",
+                        "arrival release already played for this arrival" +
+                            " id=$arrivedId target=$target"
+                    )
+                    if (pendingArrivalRelease?.arrivalId == arrivedId) {
+                        pendingArrivalRelease = null
+                    }
+                    refreshAnimState()
+                }
+                arrivalEligible && arrivedId != lastPlayedArrivalId -> {
+                    pendingArrivalRelease =
+                        ArrivalReleaseRequest(arrivedId, target)
+                    arrivalReleaseRegistered = true
+                    Log.d(
+                        "ArrivalRelease",
+                        "arrival release queued id=$arrivedId target=$target" +
+                            " travel=${travelPx.roundToInt()}px" +
+                            " deferredEnd=$deferredReleaseEnded"
+                    )
+                }
+                else -> {
+                    if (deferredReleaseEnded) {
+                        // subtask 931: スライド中にリリースが終わっていた
+                        // 到着では再生を重ねない（遅延終了で既に状態
+                        // プールへ復帰済み）。実機での切り分け用にログを残す。
+                        Log.d(
+                            "ArrivalRelease",
+                            "skip release on ime arrival: release already ended during slide" +
+                                " target=$target"
+                        )
+                    }
+                    refreshAnimState()
+                }
             }
         }
         // v3.9.20 (subtask 942): 遅延素材・遅延終了を全て消費した時点で、
@@ -6386,6 +6855,67 @@ class MascotService : Service() {
             )
         }
         ensureReleaseNotStuck("finishSlideToCorner")
+        // v3.9.22 (subtask 1050): 到着処理の末尾で保留中の到着リリース
+        // を消費する（遅延終了の適用と ensureReleaseNotStuck の後、
+        // Codex先生の指定どおり）。再生できた場合は、状態プールへの
+        // 切り替えは次のリリースの終了時（復帰処理）へ回る。再生
+        // できなかった場合（先行再生中・完了ホップ中など）は、移動中
+        // に保留したプール切替を従来どおり流しておく。
+        arrivalFinishInProgress = false
+        if (arrivalReleaseRegistered &&
+            !tryConsumePendingArrivalRelease()
+        ) {
+            refreshAnimState()
+        }
+    }
+
+    /**
+     * v3.9.22: 保留中の到着リリースを、条件が揃っていれば再生する
+     * （subtask 1050）。消費条件は到着側・復帰側で共通: 表示中・
+     * 抑制なし・移動や掴み直しなし・先行再生（リリース／完了ホップ）
+     * なし。開始できる場合は保留を先に消してから再生へ進む。到着した
+     * 隅から既に離れている要求は、古い到着のものとして破棄する。
+     * 戻り値は再生を開始したか。
+     */
+    private fun tryConsumePendingArrivalRelease(): Boolean {
+        val req = pendingArrivalRelease ?: return false
+        if (rootView == null || !isOverlayShown || suppressed ||
+            Prefs.isHidden(this)
+        ) return false
+        if (cornerSlideAnimator != null) return false
+        if (dragPhase != DragPhase.NONE) return false
+        if (browserCompletionPlaying) return false
+        // 到着した隅に今もいるか（避難中は表示上の上の隅で照合する）
+        val displayCorner = if (imeEvacuated) {
+            cornerOf(cornerIsLeft(currentCorner()), true)
+        } else {
+            currentCorner()
+        }
+        if (displayCorner != req.targetCorner) {
+            pendingArrivalRelease = null
+            Log.d(
+                "ArrivalRelease",
+                "drop queued arrival release: corner changed" +
+                    " id=${req.arrivalId} target=${req.targetCorner}" +
+                    " current=$displayCorner"
+            )
+            return false
+        }
+        pendingArrivalRelease = null
+        Log.d(
+            "ArrivalRelease",
+            "play queued arrival release id=${req.arrivalId}" +
+                " target=${req.targetCorner}"
+        )
+        playArrivalRelease(req.arrivalId)
+        return true
+    }
+
+    /** v3.9.22: 到着リリースとして再生する（到着識別子を記録してから開始）。 */
+    private fun playArrivalRelease(arrivalId: Long) {
+        lastPlayedArrivalId = arrivalId
+        currentReleaseArrivalId = arrivalId
+        playReleaseFromStart()
     }
 
     /**
@@ -7329,7 +7859,8 @@ class MascotService : Service() {
      * 終了は表示の進行ではない）。
      */
     private fun autoAdvanceBlockedByApproval(): Boolean {
-        if (approvalRequestIds.isEmpty()) return false
+        // v3.9.22: ブラウザ対応必須も承認と同じく自動進行を止める
+        if (!hasUrgentAttention()) return false
         val next = bubbleMessages.getOrNull(bubbleIndex + 1) ?: return false
         return !next.approvalNotice && !next.displayed
     }
@@ -7352,7 +7883,8 @@ class MascotService : Service() {
             // で残らないが、どの要求の通知か照合しないまま飛び
             // 越す穴をここでも塞ぐ。
             val startId = m.approvalStartRequestId
-            if (startId != null && startId !in approvalRequestIds) continue
+            // v3.9.22: ブラウザ対応必須の開始文も飛び越し先に含める
+            if (startId != null && !isUrgentRequestActive(startId)) continue
             return i
         }
         return -1
@@ -7969,6 +8501,11 @@ class MascotService : Service() {
             val intent = packageManager.getLaunchIntentForPackage(pkg)
             if (intent != null) {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                // v3.9.22 (subtask 1051): マスコットから対象アプリを
+                // 開く場合は、起動要求と同時に仮抑制して本文の上から
+                // 退く（前面判定の確定を待たない）。一定時間内に前面が
+                // 確認できなければ安全網が解除する。
+                beginProvisionalSuppression()
                 startActivity(intent)
                 // v3.9.15: チャットを開いたので未読を既読化する（subtask 843）。
                 // 起動に失敗した場合は数えたままにする（上の return／例外時は
@@ -7978,6 +8515,16 @@ class MascotService : Service() {
             }
         } catch (_: Exception) {
         }
+    }
+
+    /** v3.9.22: 対象アプリを開く操作に伴う仮抑制を開始する（subtask 1051）。 */
+    private fun beginProvisionalSuppression() {
+        if (Prefs.isHidden(this)) return
+        suppressOverlay()
+        handler.removeCallbacks(provisionalSuppressTimeout)
+        handler.postDelayed(
+            provisionalSuppressTimeout, PROVISIONAL_SUPPRESS_TIMEOUT_MS
+        )
     }
 
     /**
@@ -8603,6 +9150,9 @@ class MascotService : Service() {
         const val ACTION_BROWSER_REMOVED = "jp.hiromu.myuchan.mascot.BROWSER_REMOVED"
         private const val ACTION_BROWSER_COMPLETED = "jp.hiromu.myuchan.mascot.BROWSER_COMPLETED"
         private const val ACTION_CLEAR_LOCAL_APPROVAL = "jp.hiromu.myuchan.mascot.CLEAR_LOCAL_APPROVAL"
+        // v3.9.22 (subtask 989): 同じタスクの失敗・再開が確認できたため、
+        // そのタスクのブラウザ対応必須を解除するシグナル
+        private const val ACTION_BROWSER_ACTION_RESOLVED = "jp.hiromu.myuchan.mascot.BROWSER_ACTION_RESOLVED"
         const val ACTION_WORKING_ALIVE = "jp.hiromu.myuchan.mascot.WORKING_ALIVE"
         const val ACTION_BROWSER_ALIVE = "jp.hiromu.myuchan.mascot.BROWSER_ALIVE"
         const val ACTION_UPDATE_SIZE = "jp.hiromu.myuchan.mascot.UPDATE_SIZE"
@@ -8618,6 +9168,9 @@ class MascotService : Service() {
         private const val EXTRA_BROWSER_TEXT = "extra_browser_text"
         private const val EXTRA_APPROVAL_ID = "extra_approval_id"
         private const val EXTRA_TASK_KEY = "extra_task_key"
+        // v3.9.22 (subtask 988): 通知の extras から読めたブラウザタスクID
+        // （SpeechListener が対応必須の要求のひもづけに渡す）
+        private const val EXTRA_TASK_ID = "extra_task_id"
         // v3.7.2: 通知の分類結果（KIND_*）を SpeechListener から伝える（§55）
         private const val EXTRA_KIND = "extra_kind"
 
@@ -8649,10 +9202,31 @@ class MascotService : Service() {
          */
         const val KIND_SPECIAL = 4
         const val KIND_BROWSER_COMPLETED = 5
+        /**
+         * v3.9.22 (subtask 988): ブラウザ対応必須の通知（操作の引き継ぎ
+         * 要求等）。汎用のブラウザカード判定より前に置く専用カテゴリ。
+         * 承認待ちと同じ表示（オレンジグロー＋承認プール）で知らせ、
+         * 状態は承認とは別に管理する。自動消去しない・未読に数えない。
+         */
+        const val KIND_BROWSER_ACTION = 6
+        /**
+         * v3.9.22 (subtask 989): ブラウザタスクの失敗・キャンセル・
+         * タイムアウトのカード。吹き出しや状態には出さず、同じタスクの
+         * ブラウザ対応必須の解除信号としてだけ使う。
+         */
+        const val KIND_BROWSER_FAILED = 7
         /** v3.8: 特殊タグの種別（parseSpecialTag の戻り値用。仕様書 §57）。 */
         const val SPECIAL_APPROVAL_START = 10
         const val SPECIAL_APPROVAL_END = 11
         const val SPECIAL_DOWNLOAD = 12
+        /**
+         * v3.9.22 (subtask 988): ブラウザ対応必須の開始・終了タグ。
+         * 形式は「#ブラウザ対応必須 <タスクID> <要求ID> [本文]」と
+         * 「#ブラウザ対応終了 <タスクID> <要求ID> [本文]」（タスクIDは
+         * 省略可で、その場合は要求IDだけになる）。
+         */
+        const val SPECIAL_BROWSER_ACTION_START = 14
+        const val SPECIAL_BROWSER_ACTION_END = 15
         /**
          * v3.9.15: 承認通知バナーの文面による承認待ちの開始（subtask 895）。
          * 承認通知の文面パターン（parseApprovalNotice）を検知したときに
@@ -8750,6 +9324,10 @@ class MascotService : Service() {
         private const val RELEASE_STALE_END_WINDOW_MS = 500L
 
         private const val FG_POLL_INTERVAL_MS = 900L
+        /** v3.9.22 (subtask 1051): 前面判定の初回ポーリングの遡り幅。 */
+        private const val FG_INITIAL_LOOKBACK_MS = 24 * 60 * 60 * 1000L
+        /** v3.9.22 (subtask 1051): 仮抑制の安全網の期限。 */
+        private const val PROVISIONAL_SUPPRESS_TIMEOUT_MS = 4_000L
         private const val IME_POLL_INTERVAL_MS = 250L
 
         /**
@@ -8762,6 +9340,10 @@ class MascotService : Service() {
 
         /** v2.4: 作業中表示の解除タイムアウト（最後の状態更新からこの時間で待機へ戻す）。 */
         private const val STATUS_TIMEOUT_MS = 120_000L
+        /** v3.9.22 (subtask 996): ステータス小窓の短時間表示の上限。
+         *  基本は吹き出しと同じ長さ計算（4秒＋文字数）だが、常駐廃止が
+         *  目的のため上限はこちらで別に絞る。 */
+        private const val BROWSER_PEEK_MAX_MS = 8_000L
 
         /**
          * v2.4.2: ステータス扱いにできる文面の最大文字数。これより長い本文は、
@@ -9251,7 +9833,9 @@ class MascotService : Service() {
         data class SpecialTag(
             val kind: Int,
             val payload: String,
-            val displayText: String
+            val displayText: String,
+            /** v3.9.22: ブラウザ対応必須タグのタスクID（他の種別では null）。 */
+            val taskId: String? = null
         )
 
         /**
@@ -9277,7 +9861,10 @@ class MascotService : Service() {
             val words = listOf(
                 "承認待ち" to SPECIAL_APPROVAL_START,
                 "承認終了" to SPECIAL_APPROVAL_END,
-                "ダウンロード完了" to SPECIAL_DOWNLOAD
+                "ダウンロード完了" to SPECIAL_DOWNLOAD,
+                // v3.9.22 (subtask 988): ブラウザ対応必須の開始・終了
+                "ブラウザ対応必須" to SPECIAL_BROWSER_ACTION_START,
+                "ブラウザ対応終了" to SPECIAL_BROWSER_ACTION_END
             )
             for ((word, kind) in words) {
                 for (form in listOf("#$word", "＃$word", word)) {
@@ -9291,6 +9878,34 @@ class MascotService : Service() {
                     val after = rest.trimStart(' ', '　', '\n')
                     return when (kind) {
                         SPECIAL_DOWNLOAD -> downloadSpecial(after.trim())
+                        SPECIAL_BROWSER_ACTION_START, SPECIAL_BROWSER_ACTION_END -> {
+                            // v3.9.22: 先頭2トークンが「タスクID 要求ID」、
+                            // 残りが表示本文。トークンが1つだけなら要求ID
+                            // のみ（タスクIDなし）として扱う。どちらも
+                            // 無いタグは承認系と同じく無効入力にする。
+                            val tokens = after.split(' ', '　', '\n')
+                                .filter { it.isNotEmpty() }
+                            when {
+                                tokens.isEmpty() -> null
+                                tokens.size == 1 -> SpecialTag(kind, tokens[0], "")
+                                else -> {
+                                    val sep1 = after.indexOfFirst {
+                                        it == ' ' || it == '　' || it == '\n'
+                                    }
+                                    val rest1 = after.substring(sep1 + 1)
+                                        .trimStart(' ', '　', '\n')
+                                    val sep2 = rest1.indexOfFirst {
+                                        it == ' ' || it == '　' || it == '\n'
+                                    }
+                                    val display = if (sep2 < 0) {
+                                        ""
+                                    } else {
+                                        rest1.substring(sep2 + 1).trim()
+                                    }
+                                    SpecialTag(kind, tokens[1], display, tokens[0])
+                                }
+                            }
+                        }
                         else -> {
                             // 先頭トークンが要求ID、残りが表示本文。
                             // 要求IDのない承認タグは無効入力として
@@ -9371,6 +9986,42 @@ class MascotService : Service() {
             return SpecialTag(
                 SPECIAL_APPROVAL_NOTICE, APPROVAL_NOTICE_REQUEST_ID, trimmed
             )
+        }
+
+        /**
+         * v3.9.22: ブラウザ対応必須の補助検知（subtask 988、Codex先生の
+         * 設計）。本命は明示タグ（#ブラウザ対応必須）で、こちらは送信元
+         * を変えられない場合の補助。実機で確認された引き継ぎ要求の
+         * 文型（「操作を引き継ぎ」と「エージェントに戻してください」の
+         * 両方を含む）だけを対象にし、単語の部分一致だけで持続する色を
+         * 立てない。会話文の引用まで拾わないよう、承認通知の補助検知と
+         * 同じく文面全体が短い通知文（120字以内）の場合だけに限る。
+         */
+        fun isBrowserActionRequired(title: String, body: String): Boolean {
+            val text = (if (body.isNotBlank()) body else title).trim()
+            if (text.isEmpty() ||
+                text.length > BROWSER_ACTION_TEXT_MAX_CHARS
+            ) return false
+            return BROWSER_ACTION_PHRASES.all { text.contains(it) }
+        }
+
+        /** v3.9.22: 引き継ぎ要求の文型をなす中核句（両方の一致が必須）。 */
+        private val BROWSER_ACTION_PHRASES =
+            listOf("操作を引き継ぎ", "エージェントに戻してください")
+
+        private const val BROWSER_ACTION_TEXT_MAX_CHARS = 120
+
+        /**
+         * v3.9.22: ブラウザタスクの失敗・キャンセル・タイムアウトの
+         * 検知（subtask 989）。成功判定（isBrowserSuccess）と同じく
+         * タイトル・本文の先頭行だけを、既存の失敗ヘッダ文型で照合する。
+         * 用途は同じタスクのブラウザ対応必須の解除だけで、表示には使わない。
+         */
+        fun isBrowserFailure(title: String, body: String): Boolean {
+            fun statusLine(text: String): String = text.trim().lineSequence().first()
+                .trim().trimEnd('.', '。', '!', '！')
+            return BROWSER_FAILURE_HEADER.matches(statusLine(title)) ||
+                BROWSER_FAILURE_HEADER.matches(statusLine(body))
         }
 
         /**
@@ -9629,7 +10280,16 @@ class MascotService : Service() {
         fun classifyNotification(title: String, body: String): Int {
             // 文頭タグとダウンロード通知はサービス側と同じ入口で判定する。
             if (parseNotificationSpecial(title, body) != null) return KIND_SPECIAL
+            // v3.9.22 (subtask 988): ブラウザ対応必須は汎用のブラウザ
+            // カード判定より前に置く専用カテゴリ（タイトルに Browser が
+            // あるだけでも通る isBrowserNotification へ先に渡すと、青の
+            // 作業中として拾ってしまうため）。
+            if (isBrowserActionRequired(title, body)) return KIND_BROWSER_ACTION
             if (isBrowserSuccess(title, body)) return KIND_BROWSER_COMPLETED
+            // v3.9.22 (subtask 989): 失敗・キャンセル・タイムアウトは
+            // ブラウザカード（作業中）として拾わず、対応必須の解除
+            // 信号専用の分類にする
+            if (isBrowserFailure(title, body)) return KIND_BROWSER_FAILED
             if (isBrowserNotification(title, body)) return KIND_BROWSER
             if (isStatusNotification(title, body)) return KIND_WORKING
             if (looksLikeTaskCard(title, body)) return KIND_UNKNOWN_TASK
@@ -9640,6 +10300,8 @@ class MascotService : Service() {
         fun kindName(kind: Int): String = when (kind) {
             KIND_BROWSER -> "browser"
             KIND_BROWSER_COMPLETED -> "browser_completed"
+            KIND_BROWSER_ACTION -> "browser_action"
+            KIND_BROWSER_FAILED -> "browser_failed"
             KIND_WORKING -> "working"
             KIND_UNKNOWN_TASK -> "unknown_task"
             KIND_SPECIAL -> "special"
@@ -9662,6 +10324,11 @@ class MascotService : Service() {
 
         @Volatile
         var pendingApprovalIds: List<String> = emptyList()
+            private set
+
+        /** v3.9.22: 設定画面の解除一覧用（ブラウザ対応必須の要求ID）。 */
+        @Volatile
+        var pendingBrowserActionIds: List<String> = emptyList()
             private set
 
         fun clearLocalApproval(context: Context, id: String) {
@@ -9826,13 +10493,19 @@ class MascotService : Service() {
          * その結果を extra で伝える（仕様書 §55）。サービス側は
          * UNKNOWN_TASK を状態・吹き出しのどちらにも触れずに捨てる。
          */
-        fun showSpeech(context: Context, title: String, body: String, kind: Int) {
+        fun showSpeech(
+            context: Context, title: String, body: String, kind: Int,
+            taskId: String? = null
+        ) {
             if (!Prefs.isResidentEnabled(context)) return
             val intent = Intent(context, MascotService::class.java).apply {
                 action = ACTION_SHOW_SPEECH
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_BODY, body)
                 putExtra(EXTRA_KIND, kind)
+                // v3.9.22 (subtask 988): ブラウザ対応必須の要求をタスクへ
+                // ひもづけるため、通知から読めたタスクIDも渡す
+                if (taskId != null) putExtra(EXTRA_TASK_ID, taskId)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -9889,6 +10562,24 @@ class MascotService : Service() {
 
         /** null は残存状況が未確定、空文字は実行中カードが残っていないことを表す。
          *  v3.9.6: taskKey は既読化（subtask 666）の照合キー。 */
+        /**
+         * v3.9.22 (subtask 989): 同じタスクの失敗・再開が確認できたため、
+         * そのタスクのブラウザ対応必須を解除する（完了演出は出さない）。
+         * taskKey は完了通知と同じ形式（"task:<pkg>:<タスクID>"）。
+         */
+        fun notifyBrowserActionResolved(context: Context, taskKey: String) {
+            if (!isRunning) return
+            val intent = Intent(context, MascotService::class.java).apply {
+                action = ACTION_BROWSER_ACTION_RESOLVED
+                putExtra(EXTRA_TASK_KEY, taskKey)
+            }
+            try {
+                context.startService(intent)
+            } catch (e: RuntimeException) {
+                Log.w("MascotService", "Unable to deliver browser action resolution", e)
+            }
+        }
+
         fun notifyBrowserCompleted(
             context: Context, remainingBrowserText: String?, taskKey: String? = null
         ) {
