@@ -2095,7 +2095,11 @@ class MascotService : Service() {
         }
         val wave = 0.5 - 0.5 * kotlin.math.cos(phase * 2.0 * Math.PI)
         val alpha = when (effectKind) {
-            EFFECT_APPROVAL -> (95 + 55 * wave).toInt()
+            // v3.9.22 追補（本人の追加指示「他の色ももうやっちゃって」）:
+            // subtask 987 で未読の紫だけ先に上げた視認性の水準（alpha
+            // 110〜160 帯＋半径 6dp）へ、残りの全種別も揃える。色その
+            // ものは紫以外変えない。
+            EFFECT_APPROVAL -> (110 + 50 * wave).toInt()
             // subtask 953: 未読（紫）も承認と同じ濃さの帯へ引き上げる。
             // 紫 CE93D8 は全種で最も淡く彩度が低く、
             // 従来の 65〜95 帯では RenderEffect 側の減衰（ぼかした
@@ -2107,12 +2111,17 @@ class MascotService : Service() {
             // v3.9.22 (subtask 987): 色を濃くした上で alpha 帯も
             // 110〜160 へ引き上げる（半径は 6dp のまま）。
             EFFECT_UNREAD -> (110 + 50 * wave).toInt()
-            EFFECT_BROWSER_COMPLETED -> (140 * phase).toInt()
-            else -> (65 + 30 * wave).toInt()
+            // v3.9.22 追補: 完了演出の立ち上がる性格は保ちつつ、帯を
+            // 110〜160 へ移す（旧: 140 * phase で 0〜140）。開始時点が
+            // 110 で暗くなりすぎず、最大値は 160 まで届く。
+            EFFECT_BROWSER_COMPLETED -> (110 + 50 * phase).toInt()
+            // v3.9.22 追補: ブラウザ（青）・作業中（赤）・対応待ち
+            // （黄）も未読と同じ 110〜160 帯へ（旧: 65〜95 帯）。
+            else -> (110 + 50 * wave).toInt()
         }
-        val radiusDp = if (effectKind == EFFECT_APPROVAL || effectKind == EFFECT_BROWSER_COMPLETED ||
-            effectKind == EFFECT_UNREAD
-        ) 6 else 5
+        // v3.9.22 追補: 半径も全種別 6dp へ統一（旧: 承認・完了・
+        // 未読だけ 6dp、他は 5dp）。
+        val radiusDp = 6
         view.setGlow(color, dp(radiusDp).toFloat(), alpha)
     }
 
