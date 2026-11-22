@@ -51,9 +51,13 @@ updateImeWindowRect()
 // するため（対象アプリを開いたまま常駐サービスだけが再起動した
 // 場合に、次の窓イベントまで表示が残る経路の封鎖）。読むのは
 // パッケージ名だけ。
+// v3.9.22 再レビュー修正（subtask 1079、P1・1051）: フォーカス中の
+// アプリ窓（TYPE_APPLICATION）を確認して渡す。IME やシステム窓の
+// パッケージは「最後の有効な判定」を上書きしない（下の
+// isForegroundCandidate 参照）。
 try {
-val fgPkg = rootInActiveWindow?.packageName?.toString()
-if (fgPkg != null && fgPkg != packageName && fgPkg != "com.android.systemui") {
+val fgPkg = focusedApplicationPackage()
+if (fgPkg != null) {
 ForegroundPackageRepository.update(fgPkg)
 }
 } catch (_: Exception) {
@@ -63,16 +67,96 @@ ForegroundPackageRepository.update(fgPkg)
 scheduleScan()
 }
 
+/**
+* v3.9.22 再レビュー修正（subtask 1079、P1・1051）: 前面判定へ渡して
+* よいパッケージか。自アプリ・システム窓・IME（キーボード）は前面の
+* 変化ではないため、最後の有効な判定を上書きしない。従来は窓イベント
+* のパッケージ名をそのまま保存し、IME の除外は MascotService 側だけ
+* だったため、対象アプリの前面中に IME のパッケージが保存された後、
+* 常駐サービスだけが再起動すると、起動時はそのスナップショットが
+* 棄却され、使用状況アクセスが無ければ次の窓イベントを待たずに
+* 表示してしまう経路が残っていた。
+*/
+private fun isForegroundCandidate(pkg: String): Boolean {
+if (pkg == packageName) return false
+if (pkg == "com.android.systemui" || pkg == "android") return false
+if (imePackageNames().contains(pkg)) return false
+return true
+}
+
+/** 現在の入力メソッド（キーボード）のパッケージ名の集合。 */
+private fun imePackageNames(): Set<String> {
+val result = HashSet<String>()
+try {
+val imm = getSystemService(
+android.view.inputmethod.InputMethodManager::class.java
+)
+imm?.inputMethodList?.forEach { info ->
+info.packageName?.let { result.add(it) }
+}
+val flat = android.provider.Settings.Secure.getString(
+contentResolver,
+android.provider.Settings.Secure.DEFAULT_INPUT_METHOD
+)
+if (flat != null) {
+android.content.ComponentName.unflattenFromString(flat)
+?.packageName?.let { result.add(it) }
+}
+} catch (_: Exception) {
+// 取得できない環境では IME 判定なし（従来どおりの候補扱い）
+}
+return result
+}
+
+/**
+* v3.9.22 再レビュー修正: フォーカス中のアプリ窓のパッケージ名。
+* windows API で TYPE_APPLICATION かつフォーカス中の窓を探し、
+* そのルートのパッケージを返す。見つからなければ
+* rootInActiveWindow へフォールバックする。どちらも IME・システム
+* 窓は候補から外す。読むのはパッケージ名だけ。
+*/
+private fun focusedApplicationPackage(): String? {
+try {
+val wins = windows
+if (wins != null) {
+for (w in wins) {
+try {
+if (w.type ==
+android.view.accessibility.AccessibilityWindowInfo
+.TYPE_APPLICATION && w.isFocused
+) {
+val pkg = w.root?.packageName?.toString()
+if (pkg != null && isForegroundCandidate(pkg)) {
+return pkg
+}
+}
+} catch (_: Exception) {
+// 個別ウィンドウの取得失敗は無視して続ける
+}
+}
+}
+} catch (_: Exception) {
+// windows API が使えない環境ではフォールバックへ
+}
+val pkg = try {
+rootInActiveWindow?.packageName?.toString()
+} catch (_: Exception) {
+null
+}
+return pkg?.takeIf { isForegroundCandidate(it) }
+}
+
 override fun onAccessibilityEvent(event: AccessibilityEvent?) {
 if (event == null) return
 // v3.9.22 (subtask 1051): 窓の切り替えでフォーカス窓のパッケージ名を
 // 前面判定の即時経路へ渡す。読むのはパッケージ名だけで、本文・画面
-// 内容は読まない。自アプリと通知シェード（前面の変化ではない）は
-// 対象外にし、キーボード等の重なりでは直前のアプリを維持させる
-// （IMEパッケージの除外は MascotService 側で行う）。
+// 内容は読まない。
+// v3.9.22 再レビュー修正（subtask 1079、P1・1051）: IME やシステム
+// 窓のパッケージでは最後の有効な判定を上書きしない（保存側でも
+// 除外する。isForegroundCandidate 参照）。
 if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
 val pkg = event.packageName?.toString()
-if (pkg != null && pkg != packageName && pkg != "com.android.systemui") {
+if (pkg != null && isForegroundCandidate(pkg)) {
 ForegroundPackageRepository.update(pkg)
 }
 }

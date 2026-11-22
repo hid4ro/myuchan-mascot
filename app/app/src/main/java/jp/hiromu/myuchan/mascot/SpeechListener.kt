@@ -679,10 +679,20 @@ class SpeechListener : NotificationListenerService() {
      * 登録し直し（演出なし）、終了タグの通知が残っていれば解除として
      * 照合する。どちらも残っていない場合は何もしない（不在だけでは
      * 解決扱いにしない）。
+     * v3.9.22 再レビュー修正（subtask 1079、P2・988）:
+     * - 明示タグの開始（#ブラウザ対応必須）も復元対象にする（従来は
+     *   文型検知分と終了タグしか読んでいなかった）。
+     * - 通知は投稿時刻の昇順に処理し、開始と解決を同じ時系列で照合
+     *   する（走査順に再登録すると、対応する終了が先に処理された後で
+     *   古い開始が要求を復活させていた）。
+     * - 完了・失敗・再開の通知が残っていれば、投稿時と同じ解除信号を
+     *   送る。あわせてサービス側は解決済みの墓標と開始通知の投稿
+     *   時刻を照合するため、手動解除で解決済みの要求も復活しない。
      */
     private fun restoreBrowserActionRequests(actives: Array<StatusBarNotification>) {
         val target = Prefs.targetPackage(this) ?: return
-        for (sbn in actives) {
+        val ordered = actives.sortedBy { it.postTime }
+        for (sbn in ordered) {
             if (sbn.packageName != target) continue
             if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) continue
             val extras = sbn.notification?.extras ?: continue
@@ -698,14 +708,46 @@ class SpeechListener : NotificationListenerService() {
                     } else {
                         "text:${text.hashCode()}"
                     }
-                    MascotService.notifyBrowserActionRestored(this, requestId, taskId)
+                    MascotService.notifyBrowserActionRestored(
+                        this, requestId, taskId, sbn.postTime
+                    )
                 }
                 MascotService.KIND_SPECIAL -> {
-                    val end = MascotService.parseBrowserActionEnd(title, body)
-                    if (end != null) {
-                        MascotService.notifyBrowserActionEndTag(
-                            this, end.payload, end.taskId
+                    val start = MascotService.parseBrowserActionStart(title, body)
+                    if (start != null) {
+                        MascotService.notifyBrowserActionRestored(
+                            this, start.payload, start.taskId, sbn.postTime
                         )
+                    } else {
+                        val end = MascotService.parseBrowserActionEnd(title, body)
+                        if (end != null) {
+                            MascotService.notifyBrowserActionEndTag(
+                                this, end.payload, end.taskId
+                            )
+                        }
+                    }
+                }
+                MascotService.KIND_BROWSER_COMPLETED,
+                MascotService.KIND_BROWSER_FAILED -> {
+                    // 完了・失敗が残っていれば同じタスクの要求を解除する
+                    // （投稿時の deliverBrowserCompletion／Failure と同じ
+                    // 解除信号。時系列順のため、開始より後の解決だけが
+                    // 開始の後で適用される）
+                    browserTaskId(sbn)?.let {
+                        MascotService.notifyBrowserActionResolved(
+                            this, "task:${sbn.packageName}:$it"
+                        )
+                    }
+                }
+                MascotService.KIND_BROWSER -> {
+                    // 再開済みの通知が残っていれば解除信号にする
+                    // （投稿時と同じ明示的な再開信号だけを対象にする）
+                    if (MascotService.isBrowserResumeSignal(title, body)) {
+                        browserTaskId(sbn)?.let {
+                            MascotService.notifyBrowserActionResolved(
+                                this, "task:${sbn.packageName}:$it"
+                            )
+                        }
                     }
                 }
             }
