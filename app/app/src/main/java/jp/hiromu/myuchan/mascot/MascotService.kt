@@ -988,7 +988,8 @@ class MascotService : Service() {
          * v3.9.22 再々レビュー修正（subtask 1084、P1・988/989）: 開始
          * 通知の投稿時刻（壁時計ミリ秒）。復元時の解除は、この時刻
          * より後に投稿された解除通知だけが効く（解除より後に始まった
-         * 要求を消さない）。ライブ登録では登録時刻で埋める。0 は不明
+         * 要求を消さない）。ライブ登録でも開始通知の投稿時刻で埋める
+         * （subtask 1092 でライブ経路にも投稿時刻を通した）。0 は不明
          * （その場合は時刻ガードを掛けない）。
          */
         val startedAtMs: Long = 0L
@@ -1104,9 +1105,19 @@ class MascotService : Service() {
     ): Boolean {
         if (requestId.isBlank()) return false
         // v3.9.22 再々レビュー修正（subtask 1084、P1・988/989）: 開始
-        // 時刻は判明している中で最も古いものを保持する（ライブ登録は
-        // 登録時刻、復元は開始通知の投稿時刻）。再通知で新しい時刻に
-        // 上書きすると、古い解除通知との時系列照合が崩れるため。
+        // 時刻は判明している中で最も古いものを保持する。再通知で新しい
+        // 時刻に上書きすると、古い解除通知との時系列照合が崩れるため。
+        // v3.9.22 レビュー4回目修正（subtask 1092、P1・988/989）:
+        // 登録済みの開始時刻は巻き戻さない。ライブ経路にも開始通知の
+        // 投稿時刻を通したため、登録時刻とのずれを古い投稿時刻で補正
+        // する必要は無くなった（同じ開始通知の再登録は同じ投稿時刻で
+        // 届く）。再接続の走査で古い開始通知が後から届いた場合は、
+        // それは既に過ぎた回の開始であり、現在の回の開始時刻を古い値
+        // へ戻すと、その間に投稿された古い解除通知まで新しい要求に
+        // 効いてしまう（開始300登録済み＋古い開始100・古い完了200の
+        // 再接続で要求が消えた実例）。開始時刻が不明（0）の場合だけ、
+        // 今回判明した値で埋める。再接続時は、開始と解除を投稿時刻の
+        // 時系列で突き合わせた結果が現在の状態に反映される。
         val effectiveStartMs =
             if (startedAtMs > 0L) startedAtMs else System.currentTimeMillis()
         val match = browserActionRequests.entries.firstOrNull {
@@ -1117,8 +1128,6 @@ class MascotService : Service() {
         if (match != null) {
             val knownTaskId = taskId ?: match.value.taskId
             val knownStartMs = when {
-                match.value.startedAtMs > 0L && startedAtMs > 0L ->
-                    minOf(match.value.startedAtMs, startedAtMs)
                 match.value.startedAtMs > 0L -> match.value.startedAtMs
                 else -> effectiveStartMs
             }
@@ -1600,7 +1609,14 @@ class MascotService : Service() {
                 }
                 handleSpeech(
                     title, body, kind,
-                    intent.getStringExtra(EXTRA_TASK_ID)
+                    intent.getStringExtra(EXTRA_TASK_ID),
+                    // v3.9.22 レビュー4回目修正（subtask 1092、P1・988）:
+                    // ライブ経路でも開始通知の投稿時刻を渡す。登録時の
+                    // 開始時刻が常に通知の投稿時刻になり、再接続の走査
+                    // と同じ時系列で照合できる（登録時刻で埋めると、
+                    // 復元時に古い投稿時刻で補正する経路が残り、開始
+                    // 時刻の巻き戻しが起きていた）。
+                    intent.getLongExtra(EXTRA_POST_TIME, 0L)
                 )
             }
             ACTION_NOTIFICATION_REMOVED -> {
@@ -1635,12 +1651,22 @@ class MascotService : Service() {
                 // 要対応が残る間は色が優先され、ホップは出ない）。
                 // v3.9.22 レビュー修正（subtask 1076）: 一括解除で未表示の
                 // 開始文を取り下げたら、表示中の吹き出しを一度だけ同期する。
+                // v3.9.22 レビュー4回目修正（subtask 1092、P2・989）:
+                // 解除の照合には完了通知の投稿時刻を使う。処理時刻（現在
+                // 時刻）で照合すると、完了通知の投稿後に始まった新しい
+                // 要求まで、サービス側の処理が遅れた分だけ巻き込んで
+                // 解除し得た。投稿時刻が無い経路（旧呼び出し）は従来
+                // どおり現在時刻で照合する。
                 val completedTaskKey = intent.getStringExtra(EXTRA_TASK_KEY)
                 val completedTaskId = completedTaskKey
                     ?.takeIf { it.startsWith("task:") }
                     ?.substringAfterLast(':')
+                val completedAtMs = intent.getLongExtra(EXTRA_POST_TIME, 0L)
+                    .takeIf { it > 0L } ?: System.currentTimeMillis()
                 if (completedTaskId != null &&
-                    resolveBrowserActionRequestsForTask(completedTaskId) &&
+                    resolveBrowserActionRequestsForTask(
+                        completedTaskId, completedAtMs
+                    ) &&
                     isOverlayShown
                 ) {
                     syncBubbleView()
@@ -1667,10 +1693,10 @@ class MascotService : Service() {
                 // v3.9.22 レビュー修正（subtask 1076）: 一括解除で未表示の
                 // 開始文を取り下げたら、表示中の吹き出しを一度だけ同期する。
                 // v3.9.22 再々レビュー修正（subtask 1084、P1・988/989）:
-                // 復元経路では解決通知の投稿時刻が渡ってくる。その時刻
-                // より後に始まった要求は解除しない（古い完了通知が
-                // 新しい要求を消さない）。ライブ経路は時刻なし＝現在
-                // 時刻で従来どおり解除する。
+                // 解決通知の投稿時刻が渡ってくる。その時刻より後に
+                // 始まった要求は解除しない（古い完了通知が新しい要求を
+                // 消さない）。subtask 1092 でライブ経路でも投稿時刻を
+                // 渡すようにした。時刻なしの経路だけ現在時刻で解除する。
                 val resolvedTaskId = intent.getStringExtra(EXTRA_TASK_KEY)
                     ?.takeIf { it.startsWith("task:") }
                     ?.substringAfterLast(':')
@@ -1913,7 +1939,8 @@ class MascotService : Service() {
      *   Completed／Failed のカードが来ても作業中状態を ON にはしない。
      */
     private fun handleSpeech(
-        title: String, body: String, kind: Int, taskId: String? = null
+        title: String, body: String, kind: Int, taskId: String? = null,
+        notificationPostTimeMs: Long = 0L
     ) {
         if (kind == KIND_UNKNOWN_TASK || kind == KIND_BROWSER_COMPLETED) return
         // v3.9.22 (subtask 989): 失敗カードは表示・状態に触れない
@@ -1922,7 +1949,7 @@ class MascotService : Service() {
         // v3.9.22 (subtask 988): ブラウザ対応必須の文型検知は専用処理
         // （通常メッセージ経路の承認一括解除や状態解除に巻き込まない）
         if (kind == KIND_BROWSER_ACTION) {
-            handleBrowserActionNotice(title, body, taskId)
+            handleBrowserActionNotice(title, body, taskId, notificationPostTimeMs)
             return
         }
         val isBrowser = kind == KIND_BROWSER
@@ -2016,7 +2043,11 @@ class MascotService : Service() {
                         // v3.9.22 (subtask 988): ブラウザ対応必須の開始。
                         // 登録は承認とは別の集合へ。表示は承認開始と同じ
                         // （割り込み吹き出し＋要求IDのひもづけ）。
-                        val isNew = registerBrowserActionRequest(sp.payload, sp.taskId)
+                        // v3.9.22 レビュー4回目修正（subtask 1092、P1）:
+                        // 開始通知の投稿時刻を開始時刻として登録する。
+                        val isNew = registerBrowserActionRequest(
+                            sp.payload, sp.taskId, notificationPostTimeMs
+                        )
                         previewOverride = sp.displayText.ifBlank {
                             "ブラウザ操作の対応が必要です"
                         }
@@ -2181,13 +2212,20 @@ class MascotService : Service() {
      * 承認待ちと違い、通常メッセージ扱いの副作用（承認の一括解除・
      * 作業中／ブラウザ状態の解除・未読カウント）は一切起こさない。
      */
-    private fun handleBrowserActionNotice(title: String, body: String, taskId: String?) {
+    private fun handleBrowserActionNotice(
+        title: String, body: String, taskId: String?,
+        notificationPostTimeMs: Long = 0L
+    ) {
         val text = if (body.isNotBlank()) body else title
         val requestId = when {
             taskId != null -> "task:$taskId"
             else -> "text:${text.hashCode()}"
         }
-        val isNew = registerBrowserActionRequest(requestId, taskId)
+        // v3.9.22 レビュー4回目修正（subtask 1092、P1）: 開始通知の
+        // 投稿時刻を開始時刻として登録する（タグ経路と同じ扱い）。
+        val isNew = registerBrowserActionRequest(
+            requestId, taskId, notificationPostTimeMs
+        )
         when {
             Prefs.isHidden(this) -> {
                 // 退避中は呼び戻し通知に内容だけ反映する（未読には数えない）
@@ -10568,9 +10606,10 @@ class MascotService : Service() {
          * は例文です。」のような会話文・例文の混入（文末に説明が続く
          * 形）を通してしまった。前置き・つなぎ・文末を予算で通す方式
          * はやめ、確認済みの定型文全体への一致に寄せる。許す前置きは
-         * 「ブラウザの」と「引き継ぎのために」の2通りだけ（実例で
-         * 確認済みの形）で、定型の前後に余分な文が付いたものは一致
-         * しない。
+         * 実例で確認済みの形だけ（「ブラウザの」「引き継ぎのために」、
+         * subtask 1092 で最初の実例の前置き「このウェブサイトの管理を
+         * 完了するために」を追加）で、定型の前後に余分な文が付いた
+         * ものは一致しない。
          */
         fun isBrowserActionRequired(title: String, body: String): Boolean {
             val text = (if (body.isNotBlank()) body else title).trim()
@@ -10591,10 +10630,16 @@ class MascotService : Service() {
         /**
          * v3.9.22 再々レビュー修正（subtask 1084、P1・988）: 引き継ぎ
          * 要求の確認済み定型文（句読点・空白を取り除いた形で照合）。
-         * 前置きは実例で確認済みの2通りだけを許す。
+         * 前置きは実例で確認済みのものだけを許す。
+         * v3.9.22 レビュー4回目修正（subtask 1092、P1・988）: 最初に
+         * 報告された実例「このウェブサイトの管理を完了するために、
+         * 操作を引き継ぎ、エージェントに戻してください。」の前置きが
+         * 定型に含まれておらず、実例そのものが normal に落ちる回帰に
+         * なっていた。この実例の全文が一致するよう、前置きの選択肢へ
+         * 「このウェブサイトの管理を完了するために」を追加する。
          */
         private val BROWSER_ACTION_TEMPLATE = Regex(
-            """(?:ブラウザの|引き継ぎのために)?""" +
+            """(?:ブラウザの|引き継ぎのために|このウェブサイトの管理を完了するために)?""" +
                 """操作を引き継ぎエージェントに戻してください"""
         )
 
@@ -10785,11 +10830,17 @@ class MascotService : Service() {
          * （否定文）が再開信号になっていた。再開は肯定の完了形を
          * 行全体で照合する（文末の句読点だけは落とす）。対象は
          * 先頭行のみ。
+         * v3.9.22 レビュー4回目修正（subtask 1092、P1・989）:
+         * 疑問符付きの行は照合前に除外する。タイトル Browser・本文
+         * 「Resumed?」が、末尾の「?」を取り除く処理で肯定文に化けて
+         * 再開信号になっていた（疑問・確認の文は再開の事実では
+         * ない）。疑問符が行のどこかにある時点で信号にしない。
          */
         fun isBrowserResumeSignal(title: String, body: String): Boolean {
-            val text = (if (body.isNotBlank()) body else title)
+            val line = (if (body.isNotBlank()) body else title)
                 .trim().lineSequence().first().trim()
-                .trimEnd('.', '。', '!', '！', '…', '？', '?')
+            if (line.contains('？') || line.contains('?')) return false
+            val text = line.trimEnd('.', '。', '!', '！', '…')
             if (text.isEmpty() || text.length > STATUS_TEXT_MAX_CHARS) {
                 return false
             }
@@ -11266,7 +11317,7 @@ class MascotService : Service() {
          */
         fun showSpeech(
             context: Context, title: String, body: String, kind: Int,
-            taskId: String? = null
+            taskId: String? = null, postTimeMs: Long = 0L
         ) {
             if (!Prefs.isResidentEnabled(context)) return
             val intent = Intent(context, MascotService::class.java).apply {
@@ -11277,6 +11328,10 @@ class MascotService : Service() {
                 // v3.9.22 (subtask 988): ブラウザ対応必須の要求をタスクへ
                 // ひもづけるため、通知から読めたタスクIDも渡す
                 if (taskId != null) putExtra(EXTRA_TASK_ID, taskId)
+                // v3.9.22 レビュー4回目修正（subtask 1092、P1・988）:
+                // 元通知の投稿時刻も渡す。ライブ登録でも開始時刻が
+                // 投稿時刻になり、再接続の走査と同じ時系列で照合できる
+                if (postTimeMs > 0L) putExtra(EXTRA_POST_TIME, postTimeMs)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -11338,9 +11393,11 @@ class MascotService : Service() {
          * そのタスクのブラウザ対応必須を解除する（完了演出は出さない）。
          * taskKey は完了通知と同じ形式（"task:<pkg>:<タスクID>"）。
          * v3.9.22 再々レビュー修正（subtask 1084、P1・988/989）:
-         * postTimeMs は解決通知の投稿時刻（復元経路のみ）。渡された
-         * 場合、サービス側ではその時刻より後に始まった要求を解除
-         * しない。ライブ経路は省略（＝現在時刻で従来どおり解除）。
+         * postTimeMs は解決通知の投稿時刻。渡された場合、サービス側
+         * ではその時刻より後に始まった要求を解除しない。
+         * v3.9.22 レビュー4回目修正（subtask 1092、P1/P2・989）:
+         * ライブ経路（失敗・再開・完了の重複時）でも投稿時刻を渡す
+         * ようにした。省略時は現在時刻で従来どおり解除する。
          */
         fun notifyBrowserActionResolved(
             context: Context, taskKey: String, postTimeMs: Long = 0L
@@ -11358,14 +11415,22 @@ class MascotService : Service() {
             }
         }
 
+        /**
+         * v3.9.22 レビュー4回目修正（subtask 1092、P2・989）:
+         * postTimeMs は完了通知の投稿時刻。サービス側の要求解除は
+         * この時刻で照合する（投稿後に始まった要求を巻き込まない）。
+         * 省略時は従来どおり処理時刻で照合する。
+         */
         fun notifyBrowserCompleted(
-            context: Context, remainingBrowserText: String?, taskKey: String? = null
+            context: Context, remainingBrowserText: String?, taskKey: String? = null,
+            postTimeMs: Long = 0L
         ) {
             if (!isRunning) return
             val intent = Intent(context, MascotService::class.java).apply {
                 action = ACTION_BROWSER_COMPLETED
                 if (remainingBrowserText != null) putExtra(EXTRA_BROWSER_TEXT, remainingBrowserText)
                 if (taskKey != null) putExtra(EXTRA_TASK_KEY, taskKey)
+                if (postTimeMs > 0L) putExtra(EXTRA_POST_TIME, postTimeMs)
             }
             try {
                 context.startService(intent)

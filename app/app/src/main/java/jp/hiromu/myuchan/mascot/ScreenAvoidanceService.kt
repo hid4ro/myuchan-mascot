@@ -76,6 +76,10 @@ scheduleScan()
 * 常駐サービスだけが再起動すると、起動時はそのスナップショットが
 * 棄却され、使用状況アクセスが無ければ次の窓イベントを待たずに
 * 表示してしまう経路が残っていた。
+* v3.9.22 レビュー4回目修正（subtask 1092、P2・1051）: 例外として、
+* focusedApplicationPackage で TYPE_APPLICATION と確認できた自
+* アプリの設定画面は、この候補判定を通さず「別アプリ」として扱う
+* （focusedApplicationPackage 側のコメント参照）。
 */
 private fun isForegroundCandidate(pkg: String): Boolean {
 if (pkg == packageName) return false
@@ -114,6 +118,15 @@ return result
 * そのルートのパッケージを返す。見つからなければ
 * rootInActiveWindow へフォールバックする。どちらも IME・システム
 * 窓は候補から外す。読むのはパッケージ名だけ。
+* v3.9.22 レビュー4回目修正（subtask 1092、P2・1051）:
+* TYPE_APPLICATION と確認できた自アプリの設定画面（MainActivity）は
+* 「別アプリ」として扱い、自パッケージをそのまま返す。従来は自
+* パッケージを一律に候補から外していたため、対象アプリから常駐
+* 通知をタップして設定画面へ直接移ると、フォーカスの移動が伝わらず
+* 最後の対象アプリ判定が残り、非表示が解けなかった。自パッケージを
+* 渡せば MascotService 側の verdictFor が対象アプリ以外（OTHER）と
+* 判定し、抑制が解ける。フォールバック側（窓の種別を確認できない
+* 経路）では従来どおり自パッケージを返さない。
 */
 private fun focusedApplicationPackage(): String? {
 try {
@@ -126,8 +139,11 @@ android.view.accessibility.AccessibilityWindowInfo
 .TYPE_APPLICATION && w.isFocused
 ) {
 val pkg = w.root?.packageName?.toString()
-if (pkg != null && isForegroundCandidate(pkg)) {
+if (pkg != null) {
+if (pkg == packageName) return pkg
+if (isForegroundCandidate(pkg)) {
 return pkg
+}
 }
 }
 } catch (_: Exception) {

@@ -146,6 +146,11 @@ class SpeechListener : NotificationListenerService() {
         // 状態に触らず、定期存在確認だけ予約して後の確認に委ねる。
         val actives = fetchActiveNotifications()
         if (actives == null) {
+            // v3.9.22 レビュー4回目修正（subtask 1092、P2・988）:
+            // 対応必須の復元も未完了として保持する。従来は取得失敗で
+            // 復元自体が抜け落ち、取得が回復しても（定期存在確認は
+            // 対応必須を復元しないため）要求が戻らなかった。
+            browserActionRestorePending = true
             scheduleAliveRecheck()
             return
         }
@@ -167,6 +172,9 @@ class SpeechListener : NotificationListenerService() {
         // 残っていないことだけでは解決扱いにしない（状態カードの
         // 復元とは別に、要求の集合そのものを組み直す）。
         restoreBrowserActionRequests(actives)
+        // v3.9.22 レビュー4回目修正（subtask 1092、P2・988）: 取得
+        // できた時点の復元が済んだため、未完了の保持を下ろす
+        browserActionRestorePending = false
         // v3.7.1: 状態カードが残っている間は定期存在確認も回す（§54）
         // v3.7.2: UNKNOWN_TASK カードもループ維持の対象に含める（§55）
         if (cards.hasAnyStateCard) {
@@ -242,10 +250,21 @@ class SpeechListener : NotificationListenerService() {
             if (cards.workingAlive) {
                 MascotService.notifyWorkingAlive(this@SpeechListener)
             }
+            // v3.9.22 レビュー4回目修正（subtask 1092、P2・988）:
+            // 対応必須の復元が未完了のままなら、取得できたこの回で
+            // 一度照合する。復元は投稿時刻の時系列で組み直すため、
+            // 繰り返し走っても状態は壊れない。
+            if (browserActionRestorePending) {
+                restoreBrowserActionRequests(actives)
+                browserActionRestorePending = false
+            }
             // カードが残っている間だけ次回を予約する（無くなれば止まる）。
             // v3.7.2: UNKNOWN_TASK カードも維持対象に含める。ただし存在
             // シグナルは送らない（状態を強制的に ON にはしない）。
-            if (cards.hasAnyStateCard) {
+            // v3.9.22 レビュー4回目修正（subtask 1092、P2・988）:
+            // 復元が未完了の間もループを止めない（次に取得できた回で
+            // 照合するため）。
+            if (cards.hasAnyStateCard || browserActionRestorePending) {
                 scheduleAliveRecheck()
             }
         }
@@ -324,8 +343,10 @@ class SpeechListener : NotificationListenerService() {
                 MascotService.isBrowserResumeSignal(title, body)
             ) {
                 browserTaskId(sbn)?.let {
+                    // v3.9.22 レビュー4回目修正（subtask 1092、P1）:
+                    // ライブ経路でも解決通知の投稿時刻を渡す
                     MascotService.notifyBrowserActionResolved(
-                        this, "task:${sbn.packageName}:$it"
+                        this, "task:${sbn.packageName}:$it", sbn.postTime
                     )
                 }
             }
@@ -336,7 +357,10 @@ class SpeechListener : NotificationListenerService() {
             } else {
                 null
             }
-            MascotService.showSpeech(this, title, body, kind, speechTaskId)
+            // v3.9.22 レビュー4回目修正（subtask 1092、P1・988）:
+            // 開始通知の投稿時刻も渡す（ライブ登録の開始時刻を投稿
+            // 時刻にそろえ、再接続の走査と同じ時系列で照合するため）
+            MascotService.showSpeech(this, title, body, kind, speechTaskId, sbn.postTime)
         }
         // v2.4 機能2: 内容を取り込んだ後でのみ消去する（順序が重要。
         // ステータスの維持はサービス側の状態として保持されるため、
@@ -394,6 +418,17 @@ class SpeechListener : NotificationListenerService() {
     private fun deliverBrowserCompletion(sbn: StatusBarNotification) {
         val taskId = browserTaskId(sbn)
         val key = if (taskId == null) browserNotificationKey(sbn) else "task:${sbn.packageName}:$taskId"
+        // v3.9.22 レビュー4回目修正（subtask 1092、P2・989）: 要求の
+        // 解除は、完了演出の重複防止・既読化とは独立に処理する。
+        // 従来は重複防止（completedBrowserTasks にタスクIDが残って
+        // いる）で先頭から戻るため、同じタスクが再実行されて新しい
+        // 対応必須の要求が立った後では、次の完了通知が解除信号に
+        // ならなかった。解除は通知の投稿時刻で照合して先に送る
+        // （投稿時刻より後に始まった要求はサービス側で解除されない
+        // ため、重ねて送っても巻き込みは起きない）。
+        if (taskId != null) {
+            MascotService.notifyBrowserActionResolved(this, key, sbn.postTime)
+        }
         // 承認待ちで演出を見送った成功もここで消費し、後から再通知で再生しない。
         if (!completedBrowserTasks.add(key)) return
         if (completedBrowserTasks.size > MAX_COMPLETED_BROWSER_TASKS) {
@@ -404,7 +439,7 @@ class SpeechListener : NotificationListenerService() {
         }
         if (cards != null && !cards.hasAnyStateCard) stopAliveRecheck()
         MascotService.notifyBrowserCompleted(
-            this, cards?.let { it.browserActionText.orEmpty() }, key
+            this, cards?.let { it.browserActionText.orEmpty() }, key, sbn.postTime
         )
     }
 
@@ -415,8 +450,10 @@ class SpeechListener : NotificationListenerService() {
      */
     private fun deliverBrowserFailure(sbn: StatusBarNotification) {
         val taskId = browserTaskId(sbn) ?: return
+        // v3.9.22 レビュー4回目修正（subtask 1092、P1）: ライブ経路でも
+        // 解決通知の投稿時刻を渡す（投稿後に始まった要求を巻き込まない）
         MascotService.notifyBrowserActionResolved(
-            this, "task:${sbn.packageName}:$taskId"
+            this, "task:${sbn.packageName}:$taskId", sbn.postTime
         )
     }
 
@@ -845,6 +882,19 @@ class SpeechListener : NotificationListenerService() {
         private var connectedInstance: SpeechListener? = null
 
         /**
+         * v3.9.22 レビュー4回目修正（subtask 1092、P2・988）:
+         * ブラウザ対応必須の復元が未完了かどうか。復元用の通知取得が
+         * 一度失敗すると、取得が回復しても復元しないままになっていた
+         * （接続時の失敗は定期存在確認へ回るが、その確認は対応必須を
+         * 復元しなかった。サービス起動側の再走査も取得失敗時はそのまま
+         * 戻っていた）。失敗した復元は未完了として保持し、次に取得
+         * できた時点で一度照合する（接続・再走査・定期存在確認の
+         * いずれの成功でもよい）。
+         */
+        @Volatile
+        private var browserActionRestorePending: Boolean = false
+
+        /**
          * v3.9.22 再々レビュー修正（subtask 1084、P2・988）:
          * MascotService の起動時に呼ばれる再走査の入口。リスナーが
          * 先に接続していた場合、接続時の復元走査はサービス未起動で
@@ -853,12 +903,20 @@ class SpeechListener : NotificationListenerService() {
          * 通知の復元照合を一度走らせることで、リスナー接続と
          * サービス起動のどちらが後でも照合が一度は走るようにする。
          * 未接続なら何もしない（接続時に通常の復元走査が走る）。
+         * v3.9.22 レビュー4回目修正（subtask 1092、P2・988）: 取得に
+         * 失敗した場合は復元を未完了として保持し、次に取得できた
+         * 時点（定期存在確認の成功時）で照合する。
          */
         fun rescanBrowserActionRequests() {
             val instance = connectedInstance ?: return
             try {
-                val actives = instance.fetchActiveNotifications() ?: return
+                val actives = instance.fetchActiveNotifications()
+                if (actives == null) {
+                    browserActionRestorePending = true
+                    return
+                }
                 instance.restoreBrowserActionRequests(actives)
+                browserActionRestorePending = false
             } catch (_: Exception) {
             }
         }
