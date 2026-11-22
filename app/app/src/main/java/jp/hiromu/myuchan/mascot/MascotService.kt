@@ -1920,6 +1920,20 @@ class MascotService : Service() {
     private var effectKind = EFFECT_NONE
     /** エフェクトの明滅・脈動アニメーター（種別ごとに張り替える）。 */
     private var effectAnimator: ValueAnimator? = null
+    // --- v3.9.25 (subtask 1214): グローの移り変わりのフェード ---
+    /** 遷移アニメーター（種別の切替時だけ 300ms 走る）。 */
+    private var glowTransitionAnimator: ValueAnimator? = null
+    /** 遷移の進み具合（0=旧表示そのまま、1=新表示そのまま）。遷移中でなければ 1。 */
+    private var glowTransitionFraction = 1f
+    /** 遷移の起点として最後に実際に描いた色・alpha（ARGB の色と 0〜255）。 */
+    private var glowFromColor = 0
+    private var glowFromAlpha = 0
+    /** 最後に実際に描いた色・alpha。次回切替時の起点スナップショットになる。 */
+    private var glowCurrentColor = 0
+    private var glowCurrentAlpha = 0
+    private var glowHasRendered = false
+    /** 直近の renderGlow の phase（遷移アニメーター側の再描画で使う）。 */
+    private var glowLastPhase = 0f
     private var browserCompletionPlaying = false
 
     // --- v3.9.15: 未読メッセージの知らせ（subtask 843、2026-11-21 本人希望） ---
@@ -3221,7 +3235,40 @@ class MascotService : Service() {
         if (kind == effectKind && kind != EFFECT_NONE) return
         effectAnimator?.cancel()
         effectAnimator = null
+        // v3.9.25 (subtask 1214): パッと切り替えずフェードで移り変わる。
+        // 起点は「いま実際に描いている色・alpha」（遷移の途中で再び
+        // 切り替わった場合はその時点の混色が起点になり、滑らかさが
+        // 保たれる）。消灯（→NONE）もフェードアウト、点灯（NONE→）も
+        // フェードインにする。承認待ちの持続仕様は種別解決側の話で、
+        // ここは見た目の遷移だけを担うため壊れない。
+        glowTransitionAnimator?.cancel()
+        glowTransitionAnimator = null
+        glowFromColor = glowCurrentColor
+        glowFromAlpha = if (glowHasRendered) glowCurrentAlpha else 0
+        glowTransitionFraction = 0f
         effectKind = kind
+        glowTransitionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = GLOW_TRANSITION_MS
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                glowTransitionFraction = it.animatedValue as Float
+                renderGlow(glowLastPhase)
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (glowTransitionAnimator !== animation) return
+                    glowTransitionAnimator = null
+                    glowTransitionFraction = 1f
+                    renderGlow(glowLastPhase)
+                }
+
+                override fun onAnimationCancel(animation: Animator) {
+                    if (glowTransitionAnimator === animation) {
+                        glowTransitionAnimator = null
+                    }
+                }
+            })
+        }.also { it.start() }
         renderGlow(0f)
         val duration = when (kind) {
             EFFECT_APPROVAL -> 2600L
@@ -3240,15 +3287,26 @@ class MascotService : Service() {
         }.also { it.start() }
     }
 
+    /** 2色の ARGB を t（0〜1）で線形補間する（v3.9.25、遷移の混色用）。 */
+    private fun blendGlowColor(from: Int, to: Int, t: Float): Int {
+        fun ch(shift: Int): Int {
+            val a = (from ushr shift) and 0xFF
+            val b = (to ushr shift) and 0xFF
+            return (a + (b - a) * t).toInt().coerceIn(0, 255)
+        }
+        return (ch(24) shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+    }
+
     private fun renderGlow(phase: Float) {
         val view = glowView ?: return
+        glowLastPhase = phase
         // v3.9.23 (subtask 1192): 全種別の色を鮮やかな原色寄りへ変える。
         // v3.9.22 の alpha 110〜160＋半径 6dp でも実機（暗めの茶色
         // 背景・未読の紫）で「まだまだグローが弱く見える」「そもそも
         // なんのグローかもわからん」と本人が判定したため。弱いグロー
         // では色の違いで状態を判別できないので、色・alpha・半径・
         // 描画密度をまとめて、色がはっきり判別できる水準まで上げる。
-        val color = when (effectKind) {
+        val targetColor = when (effectKind) {
             EFFECT_BROWSER -> 0xFF2979FF.toInt()
             // v3.9.24: 作業中は本人の希望で鮮やかな緑へ（旧: 赤 F44336。
             // 赤は承認系へ移した）。強さ（alpha・半径・重ね描画）は不変。
@@ -3270,13 +3328,14 @@ class MascotService : Service() {
             // v3.9.23 (subtask 1192): 鮮やかなバイオレットへ
             // （AB47BC→AA00FF）。青（2979FF）とは色相を離してある。
             EFFECT_UNREAD -> 0xFFAA00FF.toInt()
-            else -> {
-                view.setGlow(0, 0f, 0)
-                return
-            }
+            // v3.9.25: EFFECT_NONE は即消去せず、遷移側で旧色から
+            // フェードアウトさせる（targetAlpha=0 として扱う）。
+            else -> glowFromColor
         }
         val wave = 0.5 - 0.5 * kotlin.math.cos(phase * 2.0 * Math.PI)
-        val alpha = when (effectKind) {
+        val targetAlpha = when (effectKind) {
+            // v3.9.25: 消灯先は alpha 0（遷移で旧色のまま薄くなる）。
+            EFFECT_NONE -> 0
             // v3.9.22 追補（本人の追加指示「他の色ももうやっちゃって」）:
             // subtask 987 で未読の紫だけ先に上げた視認性の水準（alpha
             // 110〜160 帯＋半径 6dp）へ、残りの全種別も揃える。色その
@@ -3318,7 +3377,46 @@ class MascotService : Service() {
         // v3.9.23 (subtask 1192): 半径を 12dp へ広げ、キャラの
         // 周りに出る色の面積自体も大きくする（色判別のため）。
         val radiusDp = 12
+        // v3.9.25 (subtask 1214): 遷移中は起点（旧色・旧alpha）から
+        // 目標（新色・新alpha）へ色と alpha を同時に補間する。
+        // 遷移が終わっていれば目標そのまま（従来と同一の値）。
+        val t = glowTransitionFraction.coerceIn(0f, 1f)
+        val color: Int
+        val alpha: Int
+        if (t >= 1f) {
+            color = targetColor
+            alpha = targetAlpha
+        } else {
+            // 点灯直後（起点 alpha 0）は起点の色が未定（黒）なので、
+            // 目標色を起点色にして色相を保ったまま alpha だけ上げる。
+            val fromColor = if (glowFromAlpha == 0) targetColor else glowFromColor
+            color = blendGlowColor(fromColor, targetColor, t)
+            alpha = (glowFromAlpha + (targetAlpha - glowFromAlpha) * t)
+                .toInt().coerceIn(0, 255)
+        }
+        glowCurrentColor = color
+        glowCurrentAlpha = alpha
+        glowHasRendered = true
+        if (effectKind == EFFECT_NONE && alpha <= 0) {
+            view.setGlow(0, 0f, 0)
+            glowCurrentColor = 0
+            glowCurrentAlpha = 0
+            return
+        }
         view.setGlow(color, dp(radiusDp).toFloat(), alpha)
+    }
+
+    /** v3.9.25: グローの遷移状態を畳む（本体窓の付け直し・失敗時の後片付け用）。 */
+    private fun resetGlowTransition() {
+        glowTransitionAnimator?.cancel()
+        glowTransitionAnimator = null
+        glowTransitionFraction = 1f
+        glowFromColor = 0
+        glowFromAlpha = 0
+        glowCurrentColor = 0
+        glowCurrentAlpha = 0
+        glowHasRendered = false
+        glowLastPhase = 0f
     }
 
     // --- v3.9.15: 未読メッセージの知らせ（subtask 843） ---
@@ -3553,6 +3651,7 @@ class MascotService : Service() {
         // v3.8: 状態エフェクトの印も畳む（アニメーター停止＋参照解除。§57）
         effectAnimator?.cancel()
         effectAnimator = null
+        resetGlowTransition()
         glowView = null
         effectKind = EFFECT_NONE
         removeBubbleView()
@@ -4498,6 +4597,7 @@ class MascotService : Service() {
             // v3.8: エフェクトの印も畳む
             effectAnimator?.cancel()
             effectAnimator = null
+            resetGlowTransition()
             glowView = null
             effectKind = EFFECT_NONE
             bubbleView = null
@@ -10661,6 +10761,11 @@ class MascotService : Service() {
          * ブラウザ状態の終了・完了文の消去・抑制・非表示で小窓が消える時は
          * この時間で透明度を下げてから除去する（従来は即時除去だった）。 */
         private const val STATUS_FADE_OUT_MS = 400L
+
+        /** v3.9.25 (subtask 1214): グローの状態遷移フェード時間（ms）。
+         *  本人の希望「移り変わりもフェードがいい」への対応。200〜400ms の
+         *  範囲で自然に見える中間として 300ms を採用。 */
+        private const val GLOW_TRANSITION_MS = 300L
 
         /** v3.8: 状態エフェクトの種別（仕様書 §57）。 */
         private const val EFFECT_NONE = 0

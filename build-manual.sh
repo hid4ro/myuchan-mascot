@@ -1,4 +1,5 @@
 #!/bin/bash
+# v3.9.25: versionCode 82。グローの移り変わりのフェード化（subtask 1214、本人の希望「グローの移り変わりもフェードがいい」）。状態変化で種別・色が変わる時、点灯・消灯する時に、パッと切り替えず 300ms（GLOW_TRANSITION_MS、Decelerate）で色と alpha を同時に補間するクロスフェードにする。起点は最後に実際に描いた色・alpha で、遷移途中の再切替でも混色から滑らかに繋がる。色・alpha帯 205〜255・半径 12dp・ハロー3回重ね・優先順位・承認待ちの持続仕様は v3.9.24 のまま不変。素材は無変更（コードのみ）。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。
 # v3.9.24: versionCode 81。グローの色だけを本人の希望で変更（コードのみ、素材・強さは v3.9.23 のまま）。作業中=赤 F44336→鮮やかな緑 00E676、承認系（承認待ち＋ブラウザ対応必須）=オレンジ FF6D00→赤 F44336（旧・作業中の赤）。ブラウザ対応必須は hasUrgentAttention 経由で EFFECT_APPROVAL を共有するため自動で赤に追随する。ブラウザ=青 2979FF、対応待ち=黄 FFC400、ブラウザ完了=水色 00BCD4、未読=紫 AA00FF、alpha 205〜255・半径 12dp・ハロー3回重ねは不変。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。
 # v3.9.23: versionCode 80。グロー視認性の再強化（subtask 1192）。v3.9.22 の alpha 110〜160＋半径 6dp でも実機（暗めの茶色背景・未読の紫）で「まだまだグローが弱く見える」「そもそもなんのグローかもわからん」と本人が判定したため、全種別を色がはっきり判別できる水準まで思い切って強くする。変更は4点: ①色を鮮やかな原色寄りへ（青 6FA8E8→2979FF、赤 E57373→F44336、承認オレンジ F0A35E→FF6D00、対応待ち黄 F2C94C→FFC400、完了水色 93DCEC→00BCD4、未読紫 AB47BC→AA00FF）②alpha 帯 110〜160→205〜255（ブラウザ完了のピークも 160→255、両端0の補間は維持）③ぼかし半径 6dp→12dp ④MascotGlowLayout のハローを SRC_OVER で3回重ねて密度を上げる（実効 alpha は 1-(1-a)^3）。素材は無変更（コードのみ）。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。
 # v3.9.22 レビュー12回目修正（subtask 1142、対象 ab38646）: 判定は要修正（P1×1・P2×1）。P1 復元側の事前照合（isBrowserActionAlreadyResolved）を外し、受理判定を registerBrowserActionRequest へ一本化する（旧回を解決→削除→同じキーでタスクIDなしの新しい回を登録済みの状態で、タスクIDつきの同じ通知を再接続時の走査で取得すると、事前照合が墓標のキー一致で登録処理へ届かせず、タスクIDが補完されないまま、そのタスクの完了でも解除されなかった。登録処理は登録中の回への再通知ならタスクIDの補完まで行い、未登録で解決済みの開始は内部の照合で棄却する）。P2 タグ経路も棄却時点で処理を打ち切る（1136 ではプレビューを立てないようにしたが、末尾まで進むと退避中の分岐がプレビューなし＝元のタイトル・本文で呼び戻し通知を出すため、古い開始文がそのまま載っていた）。あわせて「対応待ち」タイマーの更新は、開始タグでは受理判定の後へ置く（タグ解析を冒頭へ前倒しして開始タグだけ先行更新を止め、受理後に更新する）。versionCode 79 / versionName 3.9.22 のまま。切り出しハーネス harness1142 で172件検証する（変種で P1・P2 とも識別力を実測済み）。
@@ -700,7 +701,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 81 --version-name 3.9.24
+  --version-code 82 --version-name 3.9.25
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -728,9 +729,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v3924.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v3925.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v3924.apk"
-cp "$OUT/myuchan_mascot_v3924.apk" ~/workspace/your_files/myuchan_mascot_v3924.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v3924.apk
-echo "BUILD OK (v3.9.24)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v3925.apk"
+cp "$OUT/myuchan_mascot_v3925.apk" ~/workspace/your_files/myuchan_mascot_v3925.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v3925.apk
+echo "BUILD OK (v3.9.25)"
