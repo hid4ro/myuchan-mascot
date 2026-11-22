@@ -118,7 +118,17 @@ internal class MascotGlowLayout(context: Context) : FrameLayout(context) {
         private fun buildEffect(alpha: Int): RenderEffect {
             val color = (tint and 0x00FFFFFF) or (alpha shl 24)
             val halo = RenderEffect.createColorFilterEffect(BlendModeColorFilter(color, BlendMode.SRC_IN), blur)
-            val masked = RenderEffect.createBlendModeEffect(halo, feather, BlendMode.DST_IN)
+            // v3.9.23 (subtask 1192): ハローを SRC_OVER で3回重ね、
+            // 密度を上げる。ぼかしたシルエットの alpha は輪郭の外側
+            // ほど薄く、色フィルターの alpha との積でさらに減るため、
+            // 1回だけでは実機で淡く、色すら判別できなかった。重ねると
+            // 各画素の実効 alpha は 1-(1-a)^3 になり（a=0.5 で 0.875、
+            // a=0.3 でも 0.657）、輪郭際の密度が大きく上がる。本体は
+            // 最後に SRC_OVER で上に描くので、キャラの輪郭自体は
+            // 潰れずに残る。
+            val dense1 = RenderEffect.createBlendModeEffect(halo, halo, BlendMode.SRC_OVER)
+            val dense = RenderEffect.createBlendModeEffect(dense1, halo, BlendMode.SRC_OVER)
+            val masked = RenderEffect.createBlendModeEffect(dense, feather, BlendMode.DST_IN)
             return RenderEffect.createBlendModeEffect(masked, source, BlendMode.SRC_OVER)
         }
     }

@@ -3241,21 +3241,29 @@ class MascotService : Service() {
 
     private fun renderGlow(phase: Float) {
         val view = glowView ?: return
+        // v3.9.23 (subtask 1192): 全種別の色を鮮やかな原色寄りへ変える。
+        // v3.9.22 の alpha 110〜160＋半径 6dp でも実機（暗めの茶色
+        // 背景・未読の紫）で「まだまだグローが弱く見える」「そもそも
+        // なんのグローかもわからん」と本人が判定したため。弱いグロー
+        // では色の違いで状態を判別できないので、色・alpha・半径・
+        // 描画密度をまとめて、色がはっきり判別できる水準まで上げる。
         val color = when (effectKind) {
-            EFFECT_BROWSER -> 0xFF6FA8E8.toInt()
-            EFFECT_WORKING -> 0xFFE57373.toInt()
+            EFFECT_BROWSER -> 0xFF2979FF.toInt()
+            EFFECT_WORKING -> 0xFFF44336.toInt()
             // v3.9.22 (subtask 987): 承認系（承認待ち＋ブラウザ対応必須）
             // はオレンジ、対応待ちは黄色へ入れ替えた（進捗ボードの色
             // 対応に揃える。旧: 承認=黄 F2C94C／対応待ち=オレンジ F0A35E）。
-            EFFECT_APPROVAL -> 0xFFF0A35E.toInt()
-            EFFECT_WAITING -> 0xFFF2C94C.toInt()
-            EFFECT_BROWSER_COMPLETED -> 0xFF93DCEC.toInt()
+            EFFECT_APPROVAL -> 0xFFFF6D00.toInt()
+            EFFECT_WAITING -> 0xFFFFC400.toInt()
+            EFFECT_BROWSER_COMPLETED -> 0xFF00BCD4.toInt()
             // v3.9.15: 未読の知らせはみゅーちゃん色の紫（subtask 843）。
             // 既存の青・赤・黄・オレンジ・水色と被らない色にする。
             // v3.9.22 (subtask 987): 明るい背景で埋もれる対策として、
             // まず色を濃くする（CE93D8→AB47BC。ぼかし半径の拡大は
             // しない）。alpha 帯も下記で引き上げる。
-            EFFECT_UNREAD -> 0xFFAB47BC.toInt()
+            // v3.9.23 (subtask 1192): 鮮やかなバイオレットへ
+            // （AB47BC→AA00FF）。青（2979FF）とは色相を離してある。
+            EFFECT_UNREAD -> 0xFFAA00FF.toInt()
             else -> {
                 view.setGlow(0, 0f, 0)
                 return
@@ -3267,7 +3275,11 @@ class MascotService : Service() {
             // subtask 987 で未読の紫だけ先に上げた視認性の水準（alpha
             // 110〜160 帯＋半径 6dp）へ、残りの全種別も揃える。色その
             // ものは紫以外変えない。
-            EFFECT_APPROVAL -> (110 + 50 * wave).toInt()
+            // v3.9.23 (subtask 1192): alpha 帯を 205〜255 へ大幅に
+            // 引き上げる（下限でも色が判別できる濃さ、ピークは
+            // 不透明）。あわせて MascotGlowLayout 側でハローを3回
+            // 重ねて密度を上げ、半径も 12dp へ広げる。
+            EFFECT_APPROVAL -> (205 + 50 * wave).toInt()
             // subtask 953: 未読（紫）も承認と同じ濃さの帯へ引き上げる。
             // 紫 CE93D8 は全種で最も淡く彩度が低く、
             // 従来の 65〜95 帯では RenderEffect 側の減衰（ぼかした
@@ -3278,7 +3290,8 @@ class MascotService : Service() {
             // 本人が確実に見られた承認と同じ 95〜150 帯＋半径 6dp に揃える。
             // v3.9.22 (subtask 987): 色を濃くした上で alpha 帯も
             // 110〜160 へ引き上げる（半径は 6dp のまま）。
-            EFFECT_UNREAD -> (110 + 50 * wave).toInt()
+            // v3.9.23 (subtask 1192): 他種別と同様に 205〜255 帯へ。
+            EFFECT_UNREAD -> (205 + 50 * wave).toInt()
             // v3.9.22 レビュー修正（subtask 1076、P3）: ブラウザ完了
             // グローだけは両端を透明へ補間する。phase はホップ側で
             // sin 波形（0→1→0）に変換済みのため、160 * phase で
@@ -3286,14 +3299,19 @@ class MascotService : Service() {
             // 0 へ落ちる。ピークは他の種別と同じ 110〜160 帯の
             // 上限に収まる（旧: 110 + 50 * phase では両端が 110 で
             // 残り、開始・終了で不連続に出入りしていた）。
-            EFFECT_BROWSER_COMPLETED -> (160 * phase).toInt()
+            // v3.9.23 (subtask 1192): ピークを 255 へ引き上げる
+            // （255 * phase。両端 0 の補間は維持）。
+            EFFECT_BROWSER_COMPLETED -> (255 * phase).toInt()
             // v3.9.22 追補: ブラウザ（青）・作業中（赤）・対応待ち
             // （黄）も未読と同じ 110〜160 帯へ（旧: 65〜95 帯）。
-            else -> (110 + 50 * wave).toInt()
+            // v3.9.23 (subtask 1192): 全種別 205〜255 帯へ。
+            else -> (205 + 50 * wave).toInt()
         }
         // v3.9.22 追補: 半径も全種別 6dp へ統一（旧: 承認・完了・
         // 未読だけ 6dp、他は 5dp）。
-        val radiusDp = 6
+        // v3.9.23 (subtask 1192): 半径を 12dp へ広げ、キャラの
+        // 周りに出る色の面積自体も大きくする（色判別のため）。
+        val radiusDp = 12
         view.setGlow(color, dp(radiusDp).toFloat(), alpha)
     }
 
@@ -7804,6 +7822,14 @@ class MascotService : Service() {
         pendingArrivalRelease?.let {
             if (it.targetCorner != targetCorner) pendingArrivalRelease = null
         }
+        // v3.9.23 (subtask 1196): IME避難・復帰の到着リリースは、先読みが
+        // 無いと到着後の非同期デコード待ち（playReleaseFromStart の
+        // ケース2）が入って開始が遅れる（subtask 931 のコメント参照。
+        // 先読みは従来ドラッグ開始時しか呼ばれていなかった）。ドラッグ
+        // 経路と同じく、スライド開始の時点で先行デコードを始め、
+        // デコードをスライド時間（180〜340ms）へ重ねる。移動中の表示は
+        // 従来どおり継続中の素材のままで、キャッシュは到着まで使わない。
+        if (useImeEvacVariant) prefetchReleaseDrawable()
         val targetPoint = cornerPoint(targetCorner)
         // 実移動が無い呼び出し（既に目標の隅にいる復帰・吸着など）では
         // 保留プールの消費も行わない（finishSlideToCorner 側の
@@ -11307,6 +11333,15 @@ class MascotService : Service() {
             }
             return parseSpecialTag(body.trim())
                 ?: parseApprovalNotice(body.trim())
+                // v3.9.23 (subtask 1196): 承認バナーの文面がタイトル側に
+                // 載り、本文に別の文がある形でも検知する。従来は本文が
+                // 空でない場合に parseApprovalNotice をタイトルへ適用
+                // しておらず、承認通知が通常メッセージ扱いに落ちていた
+                // （933 再調査 §1.3 の設計記述「本文またはタイトル」と
+                // 実装が非対称だった）。ダウンロードのタイトル側
+                // フォールバックと同じ型で、120字上限と中核句の
+                // ガードは parseApprovalNotice 側にそのまま委ねる。
+                ?: parseApprovalNotice(title.trim())
                 ?: parseSpecialTag(title.trim())
                     ?.takeIf { it.kind == SPECIAL_DOWNLOAD }
                     ?.let { if (it.payload.isEmpty()) downloadSpecial(body.trim()) else it }

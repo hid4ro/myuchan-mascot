@@ -1,4 +1,5 @@
 #!/bin/bash
+# v3.9.23: versionCode 80。グロー視認性の再強化（subtask 1192）。v3.9.22 の alpha 110〜160＋半径 6dp でも実機（暗めの茶色背景・未読の紫）で「まだまだグローが弱く見える」「そもそもなんのグローかもわからん」と本人が判定したため、全種別を色がはっきり判別できる水準まで思い切って強くする。変更は4点: ①色を鮮やかな原色寄りへ（青 6FA8E8→2979FF、赤 E57373→F44336、承認オレンジ F0A35E→FF6D00、対応待ち黄 F2C94C→FFC400、完了水色 93DCEC→00BCD4、未読紫 AB47BC→AA00FF）②alpha 帯 110〜160→205〜255（ブラウザ完了のピークも 160→255、両端0の補間は維持）③ぼかし半径 6dp→12dp ④MascotGlowLayout のハローを SRC_OVER で3回重ねて密度を上げる（実効 alpha は 1-(1-a)^3）。素材は無変更（コードのみ）。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。
 # v3.9.22 レビュー12回目修正（subtask 1142、対象 ab38646）: 判定は要修正（P1×1・P2×1）。P1 復元側の事前照合（isBrowserActionAlreadyResolved）を外し、受理判定を registerBrowserActionRequest へ一本化する（旧回を解決→削除→同じキーでタスクIDなしの新しい回を登録済みの状態で、タスクIDつきの同じ通知を再接続時の走査で取得すると、事前照合が墓標のキー一致で登録処理へ届かせず、タスクIDが補完されないまま、そのタスクの完了でも解除されなかった。登録処理は登録中の回への再通知ならタスクIDの補完まで行い、未登録で解決済みの開始は内部の照合で棄却する）。P2 タグ経路も棄却時点で処理を打ち切る（1136 ではプレビューを立てないようにしたが、末尾まで進むと退避中の分岐がプレビューなし＝元のタイトル・本文で呼び戻し通知を出すため、古い開始文がそのまま載っていた）。あわせて「対応待ち」タイマーの更新は、開始タグでは受理判定の後へ置く（タグ解析を冒頭へ前倒しして開始タグだけ先行更新を止め、受理後に更新する）。versionCode 79 / versionName 3.9.22 のまま。切り出しハーネス harness1142 で172件検証する（変種で P1・P2 とも識別力を実測済み）。
 # v3.9.22 レビュー11回目修正（subtask 1136、対象 bf32628）: 判定は要修正（P1×1・P2×1）。P1 ライブ経路と復元経路で開始通知の受理判定を共通化する: 登録処理（registerBrowserActionRequest）の中で、未登録の開始には復元と同じ解決済み照合（isBrowserActionAlreadyResolved）を通し、登録中の回がある場合は別キーで届いた開始が解決済みの回の開始通知そのものなら棄却する（開始 K1/100→解決200→同じ通知のライブ更新 K1/300 が「NEW」で復活していた／新しい回 K2/300 登録済みの状態で旧通知 K1/350 のライブ更新が NEW_ROUND で K2 を上書きしていた）。現在登録されている回自身の更新と、削除後に確認できた正当な再投稿は従来どおり受理する。P2 棄却は SAME_ROUND と別の結果 REJECTED で返し、棄却時は呼び出し側（タグ経路・文型経路）が表示処理へ進まないようにする（従来は棄却でも SAME_ROUND のため処理が続き、手動退避中に古い開始文で呼び戻し通知のプレビューが書き換わっていた）。versionCode 79 / versionName 3.9.22 のまま。切り出しハーネス harness1136 で152件検証する（変種で P1・P2 とも識別力を実測済み）。
 # v3.9.22 レビュー10回目修正（subtask 1128、対象 0594681）: 判定は要修正（P1×1・P2×2）。P1 削除された版と同時刻以前の投稿は、解決記録の有無にかかわらず登録前に棄却する（削除された K1/350 の記録がある状態で別キー K2/300 が新しい回として登録された後、削除前に取得した K1/350 が遅れて復元されると NEW_ROUND で K2 を上書きし、K2 への完了330でも要求が残っていた）。この判定は登録だけを止め、保持中の要求の解除には使わない。P2-1 SpeechListener の復元（restoreBrowserActionRequests）で開始と分類したキーも postedBrowserActionKeys へ記録する（文型・明示タグの両方。復元で初めて知った開始通知の削除を取りこぼさないため）。P2-2 墓標のキー集合（上限16）から押し出されたキーのうち削除が観測されていない（通知欄に残る）ものは、復元照合用の別途保持（retainedStartKeys、上限128）へ移し、復元照合と削除記録の関連判定に含める（17件すべて通知欄に残るケースで最古のキーが落ちて復活していた）。versionCode 79 / versionName 3.9.22 のまま。切り出しハーネス harness1128 で検証する。
@@ -698,7 +699,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 79 --version-name 3.9.22
+  --version-code 80 --version-name 3.9.23
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -726,9 +727,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v3922.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v3923.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v3922.apk"
-cp "$OUT/myuchan_mascot_v3922.apk" ~/workspace/your_files/myuchan_mascot_v3922.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v3922.apk
-echo "BUILD OK (v3.9.22)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v3923.apk"
+cp "$OUT/myuchan_mascot_v3923.apk" ~/workspace/your_files/myuchan_mascot_v3923.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v3923.apk
+echo "BUILD OK (v3.9.23)"
