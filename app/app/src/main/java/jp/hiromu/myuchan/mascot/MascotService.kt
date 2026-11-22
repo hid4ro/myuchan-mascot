@@ -3232,7 +3232,18 @@ class MascotService : Service() {
         }
         if (glowView == null) return
         val kind = resolveEffectKind()
-        if (kind == effectKind && kind != EFFECT_NONE) return
+        // v3.9.26 (subtask 1222、レビューP2): 種別が同じなら遷移を
+        // やり直さない。EFFECT_NONE も例外にしない（旧実装は NONE
+        // だけ早期リターンを外していたため、消灯のフェードアウト
+        // 中に NONE→NONE の再評価が届くと、残っていた旧色から
+        // 300ms のフェードを最初から始め直し、消灯がいつまでも
+        // 終わらなかった。JVM 切り出し検証でも、消灯開始から
+        // 300ms 時点で alpha が 10 残ることが確認されている）。
+        // 例外は「NONE で残像（alpha>0）があるのに遷移が走って
+        // いない」場合だけで、その時は下でフェードアウトを始める。
+        if (kind == effectKind &&
+            (kind != EFFECT_NONE || glowTransitionAnimator != null || glowCurrentAlpha <= 0)
+        ) return
         effectAnimator?.cancel()
         effectAnimator = null
         // v3.9.25 (subtask 1214): パッと切り替えずフェードで移り変わる。

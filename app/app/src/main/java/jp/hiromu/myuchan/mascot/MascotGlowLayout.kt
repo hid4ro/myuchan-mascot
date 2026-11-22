@@ -83,10 +83,15 @@ internal class MascotGlowLayout(context: Context) : FrameLayout(context) {
                 lastLevel = 0
                 return
             }
-            if (width != view.width || height != view.height || tint != color || radius != radiusPx) {
+            // v3.9.26 (subtask 1222、レビューP3): ぼかしと窓端マスクは
+            // 寸法・半径だけに依存するので、その時だけ作り直す。色の
+            // 変更は段キャッシュ（levels）の破棄だけに留める（旧実装
+            // は色が変わるたびにぼかし・マスクまで再生成しており、
+            // フェード中は色が変わるフレームごとに再生成が走って
+            // いた。段キャッシュは色を埋め込むため色変更で破棄する）。
+            if (width != view.width || height != view.height || radius != radiusPx) {
                 width = view.width
                 height = view.height
-                tint = color
                 radius = radiusPx
                 blur = RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.DECAL)
                 // 本体窓の外へ描画を広げるとタッチ範囲も広がるため、
@@ -94,6 +99,11 @@ internal class MascotGlowLayout(context: Context) : FrameLayout(context) {
                 feather = RenderEffect.createShaderEffect(
                     ComposeShader(edgeGradient(width, true), edgeGradient(height, false), BlendMode.DST_IN)
                 )
+                levels.fill(null)
+                lastLevel = 0
+            }
+            if (tint != color) {
+                tint = color
                 levels.fill(null)
                 lastLevel = 0
             }

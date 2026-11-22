@@ -1,4 +1,5 @@
 #!/bin/bash
+# v3.9.26: versionCode 83。v3.9.25 の Codex先生レビュー指摘の修正（subtask 1222）。P2: 消灯のフェードアウト中に NONE→NONE の再評価が届くとフェードを最初からやり直していた問題を、refreshEffect の早期リターン条件の見直しで修正（種別が同じなら NONE でも遷移を維持する。例外は残像があるのに遷移が走っていない場合だけで、その時はフェードアウトを開始する）。P3: MascotGlowLayout の Renderer で、ぼかしと窓端マスクの再生成を寸法・半径が変わった時だけに分離し、色の変更では段キャッシュの破棄だけに留める（フェード中のフレームごとの再生成を止める）。色6種・alpha 帯 205〜255・半径 12dp・ハロー3回重ね・優先順位・承認待ちの持続・遷移途中の再切替の滑らかさは v3.9.25 のまま不変。素材は無変更（コードのみ）。納品前に Codex先生の再レビューを通す手順のため、本ビルド時点では未納品。
 # v3.9.25: versionCode 82。グローの移り変わりのフェード化（subtask 1214、本人の希望「グローの移り変わりもフェードがいい」）。状態変化で種別・色が変わる時、点灯・消灯する時に、パッと切り替えず 300ms（GLOW_TRANSITION_MS、Decelerate）で色と alpha を同時に補間するクロスフェードにする。起点は最後に実際に描いた色・alpha で、遷移途中の再切替でも混色から滑らかに繋がる。色・alpha帯 205〜255・半径 12dp・ハロー3回重ね・優先順位・承認待ちの持続仕様は v3.9.24 のまま不変。素材は無変更（コードのみ）。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。
 # v3.9.24: versionCode 81。グローの色だけを本人の希望で変更（コードのみ、素材・強さは v3.9.23 のまま）。作業中=赤 F44336→鮮やかな緑 00E676、承認系（承認待ち＋ブラウザ対応必須）=オレンジ FF6D00→赤 F44336（旧・作業中の赤）。ブラウザ対応必須は hasUrgentAttention 経由で EFFECT_APPROVAL を共有するため自動で赤に追随する。ブラウザ=青 2979FF、対応待ち=黄 FFC400、ブラウザ完了=水色 00BCD4、未読=紫 AA00FF、alpha 205〜255・半径 12dp・ハロー3回重ねは不変。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。
 # v3.9.23: versionCode 80。グロー視認性の再強化（subtask 1192）。v3.9.22 の alpha 110〜160＋半径 6dp でも実機（暗めの茶色背景・未読の紫）で「まだまだグローが弱く見える」「そもそもなんのグローかもわからん」と本人が判定したため、全種別を色がはっきり判別できる水準まで思い切って強くする。変更は4点: ①色を鮮やかな原色寄りへ（青 6FA8E8→2979FF、赤 E57373→F44336、承認オレンジ F0A35E→FF6D00、対応待ち黄 F2C94C→FFC400、完了水色 93DCEC→00BCD4、未読紫 AB47BC→AA00FF）②alpha 帯 110〜160→205〜255（ブラウザ完了のピークも 160→255、両端0の補間は維持）③ぼかし半径 6dp→12dp ④MascotGlowLayout のハローを SRC_OVER で3回重ねて密度を上げる（実効 alpha は 1-(1-a)^3）。素材は無変更（コードのみ）。納品前に Codex先生の実装レビューを通す手順のため、本ビルド時点では未納品。
@@ -701,7 +702,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 82 --version-name 3.9.25
+  --version-code 83 --version-name 3.9.26
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -729,9 +730,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v3925.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v3926.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v3925.apk"
-cp "$OUT/myuchan_mascot_v3925.apk" ~/workspace/your_files/myuchan_mascot_v3925.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v3925.apk
-echo "BUILD OK (v3.9.25)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v3926.apk"
+cp "$OUT/myuchan_mascot_v3926.apk" ~/workspace/your_files/myuchan_mascot_v3926.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v3926.apk
+echo "BUILD OK (v3.9.26)"
