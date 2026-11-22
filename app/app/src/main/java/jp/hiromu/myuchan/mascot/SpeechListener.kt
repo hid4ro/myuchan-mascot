@@ -322,6 +322,10 @@ class SpeechListener : NotificationListenerService() {
         if (title.isEmpty() && body.isEmpty()) return
 
         // 同一通知の同一本文が短時間に繰り返し来たら抑制する
+        // v3.9.22 レビュー8回目修正（subtask 1118、P2）: その通知が
+        // 一度削除された場合は、onNotificationRemoved 側でスロット
+        // を空けるため、削除後の再投稿はここを通る（削除→再投稿を
+        // 繰り返しとみなさない）。
         val fingerprint = sbn.key + "|" + title + "|" + body
         val now = System.currentTimeMillis()
         if (fingerprint == lastFingerprint && now - lastPostedAtMs < DEDUPE_WINDOW_MS) return
@@ -595,6 +599,21 @@ class SpeechListener : NotificationListenerService() {
         // 「Processing」）ではブラウザ分岐だけが実行され、作業中状態が
         // タイマー（最大120秒）まで残る穴があった。
         val kind = MascotService.classifyNotification(title, body)
+        // v3.9.22 レビュー8回目修正（subtask 1118、P2・988）:
+        // 削除された通知が直近の重複判定スロット（キー・タイトル・
+        // 本文）と一致したら、その分の重複判定を解除する。従来は、
+        // 直前に投稿された開始通知を削除し、同じキー・タイトル・
+        // 本文で10秒以内に再投稿すると、onNotificationPosted の
+        // 重複判定が先に戻って再投稿がサービスへ届かず、NEW_ROUND
+        // や開始文の再表示まで進まなかった。削除された通知の再
+        // 投稿は「同一通知の繰り返し」ではないため、スロットを
+        // 空けて次の投稿を通す。対象は削除された通知そのものの
+        // フィンガープリントが一致した場合だけ（他の通知の重複
+        // 判定には触れない）。
+        if (sbn.key + "|" + title + "|" + body == lastFingerprint) {
+            lastFingerprint = null
+            lastPostedAtMs = 0L
+        }
         // v3.9.22 レビュー7回目修正（subtask 1111、P1-2・988/989）:
         // 対応必須の開始通知（文型検知のカード／明示タグの開始）が
         // 削除されたことをサービスへ伝える。同じ通知枠（キー）が
