@@ -1438,9 +1438,16 @@ class MascotService : Service() {
      * NEW_ROUND は別の通知の開始が届いて新しい回へ進めた場合。
      * 呼び出し側は NEW と NEW_ROUND のときだけ開始文を吹き出しへ
      * 積む（NEW_ROUND では旧回の未表示文は登録側で取り下げ済み）。
+     * v3.9.22 レビュー11回目修正（subtask 1136、P2・988/989）:
+     * REJECTED は、解決済みの旧通知からの開始や削除済みの版など、
+     * 受理判定で棄却した場合。SAME_ROUND と区別するのは、棄却時に
+     * 呼び出し側が表示処理（退避中の呼び戻し通知のプレビュー更新
+     * を含む）へ進まないようにするため。従来は棄却も SAME_ROUND
+     * で返っていたため、ライブ側の処理が続き、退避中なら古い
+     * 開始文で呼び戻し通知の文面が書き換わっていた。
      */
     private enum class BrowserActionRegisterResult {
-        NEW, SAME_ROUND, NEW_ROUND
+        NEW, SAME_ROUND, NEW_ROUND, REJECTED
     }
 
     /**
@@ -1480,6 +1487,9 @@ class MascotService : Service() {
         // 削除された版の投稿時刻が不明（0）の記録と、投稿時刻が
         // 不明な投稿は時刻で判定できないため対象にしない（従来
         // の照合に委ねる）。
+        // v3.9.22 レビュー11回目修正（subtask 1136、P2・988/989）:
+        // 棄却は SAME_ROUND ではなく REJECTED で返す。呼び出し側が
+        // 棄却と判別でき、表示処理へ進まないようにするため。
         if (notificationKey != null && startedAtMs > 0L) {
             val removedPostTime =
                 removedBrowserActionPosts[notificationKey]
@@ -1487,7 +1497,7 @@ class MascotService : Service() {
                 startedAtMs <= removedPostTime
             ) {
                 return BrowserActionRegisterOutcome(
-                    BrowserActionRegisterResult.SAME_ROUND, false
+                    BrowserActionRegisterResult.REJECTED, false
                 )
             }
         }
@@ -1557,6 +1567,27 @@ class MascotService : Service() {
             if (reposted && notificationKey != null) {
                 removedBrowserActionPosts.remove(notificationKey)
             }
+            // v3.9.22 レビュー11回目修正（subtask 1136、P1・
+            // 988/989）: 別のキーで届いた開始が解決済みの回の開始
+            // 通知そのものなら棄却する。新しい回 K2/300 が登録
+            // されている状態で、解決済みの旧通知 K1 のライブ更新が
+            // 350 で届くと、従来は別キー＋新しい投稿時刻の条件で
+            // NEW_ROUND になり K2 を上書きしていた。復元経路では
+            // 墓標の照合（isBrowserActionAlreadyResolved）で弾か
+            // れる開始が、ライブ経路では照合を通らずに登録されて
+            // いた（受理判定の非対称）。判定は復元と共通の関数に
+            // 寄せ、削除後に確認できた正当な再投稿（reposted）は
+            // 対象にしない。現在登録されている回自身の更新は、
+            // キーが一致するため、この分岐には入らない。
+            if (differentNotification && !reposted &&
+                isBrowserActionAlreadyResolved(
+                    requestId, taskId, startedAtMs, notificationKey
+                )
+            ) {
+                return BrowserActionRegisterOutcome(
+                    BrowserActionRegisterResult.REJECTED, false
+                )
+            }
             val newRound = (differentNotification || reposted) &&
                 startedAtMs > stored.startedAtMs
             if (newRound) {
@@ -1615,6 +1646,24 @@ class MascotService : Service() {
             }
             return BrowserActionRegisterOutcome(
                 BrowserActionRegisterResult.SAME_ROUND, false
+            )
+        }
+        // v3.9.22 レビュー11回目修正（subtask 1136、P1・988/989）:
+        // 新規登録の前に、復元経路と同じ受理判定（解決済み照合）を
+        // 通す。開始 K1/100 → 解決200 の後、削除を挟まない同じ
+        // 通知の更新 K1/300 がライブで届くと、従来は照合を通らず
+        // 「NEW」として登録され、解決済みの要求が復活してグロー
+        // が再点灯していた。登録中の回の更新は上の一致処理で扱わ
+        // れるため、ここへ来る開始は未登録のものだけであり、解決
+        // 済みの旧通知からの開始は棄却する。削除後に確認できた
+        // 正当な再投稿は、照合側の削除→再投稿の素通りで受理され
+        // る（isBrowserActionAlreadyResolved の冒頭の判定）。
+        if (isBrowserActionAlreadyResolved(
+                requestId, taskId, startedAtMs, notificationKey
+            )
+        ) {
+            return BrowserActionRegisterOutcome(
+                BrowserActionRegisterResult.REJECTED, false
             )
         }
         // 新規登録: このキーに対する削除の記録は、今回の登録が
@@ -2630,16 +2679,27 @@ class MascotService : Service() {
                             sp.payload, sp.taskId, notificationPostTimeMs,
                             notificationKey
                         )
-                        val isNew = registerOutcome.result !=
-                            BrowserActionRegisterResult.SAME_ROUND
+                        val isNew = registerOutcome.result ==
+                            BrowserActionRegisterResult.NEW ||
+                            registerOutcome.result ==
+                            BrowserActionRegisterResult.NEW_ROUND
                         // v3.9.22 レビュー7回目修正（subtask 1111、
                         // P2-1・988/989）: 本文なしの開始タグでも、
                         // 登録で旧回の未表示文が取り下げられたら表示
                         // 同期の対象にする（末尾のキュー変更同期へ合流）
                         bubbleQueueChanged = registerOutcome.queueChanged ||
                             bubbleQueueChanged
-                        previewOverride = sp.displayText.ifBlank {
-                            "ブラウザ操作の対応が必要です"
+                        // v3.9.22 レビュー11回目修正（subtask 1136、
+                        // P2・988/989）: 棄却された開始ではプレビュー
+                        // を立てない。従来は棄却でも previewOverride が
+                        // 立ち、退避中なら古い開始文で呼び戻し通知の
+                        // 文面が書き換わっていた。
+                        if (registerOutcome.result !=
+                            BrowserActionRegisterResult.REJECTED
+                        ) {
+                            previewOverride = sp.displayText.ifBlank {
+                                "ブラウザ操作の対応が必要です"
+                            }
                         }
                         if (isNew && !hidden && !suppressed &&
                             sp.displayText.isNotBlank()
@@ -2837,8 +2897,19 @@ class MascotService : Service() {
         val registerOutcome = registerBrowserActionRequest(
             requestId, taskId, notificationPostTimeMs, notificationKey
         )
-        val isNew = registerOutcome.result !=
-            BrowserActionRegisterResult.SAME_ROUND
+        // v3.9.22 レビュー11回目修正（subtask 1136、P2・988/989）:
+        // 棄却された開始では表示処理へ一切進まない。従来は棄却も
+        // SAME_ROUND で返っていたため、退避中なら古い開始文で
+        // 呼び戻し通知のプレビューが更新されていた。
+        if (registerOutcome.result ==
+            BrowserActionRegisterResult.REJECTED
+        ) {
+            return
+        }
+        val isNew = registerOutcome.result ==
+            BrowserActionRegisterResult.NEW ||
+            registerOutcome.result ==
+            BrowserActionRegisterResult.NEW_ROUND
         when {
             Prefs.isHidden(this) -> {
                 // 退避中は呼び戻し通知に内容だけ反映する（未読には数えない）
