@@ -1050,7 +1050,15 @@ class MascotService : Service() {
         // した。集約の単位（要求ID・タスクIDごとに最新1件）と
         // 解決時刻の持ち方は変えず、識別情報だけを回ごとに残す。
         val resolvedStartKeys: Set<String> = emptySet(),
-        val roundStartedAtMs: Long = 0L
+        val roundStartedAtMs: Long = 0L,
+        // v3.9.22 レビュー10回目修正（subtask 1128、P2-2・988/989）:
+        // 墓標のキー集合（上限16）から押し出されたキーのうち、
+        // 削除が観測されていない（通知欄に残っている）ものの別途
+        // 保持。復元照合（isBrowserActionAlreadyResolved）でのみ
+        // 使う。押し出しで一律に捨てると、17件すべてが通知欄に
+        // 残るケースでは最古のキーが落ち、最初の開始が新しい
+        // 更新時刻で復元されて復活した（先生の再現）。
+        val retainedStartKeys: Set<String> = emptySet()
     )
     private val resolvedBrowserActions = ArrayList<ResolvedBrowserAction>()
 
@@ -1098,11 +1106,18 @@ class MascotService : Service() {
         if (index >= 0) {
             val existing = resolvedBrowserActions[index]
             var mergedKeys = existing.resolvedStartKeys
+            // v3.9.22 レビュー10回目修正（subtask 1128、P2-2・
+            // 988/989）: 別途保持（retainedStartKeys）も同じ単位で
+            // 合算する。今回のキーが別途保持側にあれば主集合へ
+            // 戻す（最新の回のキーは主集合で照合する）。
+            var mergedRetained = existing.retainedStartKeys
             if (startNotificationKey != null &&
                 startNotificationKey !in mergedKeys
             ) {
                 val grown = LinkedHashSet(mergedKeys)
                 grown.add(startNotificationKey)
+                val retained = LinkedHashSet(mergedRetained)
+                retained.remove(startNotificationKey)
                 while (grown.size > MAX_RESOLVED_ROUND_KEYS) {
                     // v3.9.22 レビュー9回目修正（subtask 1124、P2-2・
                     // 988/989）: 押し出しは、再取得されないと確認
@@ -1116,8 +1131,28 @@ class MascotService : Service() {
                         it in removedBrowserActionPosts
                     } ?: grown.first()
                     grown.remove(evict)
+                    // v3.9.22 レビュー10回目修正（subtask 1128、
+                    // P2-2・988/989）: 削除が観測されていないキー
+                    // （通知欄に残っているはずのキー）は捨てず、
+                    // 復元照合用の別途保持へ移す。17件すべてが
+                    // 通知欄に残るケースでは削除済みの候補が1件も
+                    // 無く、従来どおり最古のキーが落ちて復活して
+                    // いた。別途保持にも上限を設け、押し出しは
+                    // 主集合と同じく削除済みのキーから先に行う。
+                    if (evict !in removedBrowserActionPosts) {
+                        retained.add(evict)
+                        while (retained.size >
+                            MAX_RETAINED_RESOLVED_ROUND_KEYS
+                        ) {
+                            val drop = retained.firstOrNull {
+                                it in removedBrowserActionPosts
+                            } ?: retained.first()
+                            retained.remove(drop)
+                        }
+                    }
                 }
                 mergedKeys = grown
+                mergedRetained = retained
             }
             when {
                 resolvedAtMs > existing.resolvedAtMs -> {
@@ -1125,7 +1160,8 @@ class MascotService : Service() {
                         requestId, taskId, resolvedAtMs,
                         mergedKeys,
                         if (roundStartedAtMs > 0L) roundStartedAtMs
-                        else existing.roundStartedAtMs
+                        else existing.roundStartedAtMs,
+                        mergedRetained
                     )
                 }
                 resolvedAtMs == existing.resolvedAtMs -> {
@@ -1136,17 +1172,21 @@ class MascotService : Service() {
                             existing.roundStartedAtMs
                         } else {
                             roundStartedAtMs
-                        }
+                        },
+                        mergedRetained
                     )
                 }
                 else -> {
                     // 古い解決の再記録: 時刻は最新の墓標を保持する。
                     // 識別情報（キー）だけは合算する
-                    if (mergedKeys != existing.resolvedStartKeys) {
+                    if (mergedKeys != existing.resolvedStartKeys ||
+                        mergedRetained != existing.retainedStartKeys
+                    ) {
                         resolvedBrowserActions[index] =
                             ResolvedBrowserAction(
                                 requestId, taskId, existing.resolvedAtMs,
-                                mergedKeys, existing.roundStartedAtMs
+                                mergedKeys, existing.roundStartedAtMs,
+                                mergedRetained
                             )
                     }
                 }
@@ -1218,8 +1258,14 @@ class MascotService : Service() {
                     // 解決済みの回すべてのキーの集合。2回目の解決で
                     // 1回目のキーが上書きされ、1回目の開始が復活
                     // する経路を塞ぐ。
+                    // v3.9.22 レビュー10回目修正（subtask 1128、
+                    // P2-2・988/989）: 主集合（上限16）から押し出
+                    // されて別途保持へ移ったキーも照合先に含める。
+                    // 通知欄に残る解決済みキーは、主集合に収まら
+                    // なくても復元では解決済みの回として弾く。
                     (notificationKey != null &&
-                        notificationKey in it.resolvedStartKeys) ||
+                        (notificationKey in it.resolvedStartKeys ||
+                            notificationKey in it.retainedStartKeys)) ||
                         postTimeMs <= 0L || it.resolvedAtMs >= postTimeMs
                     )
         }
@@ -1323,7 +1369,13 @@ class MascotService : Service() {
         val relevant = browserActionRequests.values.any {
             it.startNotificationKey == notificationKey
         } || resolvedBrowserActions.any {
-            notificationKey in it.resolvedStartKeys
+            notificationKey in it.resolvedStartKeys ||
+                // v3.9.22 レビュー10回目修正（subtask 1128、P2-2・
+                // 988/989）: 別途保持へ移ったキーの削除も記録する。
+                // 記録があれば、削除より新しい本物の再投稿は復元
+                // 照合の冒頭で墓標判定を素通りできる（主集合の
+                // キーと同じ扱い）。
+                notificationKey in it.retainedStartKeys
         }
         if (!relevant) return
         removedBrowserActionPosts[notificationKey] = maxOf(
@@ -1411,6 +1463,33 @@ class MascotService : Service() {
             return BrowserActionRegisterOutcome(
                 BrowserActionRegisterResult.SAME_ROUND, false
             )
+        }
+        // v3.9.22 レビュー10回目修正（subtask 1128、P1・988/989）:
+        // 削除された版と同時刻以前の投稿は、解決記録の有無にかか
+        // わらず登録前に棄却する。削除された K1/350 の記録がある
+        // 状態で別キー K2/300 が新しい回として登録された後に、
+        // 削除前に取得した K1/350 が遅れて復元されると、削除時刻
+        // の照合（再投稿と認めるのは削除された版より新しい投稿
+        // だけ）と墓標の照合（未解決のため該当なし）をどちらも
+        // 通り抜け、別キー＋新しい投稿時刻の条件で NEW_ROUND に
+        // なり K2 を上書きしていた（その後の K2 への完了330でも、
+        // 開始時刻350の方が新しいため要求が残った）。削除された
+        // 版と同時刻以前の投稿は「遅れて届いた開始イベント」で
+        // しかあり得ないため、ここで止める。この判定は登録だけ
+        // を止め、すでに保持している要求の解除には使わない。
+        // 削除された版の投稿時刻が不明（0）の記録と、投稿時刻が
+        // 不明な投稿は時刻で判定できないため対象にしない（従来
+        // の照合に委ねる）。
+        if (notificationKey != null && startedAtMs > 0L) {
+            val removedPostTime =
+                removedBrowserActionPosts[notificationKey]
+            if (removedPostTime != null && removedPostTime > 0L &&
+                startedAtMs <= removedPostTime
+            ) {
+                return BrowserActionRegisterOutcome(
+                    BrowserActionRegisterResult.SAME_ROUND, false
+                )
+            }
         }
         // v3.9.22 再々レビュー修正（subtask 1084、P1・988/989）: 開始
         // 時刻は判明している中で最も古いものを保持する。再通知で新しい
@@ -10265,6 +10344,11 @@ class MascotService : Service() {
         /** v3.9.22 レビュー8回目修正（subtask 1118、P1-2）: 墓標1件に
          *  残す解決済みの回のキー（識別情報）の上限。 */
         private const val MAX_RESOLVED_ROUND_KEYS = 16
+
+        /** v3.9.22 レビュー10回目修正（subtask 1128、P2-2）: 墓標1件に
+         *  残す復元照合用の別途保持キー（主集合から押し出された、
+         *  削除が観測されていない＝通知欄に残る解決済みキー）の上限。 */
+        private const val MAX_RETAINED_RESOLVED_ROUND_KEYS = 128
 
         /** v3.9.22 レビュー8回目修正（subtask 1118、P1-1）: 削除を
          *  観測した開始通知キーの記録の保持上限。 */

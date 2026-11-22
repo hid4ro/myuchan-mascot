@@ -860,6 +860,13 @@ class SpeechListener : NotificationListenerService() {
                     } else {
                         "text:${text.hashCode()}"
                     }
+                    // v3.9.22 レビュー10回目修正（subtask 1128、
+                    // P2-1・988）: 復元で開始と分類したキーも投稿時
+                    // と同じく記録する。従来はライブ投稿でしか記録
+                    // されず、復元で初めて知った開始通知は、削除時
+                    // に本文が軽量化されて再分類できないと削除
+                    // イベントがサービスへ届かなかった。
+                    recordPostedBrowserActionKey(sbn.key)
                     // v3.9.22 レビュー6回目修正（subtask 1103、P1・
                     // 988/989）: 通知のキーも渡す（回の同一性判定用）
                     MascotService.notifyBrowserActionRestored(
@@ -869,6 +876,10 @@ class SpeechListener : NotificationListenerService() {
                 MascotService.KIND_SPECIAL -> {
                     val start = MascotService.parseBrowserActionStart(title, body)
                     if (start != null) {
+                        // v3.9.22 レビュー10回目修正（subtask 1128、
+                        // P2-1・988）: 明示タグの開始も、復元時に
+                        // 分類したキーを記録する（文型側と同じ扱い）
+                        recordPostedBrowserActionKey(sbn.key)
                         // v3.9.22 レビュー6回目修正（subtask 1103、
                         // P1・988/989）: 通知のキーも渡す
                         MascotService.notifyBrowserActionRestored(
@@ -986,6 +997,10 @@ class SpeechListener : NotificationListenerService() {
          * 削除時は文面の再分類が失敗し得る（本文の取り方の変化）
          * ため、削除された通知が開始通知だったかはこちらで照合
          * する。削除を観測したらその場で除く。
+         * v3.9.22 レビュー10回目修正（subtask 1128、P2-1・988）:
+         * 復元（restoreBrowserActionRequests）で開始と分類した
+         * キーも記録する。ライブ投稿を経ていない開始通知の削除を
+         * 取りこぼさないため。
          */
         private val postedBrowserActionKeys = LinkedHashSet<String>()
 
