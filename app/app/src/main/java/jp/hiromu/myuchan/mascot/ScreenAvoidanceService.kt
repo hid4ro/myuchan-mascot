@@ -154,10 +154,24 @@ if (event == null) return
 // v3.9.22 再レビュー修正（subtask 1079、P1・1051）: IME やシステム
 // 窓のパッケージでは最後の有効な判定を上書きしない（保存側でも
 // 除外する。isForegroundCandidate 参照）。
-if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-val pkg = event.packageName?.toString()
-if (pkg != null && isForegroundCandidate(pkg)) {
-ForegroundPackageRepository.update(pkg)
+// v3.9.22 再々レビュー修正（subtask 1084、P2・1051）: 稼働中の更新も
+// 接続時と同じフォーカス窓判定（focusedApplicationPackage）を使う。
+// 従来は TYPE_WINDOW_STATE_CHANGED の発信元パッケージをそのまま
+// 採用していたため、対象アプリにフォーカスが残っていても、候補外の
+// 別パッケージの窓イベントで抑制が解除され得た。逆にフォーカスの
+// 変更が TYPE_WINDOWS_CHANGED だけで届いた回は前面判定が更新され
+// なかった。両イベントをきっかけにフォーカス中のアプリ窓を確認し、
+// IME・システム窓では最後の有効な判定を上書きしない。
+if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+) {
+try {
+val fgPkg = focusedApplicationPackage()
+if (fgPkg != null) {
+ForegroundPackageRepository.update(fgPkg)
+}
+} catch (_: Exception) {
+// 取得できない環境では即時経路が無いものとして扱う
 }
 }
 // v3.9.0: IMEウィンドウの矩形は画面回避トグルの ON/OFF と無関係に
