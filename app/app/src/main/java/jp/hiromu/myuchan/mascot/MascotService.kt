@@ -1128,6 +1128,22 @@ class MascotService : Service() {
         if (match != null) {
             val knownTaskId = taskId ?: match.value.taskId
             val knownStartMs = when {
+                // v3.9.22 レビュー5回目修正（subtask 1097、P1-1・
+                // 988/989）: 登録済みより新しい投稿時刻の開始は「別の
+                // 回」の開始として扱い、開始時刻をその投稿時刻へ進める。
+                // 間に投稿された解決（完了・終了タグ等）は前の回への
+                // ものであり、後から復元されても新しい回を消しては
+                // いけない（開始100が登録済みの間に開始300がライブで
+                // 届き、その後で古い完了200が復元されると、開始時刻が
+                // 100のままのため完了200で新しい要求まで消えた実例）。
+                // 開始時刻を進めておくことで、解除側の時系列照合
+                // （開始時刻より後の解除だけが効く）が回ごとに効く。
+                // 同じ開始通知の再登録は同じ投稿時刻で届くため開始
+                // 時刻は動かず、1092 の「巻き戻さない」も維持される。
+                // 投稿時刻が不明（0）の経路では進めない（処理時刻で
+                // 回を進めると、復元時の古い開始まで新しい回に取り
+                // 込んでしまう）。
+                startedAtMs > match.value.startedAtMs -> startedAtMs
                 match.value.startedAtMs > 0L -> match.value.startedAtMs
                 else -> effectiveStartMs
             }
@@ -1250,6 +1266,18 @@ class MascotService : Service() {
         val targets = matched.filter {
             it.value.startedAtMs <= 0L || it.value.startedAtMs <= resolvedAtMs
         }
+        // v3.9.22 レビュー5回目修正（subtask 1097、P1-1・988/989）:
+        // 別の回として残すエントリについても、この終了タグは前の回への
+        // 解決として墓標に残す（resolveBrowserActionRequestsForTask と
+        // 同じ扱い。前の回の開始が復元で復活しないように）。
+        if (resolvedAtMs > 0L) {
+            matched.filter { it.value.startedAtMs > resolvedAtMs }
+                .forEach {
+                    recordResolvedBrowserAction(
+                        it.value.requestId, it.value.taskId, resolvedAtMs
+                    )
+                }
+        }
         var queueChanged = false
         for ((key, _) in targets) {
             if (resolveBrowserActionEntry(key, resolvedAtMs)) queueChanged = true
@@ -1277,6 +1305,23 @@ class MascotService : Service() {
                         it.value.startedAtMs <= resolvedAtMs)
             }
             .map { it.key }
+        // v3.9.22 レビュー5回目修正（subtask 1097、P1-1・988/989）:
+        // 開始時刻が解決より新しいエントリは別の回として残すが、この
+        // 解決自体は前の回への解決として墓標に残す。残さないと、前の
+        // 回の開始通知が後からの復元（isBrowserActionAlreadyResolved
+        // の照合）で復活してしまう。
+        if (resolvedAtMs > 0L) {
+            browserActionRequests.entries
+                .filter {
+                    it.value.taskId == taskId &&
+                        it.value.startedAtMs > resolvedAtMs
+                }
+                .forEach {
+                    recordResolvedBrowserAction(
+                        it.value.requestId, it.value.taskId, resolvedAtMs
+                    )
+                }
+        }
         var queueChanged = false
         for (key in keys) {
             if (resolveBrowserActionEntry(key, resolvedAtMs)) queueChanged = true
@@ -2070,8 +2115,23 @@ class MascotService : Service() {
                         // 同じ要求IDの分だけ解除する。
                         // v3.9.22 レビュー修正（subtask 1076）: タグに
                         // タスクIDがあれば登録済みのタスクIDとも照合する。
+                        // v3.9.22 レビュー5回目修正（subtask 1097、
+                        // P1-2・989）: ライブの終了タグも通知の投稿時刻
+                        // で照合する。従来は投稿時刻を渡しておらず処理
+                        // 時刻（現在時刻）で照合していたため、終了タグの
+                        // 投稿後に始まった新しい要求まで解除し、墓標にも
+                        // 処理時刻が入って新しい開始の復元を妨げていた。
+                        // 復元経路（ACTION_BROWSER_ACTION_END_TAG）と
+                        // 同じ「根拠通知の投稿時刻」基準に統一する。
+                        // 投稿時刻が無い経路だけ現在時刻で照合する。
+                        val endResolvedAtMs =
+                            if (notificationPostTimeMs > 0L) {
+                                notificationPostTimeMs
+                            } else {
+                                System.currentTimeMillis()
+                            }
                         bubbleQueueChanged = resolveBrowserActionRequestForEndTag(
-                            sp.payload, sp.taskId
+                            sp.payload, sp.taskId, endResolvedAtMs
                         ) || bubbleQueueChanged
                         previewOverride = sp.displayText.ifBlank {
                             "ブラウザ操作の対応が終わりました"

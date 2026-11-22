@@ -297,6 +297,18 @@ class SpeechListener : NotificationListenerService() {
         aliveRecheckScheduled = false
     }
 
+    /**
+     * v3.9.22 レビュー5回目修正（subtask 1097、P2-1・988）: 状態カードが
+     * 1枚も残っていないことが確定しても、ブラウザ対応必須の復元が
+     * 未完了の間は定期存在確認を止めない。完了・削除処理が「通常の
+     * 状態カードなし」と判定して予約を取り消すと、取得が回復しても
+     * 復元を照合する機会が無くなる。定期存在確認の次回実行が、取得
+     * できた時点で復元を走らせてフラグを下ろす。
+     */
+    private fun stopAliveRecheckUnlessRestorePending() {
+        if (!browserActionRestorePending) stopAliveRecheck()
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
         if (sbn.packageName == packageName) return
@@ -418,26 +430,40 @@ class SpeechListener : NotificationListenerService() {
     private fun deliverBrowserCompletion(sbn: StatusBarNotification) {
         val taskId = browserTaskId(sbn)
         val key = if (taskId == null) browserNotificationKey(sbn) else "task:${sbn.packageName}:$taskId"
-        // v3.9.22 レビュー4回目修正（subtask 1092、P2・989）: 要求の
-        // 解除は、完了演出の重複防止・既読化とは独立に処理する。
-        // 従来は重複防止（completedBrowserTasks にタスクIDが残って
-        // いる）で先頭から戻るため、同じタスクが再実行されて新しい
-        // 対応必須の要求が立った後では、次の完了通知が解除信号に
-        // ならなかった。解除は通知の投稿時刻で照合して先に送る
-        // （投稿時刻より後に始まった要求はサービス側で解除されない
-        // ため、重ねて送っても巻き込みは起きない）。
-        if (taskId != null) {
-            MascotService.notifyBrowserActionResolved(this, key, sbn.postTime)
+        // v3.9.22 レビュー5回目修正（subtask 1097、P2-2・989/1050）:
+        // 初回完了は、時刻付きの完了Intentの中で解除と完了演出を一緒に
+        // 処理する。サービス側 ACTION_BROWSER_COMPLETED は、完了通知の
+        // 投稿時刻で対応必須を解除してから演出（完了ホップ）を判定する
+        // ため、ここでは解除専用Intentを先行させない。従来は初回でも
+        // 解除だけを別Intentで先に送っており、最後の対応必須が解けた
+        // ときに、その解除が予約した到着リリースの再評価
+        // （reevaluatePendingArrivalReleaseOnUrgentCleared の post）が
+        // 完了Intentのホップより先に走って保留を消費し、後からホップ
+        // が重なる経路があった。1つのIntent内なら、再評価の post が
+        // 走る時点でホップ側の browserCompletionPlaying が立っており、
+        // 保留はホップ終了時の再試行へ回る。
+        // 演出を省く重複完了の時だけ、解除専用Intentを送る（レビュー
+        // 4回目修正（subtask 1092、P2・989）の「要求の解除は完了演出
+        // の重複防止・既読化とは独立に処理する」は重複側で維持される:
+        // 完了履歴にタスクIDが残っていても、新しい要求の解除は届く。
+        // 解除は通知の投稿時刻で照合するため、投稿時刻より後に始まった
+        // 要求はサービス側で解除されない）。
+        if (!completedBrowserTasks.add(key)) {
+            if (taskId != null) {
+                MascotService.notifyBrowserActionResolved(this, key, sbn.postTime)
+            }
+            return
         }
-        // 承認待ちで演出を見送った成功もここで消費し、後から再通知で再生しない。
-        if (!completedBrowserTasks.add(key)) return
         if (completedBrowserTasks.size > MAX_COMPLETED_BROWSER_TASKS) {
             completedBrowserTasks.remove(completedBrowserTasks.first())
         }
         val cards = fetchActiveNotifications()?.let { actives ->
             scanActiveStateCards(actives, completed = sbn, completedTaskId = taskId)
         }
-        if (cards != null && !cards.hasAnyStateCard) stopAliveRecheck()
+        // v3.9.22 レビュー5回目修正（subtask 1097、P2-1・988）: 対応必須
+        // の復元が未完了の間は、状態カードなしと判定しても定期存在
+        // 確認の予約を取り消さない
+        if (cards != null && !cards.hasAnyStateCard) stopAliveRecheckUnlessRestorePending()
         MascotService.notifyBrowserCompleted(
             this, cards?.let { it.browserActionText.orEmpty() }, key, sbn.postTime
         )
@@ -587,7 +613,9 @@ class SpeechListener : NotificationListenerService() {
                 // v3.8: 状態カードが1枚も残っていないことが確定した
                 // ため、定期存在確認もここで止める（監視の所有物を
                 // 削除と一緒に解除する。仕様書 §57）
-                if (!cards.hasAnyStateCard) stopAliveRecheck()
+                // v3.9.22 レビュー5回目修正（subtask 1097、P2-1・988）:
+                // 対応必須の復元が未完了の間は止めない
+                if (!cards.hasAnyStateCard) stopAliveRecheckUnlessRestorePending()
             }
             kind == MascotService.KIND_BROWSER -> {
                 // ブラウザカードの削除: ブラウザ状態だけを対象にする。
@@ -607,7 +635,9 @@ class SpeechListener : NotificationListenerService() {
                         MascotService.notifyBrowserRemoved(this)
                         // v3.8: 他の状態カードも残っていなければ
                         // 定期存在確認を止める（§57）
-                        if (!cards.hasAnyStateCard) stopAliveRecheck()
+                        // v3.9.22 レビュー5回目修正（subtask 1097、
+                        // P2-1・988）: 復元が未完了の間は止めない
+                        if (!cards.hasAnyStateCard) stopAliveRecheckUnlessRestorePending()
                     }
                 }
             }
@@ -625,7 +655,9 @@ class SpeechListener : NotificationListenerService() {
                         MascotService.notifyWorkingRemoved(this)
                         // v3.8: 他の状態カードも残っていなければ
                         // 定期存在確認を止める（§57）
-                        if (!cards.hasAnyStateCard) stopAliveRecheck()
+                        // v3.9.22 レビュー5回目修正（subtask 1097、
+                        // P2-1・988）: 復元が未完了の間は止めない
+                        if (!cards.hasAnyStateCard) stopAliveRecheckUnlessRestorePending()
                     }
                 }
             }
@@ -913,6 +945,14 @@ class SpeechListener : NotificationListenerService() {
                 val actives = instance.fetchActiveNotifications()
                 if (actives == null) {
                     browserActionRestorePending = true
+                    // v3.9.22 レビュー5回目修正（subtask 1097、P2-1・
+                    // 988）: 取得失敗時は再試行を必ず予約する。従来は
+                    // フラグを立てて戻るだけで、リスナーが接続済みで
+                    // 定期存在確認が止まっている状態では、取得が回復
+                    // しても復元が走らなかった。定期存在確認の次回
+                    // 実行が、取得できた時点で復元を照合してフラグを
+                    // 下ろす（aliveRecheckRunnable 側の既存処理）。
+                    instance.scheduleAliveRecheck()
                     return
                 }
                 instance.restoreBrowserActionRequests(actives)
