@@ -3196,6 +3196,7 @@ class MascotService : Service() {
     // 同時に立っても出すのは最優先の色だけ（subtask 690）
     // v3.9.22 (subtask 987・988): 最上位は承認待ちとブラウザ対応必須の
     // 合算（hasUrgentAttention）で、色はオレンジ。優先順位は
+    // v3.9.24: 色は承認系=赤 F44336、作業中=緑 00E676 へ変更した。
     // 承認系＞ブラウザ完了＞ブラウザ作業中＞作業中＞対応待ち＞未読。
     private fun resolveEffectKind(): Int = when {
         hasUrgentAttention() -> EFFECT_APPROVAL
@@ -3249,11 +3250,16 @@ class MascotService : Service() {
         // 描画密度をまとめて、色がはっきり判別できる水準まで上げる。
         val color = when (effectKind) {
             EFFECT_BROWSER -> 0xFF2979FF.toInt()
-            EFFECT_WORKING -> 0xFFF44336.toInt()
+            // v3.9.24: 作業中は本人の希望で鮮やかな緑へ（旧: 赤 F44336。
+            // 赤は承認系へ移した）。強さ（alpha・半径・重ね描画）は不変。
+            EFFECT_WORKING -> 0xFF00E676.toInt()
             // v3.9.22 (subtask 987): 承認系（承認待ち＋ブラウザ対応必須）
             // はオレンジ、対応待ちは黄色へ入れ替えた（進捗ボードの色
             // 対応に揃える。旧: 承認=黄 F2C94C／対応待ち=オレンジ F0A35E）。
-            EFFECT_APPROVAL -> 0xFFFF6D00.toInt()
+            // v3.9.24: 本人の希望で承認系は赤へ（旧: オレンジ FF6D00）。
+            // ブラウザ対応必須も hasUrgentAttention 経由で同じ
+            // EFFECT_APPROVAL を使うため、自動で赤に追随する。
+            EFFECT_APPROVAL -> 0xFFF44336.toInt()
             EFFECT_WAITING -> 0xFFFFC400.toInt()
             EFFECT_BROWSER_COMPLETED -> 0xFF00BCD4.toInt()
             // v3.9.15: 未読の知らせはみゅーちゃん色の紫（subtask 843）。
