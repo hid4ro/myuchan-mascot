@@ -22,6 +22,15 @@ object ForegroundPackageRepository {
     private val lock = Any()
     private var foregroundPackage: String? = null
 
+    /**
+     * v3.9.22 レビュー修正（subtask 1076）: 最後に前面パッケージが
+     * 変わった時刻（壁時計ミリ秒）。MascotService の前面判定が
+     * 「判定元と時刻」を持つための材料で、使用状況イベントの
+     * イベント時刻と比べて古い判定で新しい判定を上書きしない
+     * ために使う。
+     */
+    private var updatedAtMs = 0L
+
     /** 前面パッケージが変わったときの通知先（MascotService が登録する）。 */
     @Volatile
     private var listener: (() -> Unit)? = null
@@ -37,11 +46,15 @@ object ForegroundPackageRepository {
                 false
             } else {
                 foregroundPackage = newPackage
+                updatedAtMs = System.currentTimeMillis()
                 true
             }
         }
         if (changed) listener?.invoke()
     }
+
+    /** 最後に前面パッケージが変わった時刻（壁時計ミリ秒）。未更新なら 0。 */
+    fun updatedAtMs(): Long = synchronized(lock) { updatedAtMs }
 
     /** 前面パッケージを空にする（ユーザー補助サービスの停止時）。 */
     fun clear() = update(null)

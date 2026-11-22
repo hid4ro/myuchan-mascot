@@ -157,6 +157,12 @@ class SpeechListener : NotificationListenerService() {
         if (cards.workingAlive) {
             MascotService.notifyWorkingAlive(this)
         }
+        // v3.9.22 レビュー修正（subtask 1076）: ブラウザ対応必須の状態も
+        // 復元する。残っている対応必須通知は再生演出なしで登録し直し、
+        // 明示的な終了タグが残っていれば照合して解除する。通知が
+        // 残っていないことだけでは解決扱いにしない（状態カードの
+        // 復元とは別に、要求の集合そのものを組み直す）。
+        restoreBrowserActionRequests(actives)
         // v3.7.1: 状態カードが残っている間は定期存在確認も回す（§54）
         // v3.7.2: UNKNOWN_TASK カードもループ維持の対象に含める（§55）
         if (cards.hasAnyStateCard) {
@@ -302,8 +308,14 @@ class SpeechListener : NotificationListenerService() {
                 completedBrowserTasks.remove(browserNotificationKey(sbn))
                 // v3.9.6: 再実行が始まったタスクは既読も取り消す（subtask 666）
                 Prefs.forgetReadBrowserTaskId(this, browserNotificationKey(sbn))
-                // v3.9.22 (subtask 989): エージェントへ返却されて同じ
-                // タスクが再開したことも、対応必須の解除信号になる
+            }
+            // v3.9.22 レビュー修正（subtask 1076）: 対応必須の解除信号
+            // としての再開判定は、明示的な再開信号（「再開」/ resumed）
+            // の場合だけに限る。"Browser" や "Waiting for user input"
+            // のような状態文（isBrowserProgress）だけでは解除しない。
+            if (kind == MascotService.KIND_BROWSER &&
+                MascotService.isBrowserResumeSignal(title, body)
+            ) {
                 browserTaskId(sbn)?.let {
                     MascotService.notifyBrowserActionResolved(
                         this, "task:${sbn.packageName}:$it"
@@ -658,6 +670,46 @@ class SpeechListener : NotificationListenerService() {
             }
         }
         return ActiveStateCards(browserText, working, unknown)
+    }
+
+    /**
+     * v3.9.22 レビュー修正（subtask 1076）: 再接続時にアクティブ通知を
+     * 走査し、ブラウザ対応必須の要求を復元する。対応必須通知は
+     * MascotService.handleBrowserActionNotice と同じ要求IDの導出で
+     * 登録し直し（演出なし）、終了タグの通知が残っていれば解除として
+     * 照合する。どちらも残っていない場合は何もしない（不在だけでは
+     * 解決扱いにしない）。
+     */
+    private fun restoreBrowserActionRequests(actives: Array<StatusBarNotification>) {
+        val target = Prefs.targetPackage(this) ?: return
+        for (sbn in actives) {
+            if (sbn.packageName != target) continue
+            if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) continue
+            val extras = sbn.notification?.extras ?: continue
+            val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+            val body = extractBody(extras)
+            if (title.isEmpty() && body.isEmpty()) continue
+            when (MascotService.classifyNotification(title, body)) {
+                MascotService.KIND_BROWSER_ACTION -> {
+                    val taskId = browserTaskId(sbn)
+                    val text = if (body.isNotBlank()) body else title
+                    val requestId = if (taskId != null) {
+                        "task:$taskId"
+                    } else {
+                        "text:${text.hashCode()}"
+                    }
+                    MascotService.notifyBrowserActionRestored(this, requestId, taskId)
+                }
+                MascotService.KIND_SPECIAL -> {
+                    val end = MascotService.parseBrowserActionEnd(title, body)
+                    if (end != null) {
+                        MascotService.notifyBrowserActionEndTag(
+                            this, end.payload, end.taskId
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private fun extractBody(extras: Bundle): String {

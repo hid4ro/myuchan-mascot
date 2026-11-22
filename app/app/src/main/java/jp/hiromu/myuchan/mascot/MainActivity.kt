@@ -407,22 +407,30 @@ class MainActivity : Activity() {
 
     private fun chooseApprovalToClear() {
         // v3.9.22: ブラウザ対応必須の要求も同じ一覧で解除できるようにする
-        val ids = MascotService.pendingApprovalIds +
-            MascotService.pendingBrowserActionIds
-        if (ids.isEmpty()) {
+        // v3.9.22 レビュー修正（subtask 1076）: 一覧は種別つきで持ち、
+        // 解除時にも種別を渡す。承認とブラウザ対応必須で同じ要求IDが
+        // あっても、選んだ側だけが解除される。一覧の表示にも種別を
+        // 出して取り違えを防ぐ。
+        val entries =
+            MascotService.pendingApprovalIds.map { it to false } +
+                MascotService.pendingBrowserActionIds.map { it to true }
+        if (entries.isEmpty()) {
             Toast.makeText(this, "承認待ち・ブラウザ対応必須の表示はありません", Toast.LENGTH_SHORT).show()
             return
         }
+        val labels = entries.map { (id, isBrowser) ->
+            if (isBrowser) "$id（ブラウザ対応必須）" else id
+        }
         AlertDialog.Builder(this)
             .setTitle("解除する要求を選ぶ")
-            .setItems(ids.toTypedArray()) { _, index ->
-                val id = ids[index]
+            .setItems(labels.toTypedArray()) { _, index ->
+                val (id, isBrowser) = entries[index]
                 AlertDialog.Builder(this)
                     .setTitle("承認待ちの表示を解除")
                     .setMessage("要求 $id の表示を解除します。この操作はマスコットの表示だけに反映されます。")
                     .setNegativeButton("キャンセル", null)
                     .setPositiveButton("表示を解除") { _, _ ->
-                        MascotService.clearLocalApproval(this, id)
+                        MascotService.clearLocalApproval(this, id, isBrowser)
                     }
                     .show()
             }

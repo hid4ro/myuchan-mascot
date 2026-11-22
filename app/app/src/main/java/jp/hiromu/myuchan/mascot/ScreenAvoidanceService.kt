@@ -45,6 +45,20 @@ super.onServiceConnected()
 ScreenObstacleRepository.onServiceConnected()
 Log.d(TAG, "connected")
 updateImeWindowRect()
+// v3.9.22 レビュー修正（subtask 1076）: 接続した時点でフォーカス中の
+// 窓のパッケージを即時経路へ渡す。MascotService の起動時判定が
+// 「接続済みなのに初期スナップショットが無い」状態にならないように
+// するため（対象アプリを開いたまま常駐サービスだけが再起動した
+// 場合に、次の窓イベントまで表示が残る経路の封鎖）。読むのは
+// パッケージ名だけ。
+try {
+val fgPkg = rootInActiveWindow?.packageName?.toString()
+if (fgPkg != null && fgPkg != packageName && fgPkg != "com.android.systemui") {
+ForegroundPackageRepository.update(fgPkg)
+}
+} catch (_: Exception) {
+// 取得できない環境では即時経路が無いものとして扱う
+}
 // 接続直後に1回走査しておく（トグル OFF なら scan 側で空に保つ）
 scheduleScan()
 }
