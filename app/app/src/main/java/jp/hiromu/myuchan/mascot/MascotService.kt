@@ -2321,29 +2321,39 @@ class MascotService : Service() {
                     // 見えても解決済みの回そのものとして弾く。
                     val restoredKey =
                         intent.getStringExtra(EXTRA_NOTIFICATION_KEY)
-                    if (isBrowserActionAlreadyResolved(
-                            restoredId, restoredTaskId, postTime, restoredKey
-                        )
+                    // v3.9.22 レビュー12回目修正（subtask 1142、P1・
+                    // 988/989）: 復元側の事前照合（isBrowserAction
+                    // AlreadyResolved）を外し、受理判定を登録処理へ
+                    // 一本化した。事前照合は「登録済みの要求があるか」
+                    // を見ないため、旧回を解決→削除→同じキーで
+                    // タスクIDなしの新しい回を登録済み、という状態で
+                    // タスクIDつきの同じ通知を復元すると、墓標のキー
+                    // 一致で登録処理へ届かず、タスクIDが補完されない
+                    // まま、そのタスクの完了でも解除されなかった。
+                    // 登録処理は、登録中の回への再通知ならタスクIDの
+                    // 補完まで行い、未登録で解決済みの開始は内部の
+                    // 照合で棄却する（1136 でライブ経路と共通化済み）。
+                    // v3.9.22 レビュー6回目修正（subtask 1103、
+                    // P1・988/989）: 復元元の通知のキーも渡す
+                    // （回の同一性判定用）
+                    // v3.9.22 レビュー7回目修正（subtask 1111、
+                    // P2-1・988/989）: 登録で旧回の未表示文が取り
+                    // 下げられた場合は、本文の追加が無くても表示中
+                    // の吹き出しを一度同期する。
+                    val outcome = registerBrowserActionRequest(
+                        restoredId, restoredTaskId, postTime, restoredKey
+                    )
+                    if (outcome.result ==
+                        BrowserActionRegisterResult.REJECTED
                     ) {
                         Log.d(
                             "BrowserAction",
                             "skip restore of resolved request" +
                                 " id=$restoredId task=$restoredTaskId"
                         )
-                    } else {
-                        // v3.9.22 レビュー6回目修正（subtask 1103、
-                        // P1・988/989）: 復元元の通知のキーも渡す
-                        // （回の同一性判定用）
-                        // v3.9.22 レビュー7回目修正（subtask 1111、
-                        // P2-1・988/989）: 登録で旧回の未表示文が取り
-                        // 下げられた場合は、本文の追加が無くても表示中
-                        // の吹き出しを一度同期する。
-                        val outcome = registerBrowserActionRequest(
-                            restoredId, restoredTaskId, postTime, restoredKey
-                        )
-                        if (outcome.queueChanged && isOverlayShown) {
-                            syncBubbleView()
-                        }
+                    }
+                    if (outcome.queueChanged && isOverlayShown) {
+                        syncBubbleView()
                     }
                 }
             }
@@ -2580,8 +2590,25 @@ class MascotService : Service() {
         val isBrowser = kind == KIND_BROWSER
         val isStatus = kind == KIND_WORKING
         val hidden = Prefs.isHidden(this)
+        // v3.9.22 レビュー12回目修正（subtask 1142、P2・988/989）:
+        // 「対応待ち」タイマーの更新は、ブラウザ対応必須の開始タグ
+        // では受理判定の後へ置く。先に更新すると、棄却される開始
+        // でもタイマーが動いてしまうため、開始タグの場合だけ先行
+        // 更新を止め、タグ処理の中で受理後に更新する。判定に使う
+        // タグ解析はここで先に行う（解析自体は純粋で、後段の解析
+        // 結果とそのまま共有する）。
+        val waitingTextPresent =
+            title.contains("対応待ち") || body.contains("対応待ち")
+        val parsedSpecialEarly =
+            if (!isBrowser && !isStatus) {
+                parseNotificationSpecial(title, body)
+            } else {
+                null
+            }
         // v3.9.6: 文面に「対応待ち」があれば対応待ち状態（オレンジ）を立てる
-        if (title.contains("対応待ち") || body.contains("対応待ち")) {
+        if (waitingTextPresent &&
+            parsedSpecialEarly?.kind != SPECIAL_BROWSER_ACTION_START
+        ) {
             noteWaitingResponse()
         }
         // 表示中に出す通常メッセージは、先にタグ解析して吹き出し連動の状態
@@ -2614,7 +2641,10 @@ class MascotService : Service() {
         var special: SpecialTag? = null
         if (!isBrowser && !isStatus) {
             val effText = if (body.isNotBlank()) body else title
-            special = parseNotificationSpecial(title, body)
+            // v3.9.22 レビュー12回目修正（subtask 1142、P2）:
+            // 解析は冒頭で済ませてある（「対応待ち」タイマーの
+            // 先行更新を止める判定に使ったものと共有する）
+            special = parsedSpecialEarly
             val sp = special
             if (sp != null) {
                 when (sp.kind) {
@@ -2679,6 +2709,21 @@ class MascotService : Service() {
                             sp.payload, sp.taskId, notificationPostTimeMs,
                             notificationKey
                         )
+                        // v3.9.22 レビュー12回目修正（subtask 1142、
+                        // P2・988/989）: 棄却された開始では、その場で
+                        // 処理を打ち切る。1136 ではプレビューを立て
+                        // ないようにしたが、末尾まで進むと退避中の
+                        // 分岐が「プレビューなし＝元のタイトル・本文」
+                        // で呼び戻し通知を出すため、古い開始文がその
+                        // まま載っていた。あわせて「対応待ち」タイ
+                        // マーの更新は受理後に置く（冒頭の先行更新は
+                        // 開始タグでは止めてある）。
+                        if (registerOutcome.result ==
+                            BrowserActionRegisterResult.REJECTED
+                        ) {
+                            return
+                        }
+                        if (waitingTextPresent) noteWaitingResponse()
                         val isNew = registerOutcome.result ==
                             BrowserActionRegisterResult.NEW ||
                             registerOutcome.result ==
@@ -2693,13 +2738,10 @@ class MascotService : Service() {
                         // P2・988/989）: 棄却された開始ではプレビュー
                         // を立てない。従来は棄却でも previewOverride が
                         // 立ち、退避中なら古い開始文で呼び戻し通知の
-                        // 文面が書き換わっていた。
-                        if (registerOutcome.result !=
-                            BrowserActionRegisterResult.REJECTED
-                        ) {
-                            previewOverride = sp.displayText.ifBlank {
-                                "ブラウザ操作の対応が必要です"
-                            }
+                        // 文面が書き換わっていた（1142 で棄却時は
+                        // 上の return で打ち切る形へ置き換えた）。
+                        previewOverride = sp.displayText.ifBlank {
+                            "ブラウザ操作の対応が必要です"
                         }
                         if (isNew && !hidden && !suppressed &&
                             sp.displayText.isNotBlank()
