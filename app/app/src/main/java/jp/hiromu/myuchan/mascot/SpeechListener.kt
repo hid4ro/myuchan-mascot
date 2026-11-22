@@ -595,6 +595,22 @@ class SpeechListener : NotificationListenerService() {
         // 「Processing」）ではブラウザ分岐だけが実行され、作業中状態が
         // タイマー（最大120秒）まで残る穴があった。
         val kind = MascotService.classifyNotification(title, body)
+        // v3.9.22 レビュー7回目修正（subtask 1111、P1-2・988/989）:
+        // 対応必須の開始通知（文型検知のカード／明示タグの開始）が
+        // 削除されたことをサービスへ伝える。同じ通知枠（キー）が
+        // 別の回に再利用された場合、キーと投稿時刻だけでは「同じ
+        // 通知の更新」と区別できないため、削除→再投稿という事実を
+        // サービス側で回の区切りとして記録する。状態の解除自体は
+        // 従来どおり下の分岐（存在ベース）に任せ、ここでは印だけを
+        // 送る。
+        if (kind == MascotService.KIND_BROWSER_ACTION ||
+            (kind == MascotService.KIND_SPECIAL &&
+                MascotService.parseBrowserActionStart(title, body) != null)
+        ) {
+            sbn.key?.let {
+                MascotService.notifyBrowserActionNotificationRemoved(this, it)
+            }
+        }
         when {
             title.isEmpty() && body.isEmpty() -> {
                 // 文面が取れず分類できない削除は、従来どおり残存ベースで
