@@ -144,3 +144,14 @@
 - APK 検証：`apksigner verify` OK（v2・v3）、署名者は v3.9.29 と同一（SHA-256 `152ff838d5f3548f74e6ce42e793a012bee715db9fc3a20af198b0547c5eaffc`）。`aapt2 dump badging` で versionCode 87・versionName 3.9.30 を確認。APK 内の `anim_idle_earalt.webp` は sha256 が B3 と完全一致し、238フレーム・耳バンド純白 0px。
 - 残り：Codex先生の完成品レビュー、実機確認（暗背景・明背景での耳まわり目視）。納品はその後。subtask 1257 の progress は 90% のまま（完了にしない）。
 
+### 10.1 ANMF 直接読みの裏付け（Codexレビューの助言への対応、2026-11-23）
+- PIL が None を返した1コマについて、WebP の ANMF チャンクから各フレームのデュレーションを直接読んだ。結果：238フレーム全て 83ms、合計 19,754ms。全コマの尺が 83ms で一致することを ANMF ヘッダから直接裏付けた。
+
+### 10.2 GitHub への反映（2026-11-23）
+- ローカルコミット 6748786 を push-snapshot（custom.github-api 経由）で GitHub main へ反映し、新コミット fa3a68692910a7e8ea18d0290c95d21a36e9d0f5（親 5681cfb）を作成。対象は build-manual.sh・qc_earalt_fringe_1257_20261123.md・qc_v3930.md の3ファイル。push 後に GitHub 上の3ファイルを get-file で取得し sha256 を照合した結果、ローカル検証済み版と全件完全一致した。直接の git push は認証がなく失敗したため、コネクタ経由で実施した（GitHub 既定ブランチは main、ローカルは master）。
+
+### 10.3 Codex先生の完成品レビュー（2026-11-23、判定：合格・条件付き）
+- 対象コミット fa3a686、モデル GPT-6.2 Sol High。スレッド：https://chatgpt.com/local/6b044390-408c-83ec-8d26-9afc0c20a006。記録：`~/workspace/mascot-apk/codex_review_v3930_20261123.md`。
+- 判定：実機確認へ進んでOK。差し替え手順は妥当、検証も実機確認へ進むために揃っている。f23〜27等の淡い筋は今回の範囲どおり。
+- 条件・助言：(1) バイナリの検証はQC記録に基づく判断で、Codex自身はAPK・B3・旧素材の現物を取得できていない。(2) ANMF 直接読みの裏付け（§10.1 で対応済み）。(3) Git管理外の穴として、旧WebPが残った環境でも正しい版番号・署名の v3.9.30 がビルドできてしまうため、B3 の取得先と完全な SHA-256 を QC からたどれるようにし、再ビルド時は res と APK 内の WebP を同じハッシュで照合すること。B3 の完全な SHA-256 は `0ad4caacca26ac9fde041715a767bbb5f27c48d9d6f4646c7104c0243a22027b`、取得先は `ear1257_work/b3/anim_idle_earalt_b3.webp`。(4) 納品は確認用 APK と納品 APK の SHA-256 一致と実機でのフラッシュ解消の確認後に行うこと。実機確認は v3.9.29 からの上書き、普段の表示サイズ、暗背景・明背景それぞれで約20秒を通しで見ること。
+
