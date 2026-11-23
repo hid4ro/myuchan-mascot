@@ -1,0 +1,179 @@
+package jp.hiromu.myuchan.mascot
+
+/**
+ * v3.9.28 (subtask 1303): グロー下段3色（ブラウザ作業中＝青・作業中＝緑・
+ * 未読＝紫）の交互表示スケジュール。状態の集合（GlowSet）と表示
+ * スケジュールを分離する（Codex先生の設計相談
+ * codex_consult_glow_rotation_20261123.md、本人の確定設計）。
+ * Android 非依存の純粋ロジックにしてあり、切り出しハーネス
+ * （harness3928）でそのまま JVM 検証する。
+ *
+ * 仕様（確定済み）:
+ * - 提示順は固定（青→緑→紫）。到着順で並べ替えない。
+ * - 未読（紫）がある時は紫を1つおきに入れて出現頻度を2倍にする
+ *   （3色なら 青→紫→緑→紫→青→…。本人の設計）。
+ * - 新しい状態が来たら到着直後に即1回表示してから、固定順の回転へ戻る。
+ * - 表示中の色が消えたら、残り時間を待たず即座に次の色へ進む。
+ * - 状態の追加・消滅があってもサイクルを最初から回し直さない
+ *   （表示中の色は維持し、位置だけ新しいサイクルへ付け替える）。
+ * - 上段（承認待ち・対応待ち）が点いている間は回転を止める（suspend）。
+ *   上段が消えたら、保持した位置の次の色から再開する（resume）。
+ *   停止中に新しい状態が来ていた場合は、まずその色を1回表示する。
+ * - 1色だけの時は回転しない（点けっぱなし）。
+ * - ブラウザ完了（水色）はこのスケジュールの対象外（回転に含めない、
+ *   割り込み・優先表示も付けない。本人の決定）。
+ */
+class GlowSchedule {
+    companion object {
+        // MascotService の EFFECT_* と同じ値を使うこと
+        // （対応: NONE=0 / WORKING=1 / BROWSER=2 / UNREAD=6）。
+        const val KIND_NONE = 0
+        const val KIND_WORKING = 1
+        const val KIND_BROWSER = 2
+        const val KIND_UNREAD = 6
+
+        /** 固定の提示順（青→緑→紫）。 */
+        val ORDER = listOf(KIND_BROWSER, KIND_WORKING, KIND_UNREAD)
+    }
+
+    /** 現在表示すべき下段の色（無い時は KIND_NONE）。 */
+    var current: Int = KIND_NONE
+        private set
+
+    /** 現在のサイクル（スロット列。紫は複数回現れ得る）。 */
+    var cycle: List<Int> = emptyList()
+        private set
+
+    /** cycle 内の現在位置。 */
+    private var index = 0
+
+    /** 前回 updateSet で受けた状態集合。 */
+    private var lastSet: Set<Int> = emptySet()
+
+    /** 上段表示中などで回転が止められているか。 */
+    private var suspended = false
+
+    /** 停止中に到着した新しい色（再開時にまず1回表示する）。 */
+    private var pendingArrival: Int? = null
+
+    /** 停止中に表示中の色が消えて、次の色へ繰り上がった状態か。 */
+    private var currentReplacedWhileSuspended = false
+
+    /** 回転が必要か（サイクルが2スロット以上）。 */
+    fun isRotating(): Boolean = cycle.size >= 2
+
+    /**
+     * サイクルを組み立てる。紫がある時は、紫以外の色（提示順）の
+     * 後ろに紫を1つずつ挟む（3色: 青・紫・緑・紫。紫だけなら紫1つ）。
+     */
+    private fun buildCycle(active: Set<Int>): List<Int> {
+        if (KIND_UNREAD !in active) return ORDER.filter { it in active }
+        val others = ORDER.filter { it != KIND_UNREAD && it in active }
+        if (others.isEmpty()) return listOf(KIND_UNREAD)
+        val out = ArrayList<Int>(others.size * 2)
+        for (kind in others) {
+            out.add(kind)
+            out.add(KIND_UNREAD)
+        }
+        return out
+    }
+
+    /**
+     * 状態集合の変化を取り込み、表示すべき色を返す。
+     * 追加された色は即時表示（停止中は再開時まで保留）、表示中の色が
+     * 消えたら次の色へ繰り上げ、それ以外は表示中の色を維持する。
+     */
+    fun updateSet(active: Set<Int>): Int {
+        val added = active - lastSet
+        val removed = lastSet - active
+        if (added.isEmpty() && removed.isEmpty()) return current
+        val oldCycle = cycle
+        val oldIndex = index
+        val oldCurrent = current
+        cycle = buildCycle(active)
+        // 保留中の到着色が消えていたら保留を取り消す。
+        if (pendingArrival != null && pendingArrival !in active) {
+            pendingArrival = null
+        }
+        // 表示中の色が消えていたら、次の色（旧サイクルを前へ辿って
+        // 生き残った最初の色）へ繰り上げる。
+        if (oldCurrent != KIND_NONE && oldCurrent !in active) {
+            current = if (active.isEmpty()) {
+                KIND_NONE
+            } else {
+                var survivor: Int? = null
+                if (oldCycle.isNotEmpty()) {
+                    for (step in 1..oldCycle.size) {
+                        val cand = oldCycle[(oldIndex + step) % oldCycle.size]
+                        if (cand in active) {
+                            survivor = cand
+                            break
+                        }
+                    }
+                }
+                survivor ?: cycle.first()
+            }
+            index = if (current == KIND_NONE) 0 else cycle.indexOf(current)
+            if (suspended) currentReplacedWhileSuspended = true
+        } else if (current != KIND_NONE) {
+            // 表示中の色は維持。位置だけ新しいサイクルへ付け替える。
+            index = cycle.indexOf(current)
+        }
+        // 新しい色の到着は即時表示（停止中は再開時まで保留）。
+        if (added.isNotEmpty()) {
+            val target = ORDER.first { it in added }
+            if (suspended) {
+                pendingArrival = target
+            } else {
+                current = target
+                index = cycle.indexOf(target)
+            }
+        }
+        if (active.isEmpty()) {
+            current = KIND_NONE
+            index = 0
+            pendingArrival = null
+            currentReplacedWhileSuspended = false
+        }
+        lastSet = active
+        return current
+    }
+
+    /** 次の色へ進む（サイクルが2スロット以上の時だけ）。 */
+    fun advance(): Int {
+        if (cycle.size >= 2) {
+            if (index !in cycle.indices) index = cycle.indexOf(current).coerceAtLeast(0)
+            index = (index + 1) % cycle.size
+            current = cycle[index]
+        }
+        return current
+    }
+
+    /** 上段表示などで回転を止める。 */
+    fun suspend() {
+        suspended = true
+    }
+
+    /**
+     * 回転を再開し、表示すべき色を返す。停止中に来た新しい色があれば
+     * まずそれを表示し、停止中に表示色が繰り上がっていたらその色を
+     * そのまま出し、それ以外は保持した位置の次の色から再開する。
+     */
+    fun resume(): Int {
+        if (!suspended) return current
+        suspended = false
+        val pending = pendingArrival
+        when {
+            pending != null && pending in cycle -> {
+                pendingArrival = null
+                current = pending
+                index = cycle.indexOf(pending)
+            }
+            currentReplacedWhileSuspended -> {
+                currentReplacedWhileSuspended = false
+            }
+            else -> advance()
+        }
+        return current
+    }
+}

@@ -1876,10 +1876,26 @@ class MascotService : Service() {
     // v3.8 の本来の設計（終了タグでだけ解除）へ戻す形になる。
 
     // --- v3.9.6: 対応待ち（オレンジグロー）の状態 ---
-    /** 通知文面に「対応待ち」が含まれたら立つ。作業中と同じ120秒の
-     *  期限方式で管理し、優先順位は最下位（承認＞ブラウザ＞作業中＞対応待ち）。 */
+    /** 通知文面に「対応待ち」が含まれたら立つ。120秒の期限方式で
+     *  管理し、優先順位は最下位（承認＞ブラウザ＞作業中＞対応待ち）。
+     *  v3.9.27: 作業中／ブラウザの失効は約30秒（STATUS_EXPIRY_MS）へ
+     *  短縮したが、文面ベース対応待ちの期限はこちらで従来どおり。 */
     private var waitingResponseActive = false
     private var waitingDeadlineElapsedMs = 0L
+
+    // --- v3.9.27: 対応待ちタグ経路の状態（subtask 1260） ---
+    /** 「#対応待ち <ID>」で登録された ID の集合。文面ベース検知
+     *  （waitingResponseActive、120秒タイムアウト）とは独立に保持し、
+     *  解除は「#対応待ち終了 <同じID>」だけ。吹き出しの消去や通常
+     *  通知の受信では解除しない。残っている ID が1つでもあれば
+     *  対応待ちグロー（黄）を出す（優先順位は従来どおり）。 */
+    private val waitingTagIds = LinkedHashSet<String>()
+
+    /** v3.9.27 レビュー修正（subtask 1264、P2-3）: 設定画面の
+     *  手動解除一覧（pendingWaitingTagIds）へ現在の集合を同期する。 */
+    private fun syncPendingWaitingTagIds() {
+        pendingWaitingTagIds = waitingTagIds.toList()
+    }
 
     // --- v3.9.6: ブラウザ完了の既読化（subtask 666） ---
     /** 完了表示中でまだ既読になっていないブラウザタスクのキー。 */
@@ -1935,6 +1951,21 @@ class MascotService : Service() {
     /** 直近の renderGlow の phase（遷移アニメーター側の再描画で使う）。 */
     private var glowLastPhase = 0f
     private var browserCompletionPlaying = false
+
+    // --- v3.9.28 (subtask 1303): グロー下段3色の交互表示 ---
+    /** 下段（青・緑・紫）の回転スケジュール（状態集合と分離した純粋ロジック）。 */
+    private val glowSchedule = GlowSchedule()
+    /** 回転タイマーの予約が入っているか。 */
+    private var glowRotationPending = false
+    /** 1色あたり約2秒で次の色へ進める回転タイマー。 */
+    private val glowRotationRunnable = object : Runnable {
+        override fun run() {
+            glowRotationPending = false
+            if (glowView == null) return
+            glowSchedule.advance()
+            refreshEffect()
+        }
+    }
 
     // --- v3.9.15: 未読メッセージの知らせ（subtask 843、2026-11-21 本人希望） ---
     /** 未読の吹き出しメッセージの件数。吹き出しセッションが終わっても
@@ -2217,8 +2248,24 @@ class MascotService : Service() {
                     // v3.9.22 レビュー6回目修正（subtask 1103、P1・
                     // 988/989）: 開始を届けた通知のキーも渡す（回の
                     // 同一性判定用）
-                    intent.getStringExtra(EXTRA_NOTIFICATION_KEY)
+                    intent.getStringExtra(EXTRA_NOTIFICATION_KEY),
+                    // v3.9.27 レビュー修正（subtask 1264、P2-2）:
+                    // 分類専用の文面（承認バナーの検知だけに使う）
+                    intent.getStringExtra(EXTRA_CLASSIFY_BODY)
                 )
+            }
+            ACTION_CLEAR_LOCAL_WAITING -> {
+                // v3.9.27 レビュー修正（subtask 1264、P2-3）: 設定
+                // 画面からの対応待ちタグの手動解除（非常口）。通常の
+                // 解除は同じ ID の終了タグだけ。自動失効・タイム
+                // アウトでの解除は入れない（本人の確定仕様: 終了
+                // タグが届くまで光り続ける）。
+                val waitingId = intent.getStringExtra(EXTRA_WAITING_ID)
+                if (waitingId != null && waitingTagIds.remove(waitingId)) {
+                    syncPendingWaitingTagIds()
+                    refreshEffect()
+                    refreshAnimState()
+                }
             }
             ACTION_NOTIFICATION_REMOVED -> {
                 // 対象アプリの通知が消えたら作業中表示を解除する（処理完了の目安）。
@@ -2587,7 +2634,10 @@ class MascotService : Service() {
         notificationPostTimeMs: Long = 0L,
         // v3.9.22 レビュー6回目修正（subtask 1103、P1・988/989）:
         // 開始を届けた通知のキー（回の同一性判定用）
-        notificationKey: String? = null
+        notificationKey: String? = null,
+        // v3.9.27 レビュー修正（subtask 1264、P2-2）: 分類専用の
+        // 文面。承認バナーの検知にだけ使い、表示本文は body のまま
+        classifyBody: String? = null
     ) {
         if (kind == KIND_UNKNOWN_TASK || kind == KIND_BROWSER_COMPLETED) return
         // v3.9.22 (subtask 989): 失敗カードは表示・状態に触れない
@@ -2613,15 +2663,51 @@ class MascotService : Service() {
         // 結果とそのまま共有する）。
         val waitingTextPresent =
             title.contains("対応待ち") || body.contains("対応待ち")
+        // v3.9.27 レビュー修正（subtask 1264、P2-3）: 文面ベースの
+        // 対応待ち検知は、文面全体が短い通知（WAITING_TEXT_MAX_CHARS
+        // 字以内）だけに限る。従来は長さ無制限だったため、通常の
+        // 報告文が「対応待ち」という言葉に触れただけで黄色グローが
+        // 出る誤検知が実機で確認された（2026-11-23 12:36 本人
+        // スクショ）。対応待ちの確実な経路はタグ方式（subtask
+        // 1260）で、文面ベースは短い通知文への補助に絞る。
+        val waitingTextShort =
+            (if (body.isNotBlank()) body else title).trim().length <=
+                WAITING_TEXT_MAX_CHARS
         val parsedSpecialEarly =
             if (!isBrowser && !isStatus) {
-                parseNotificationSpecial(title, body)
+                // v3.9.27 レビュー修正（subtask 1264、P2-2）: 分類
+                // 専用の文面がある場合は、承認バナーの検知をそちら
+                // で先に行う。検知した場合の表示本文は元の本文
+                // （parseNotificationSpecial の差し替えと同じ形で
+                // ここでも元の本文全体にする）。
+                val fromClassify = classifyBody?.let {
+                    parseApprovalNotice(it.trim())
+                }
+                if (fromClassify != null) {
+                    val source = (if (body.isNotBlank()) body else title).trim()
+                    if (source.isNotEmpty() &&
+                        source != fromClassify.displayText
+                    ) {
+                        fromClassify.copy(displayText = source)
+                    } else {
+                        fromClassify
+                    }
+                } else {
+                    parseNotificationSpecial(title, body)
+                }
             } else {
                 null
             }
         // v3.9.6: 文面に「対応待ち」があれば対応待ち状態（オレンジ）を立てる
-        if (waitingTextPresent &&
-            parsedSpecialEarly?.kind != SPECIAL_BROWSER_ACTION_START
+        // v3.9.27 (subtask 1260): 対応待ちタグ（開始・終了）は文面
+        // ベースの検知から外す。開始はタグ経路の集合で保持され、
+        // 終了タグの文面にも「対応待ち」が含まれるため、ここで
+        // 文面ベースを立てると終了した直後に120秒だけ黄が残る。
+        // タグの受理は後段の特殊タグ処理で行う。
+        if (waitingTextPresent && waitingTextShort &&
+            parsedSpecialEarly?.kind != SPECIAL_BROWSER_ACTION_START &&
+            parsedSpecialEarly?.kind != SPECIAL_WAITING_START &&
+            parsedSpecialEarly?.kind != SPECIAL_WAITING_END
         ) {
             noteWaitingResponse()
         }
@@ -2737,7 +2823,9 @@ class MascotService : Service() {
                         ) {
                             return
                         }
-                        if (waitingTextPresent) noteWaitingResponse()
+                        if (waitingTextPresent && waitingTextShort) {
+                            noteWaitingResponse()
+                        }
                         val isNew = registerOutcome.result ==
                             BrowserActionRegisterResult.NEW ||
                             registerOutcome.result ==
@@ -2821,6 +2909,37 @@ class MascotService : Service() {
                             bubbleApprovalNotice = true
                         }
                     }
+                    SPECIAL_WAITING_START -> {
+                        // v3.9.27 (subtask 1260): 対応待ちタグの開始。
+                        // ID を集合へ登録する。解除は同じ ID の終了
+                        // タグだけ（タイムアウト・吹き出し消去・通常
+                        // 通知では解除しない）。表示は承認開始と同じ
+                        // 形で、タグを除いた本文があれば割り込んで
+                        // 吹き出しへ出す。
+                        waitingTagIds.add(sp.payload)
+                        syncPendingWaitingTagIds()
+                        refreshEffect()
+                        refreshAnimState()
+                        previewOverride = sp.displayText.ifBlank { "対応待ちが発生しました" }
+                        if (!hidden && !suppressed && sp.displayText.isNotBlank()) {
+                            bubbleText = sp.displayText
+                            bubbleInterrupt = true
+                        }
+                    }
+                    SPECIAL_WAITING_END -> {
+                        // v3.9.27 (subtask 1260): 対応待ちタグの終了。
+                        // 同じ ID の分だけ解除する。他の ID が残って
+                        // いればグローは維持される（resolveEffectKind
+                        // が集合の残りで判定する）。
+                        waitingTagIds.remove(sp.payload)
+                        syncPendingWaitingTagIds()
+                        refreshEffect()
+                        refreshAnimState()
+                        previewOverride = sp.displayText.ifBlank { "対応待ちが終わりました" }
+                        if (!hidden && !suppressed && sp.displayText.isNotBlank()) {
+                            bubbleText = sp.displayText
+                        }
+                    }
                     SPECIAL_DOWNLOAD -> {
                         // ダウンロード完了: 専用カテゴリ（配達アニメ）で出す
                         // v3.9.6: 同一ファイル名＋10分以内の重複は二重表示
@@ -2882,9 +3001,23 @@ class MascotService : Service() {
                 // 制御系・専用カテゴリは作業中／ブラウザ状態に触らない
             }
             else -> {
-                // 通常（完了系）通知の到着は、作業中・ブラウザ表示の解除条件の1つ
-                clearWorkingStatus()
-                clearBrowserStatus()
+                // v3.9.27 (subtask 1259): 通常通知の到着では作業中／
+                // ブラウザ状態を解除しない。従来は通常（完了系）通知の
+                // 到着を両状態の解除条件の1つにしていたため、作業中
+                // カードが通知欄に残っていても、通常メッセージが届いた
+                // 瞬間に作業中（緑）のグローが落ちて未読（紫）へ切り
+                // 替わっていた（Codex先生の相談、2026-11-23）。
+                // 両状態の解除は、定期確認（生存確認）の失効（最後の
+                // 確認から約30秒のタイマー満了）に一本化する。カード
+                // の削除検知でも即時解除しない（同 subtask の設計の
+                // 微修正、2026-11-23 本人指摘：処理中通知は生成の
+                // たびに出て消える断続的なもので、裏で作業が続いて
+                // いても通知が無い時間帯がある。削除は「状態の更新が
+                // 止まった」として扱い、作業が本当に終われば失効で
+                // 自然に消える。SpeechListener の削除分岐のコメント
+                // 参照）。
+                // 通常通知本来の処理（未読カウントの増加・吹き出し
+                // 表示・SpeechListener 側の自動消去）は従来どおり。
             }
         }
         when {
@@ -3005,7 +3138,7 @@ class MascotService : Service() {
 
     /**
      * 作業中状態を最新化する: 作業中アニメーションへ切り替え、
-     * 解除タイマー（最後の更新から120秒）を張り直す。
+     * 解除タイマー（最後の更新から約30秒、STATUS_EXPIRY_MS）を張り直す。
      * 機能2で元の通知が消去されても、この保持状態は影響を受けない。
      * v2.4.2: 通知イベントのほか、SpeechListener の存在確認（ACTION_WORKING_ALIVE）
      * からも呼ばれる。作業が長引いても表示が途切れないよう、確認のたびに
@@ -3027,7 +3160,7 @@ class MascotService : Service() {
     /** v3.8: 作業中状態の解除タイマーを張り直す（世代を進め、期限を記録する）。 */
     private fun armWorkingTimeout() {
         val gen = ++workingStateGen
-        workingDeadlineElapsedMs = SystemClock.elapsedRealtime() + STATUS_TIMEOUT_MS
+        workingDeadlineElapsedMs = SystemClock.elapsedRealtime() + STATUS_EXPIRY_MS
         statusTimeout?.let { handler.removeCallbacks(it) }
         statusTimeout = null
         scheduleWorkingExpiry(gen)
@@ -3054,12 +3187,14 @@ class MascotService : Service() {
 
     /**
      * 作業中状態を解除する: 待機アニメーションへ戻す。
-     * 呼び出し元は「通常通知の到着」「対象通知の消滅（自己消去分は除く。かつ処理中系の
-     * 通知が残っていないことを SpeechListener が確認済み）」「タイムアウト」の
-     * 3経路のみ（仕様書 v2.4 記録の解除条件を v2.4.2 で維持）。
-     * v3.6.4: 消滅経路は種別ごとの独立解除（ACTION_WORKING_REMOVED）が
-     * 本線になり、一括解除（ACTION_NOTIFICATION_REMOVED）は分類できない
-     * 削除のフォールバックだけが使う。
+     * v3.9.27 (subtask 1259) で解除経路を生存確認の失効に一本化した:
+     * 「通常通知の到着」経路に続いて「対象通知の消滅」経路も廃止し、
+     * 実質の呼び出し元は失効（満了ランナブルと期限照合
+     * reconcileStateTimeouts）だけになった。ACTION_WORKING_REMOVED
+     * と一括解除（ACTION_NOTIFICATION_REMOVED）の受け口は互換の
+     * ために残すが、SpeechListener は v3.9.27 から送信しない
+     * （削除は「状態の更新が止まった」として扱う。本人指摘
+     * 2026-11-23、handleSpeech 側のコメント参照）。
      * v3.0: 解除はフラグを落とすだけで、実際の表示は refreshAnimState が
      * 優先順位（ブラウザ・吹き出し状態が残っていればそちら）で決める。
      * v3.8: 解除でも世代を進め、張ってあった満了予約を無効化する。
@@ -3205,23 +3340,74 @@ class MascotService : Service() {
 
     // ---------- v3.8: 状態エフェクト（仕様書 §57） ----------
 
-    /** v3.8: エフェクト種別を現在の状態から解決する（最優先の1種だけ）。 */
-    // v3.9.6: 優先順位は 承認待ち＞ブラウザ完了＞ブラウザ＞作業中＞対応待ち。
-    // 同時に立っても出すのは最優先の色だけ（subtask 690）
-    // v3.9.22 (subtask 987・988): 最上位は承認待ちとブラウザ対応必須の
-    // 合算（hasUrgentAttention）で、色はオレンジ。優先順位は
-    // v3.9.24: 色は承認系=赤 F44336、作業中=緑 00E676 へ変更した。
-    // 承認系＞ブラウザ完了＞ブラウザ作業中＞作業中＞対応待ち＞未読。
-    private fun resolveEffectKind(): Int = when {
-        hasUrgentAttention() -> EFFECT_APPROVAL
-        browserCompletionPlaying -> EFFECT_BROWSER_COMPLETED
-        browserActive -> EFFECT_BROWSER
-        workingActive -> EFFECT_WORKING
-        waitingResponseActive -> EFFECT_WAITING
-        // v3.9.15: 未読の知らせは最下位（subtask 843）。上位の状態が
-        // ある間はそちらが光り、解けてから未読グローが現れる。
-        unreadMessageCount > 0 -> EFFECT_UNREAD
-        else -> EFFECT_NONE
+    /** v3.8: エフェクト種別を現在の状態から解決する。 */
+    // v3.9.24 までの優先順位: 承認系＞ブラウザ完了＞ブラウザ作業中＞
+    // 作業中＞対応待ち＞未読（最優先の1色だけ表示）。
+    // v3.9.28 (subtask 1303): 2段構成へ変更（本人の発案＋Codex先生の
+    // 設計相談 codex_consult_glow_rotation_20261123.md、本人の確定設計）。
+    // 上段＝承認系（赤）・対応待ち（黄）は固定優先で従来どおり奪い合い
+    // させない。下段＝ブラウザ作業中（青）・作業中（緑）・未読（紫）は
+    // 重なったら GlowSchedule で交互表示（回転）する。ブラウザ完了
+    // （水色）は回転に含めず、割り込み・優先表示も付けない（本人の
+    // 決定）。ただし上段の下に置くため、対応待ちとの前後だけ従来から
+    // 入れ替わる（旧: 完了＞対応待ち → 新: 対応待ち＞完了）。
+    private fun resolveEffectKind(): Int {
+        // 状態集合の変化をスケジュールへ取り込む（追加の即時表示、
+        // 消滅時の繰り上げは GlowSchedule 側で判定する）。
+        glowSchedule.updateSet(lowerGlowSet())
+        val upper = when {
+            hasUrgentAttention() -> EFFECT_APPROVAL
+            // v3.9.27 (subtask 1260): 文面ベース（タイムアウト付き）と
+            // タグ経路（ID集合）のどちらかが立っていれば対応待ち
+            waitingResponseActive || waitingTagIds.isNotEmpty() -> EFFECT_WAITING
+            browserCompletionPlaying -> EFFECT_BROWSER_COMPLETED
+            else -> EFFECT_NONE
+        }
+        return if (upper != EFFECT_NONE) {
+            // 上段が点いている間は下段の回転とタイマーを完全に止める。
+            glowSchedule.suspend()
+            stopGlowRotationTimer()
+            upper
+        } else {
+            // 上段が消えたら、保持した回転位置の次の色から再開する
+            // （resume は停止中だった時だけ位置を進める）。
+            val kind = glowSchedule.resume()
+            syncGlowRotationTimer(kind)
+            kind
+        }
+    }
+
+    /**
+     * v3.9.28: 下段（回転対象）の状態集合を返す。EFFECT_* の値は
+     * GlowSchedule の KIND_* と一致させてある（BROWSER=2／WORKING=1／
+     * UNREAD=6）。
+     */
+    private fun lowerGlowSet(): Set<Int> {
+        val set = HashSet<Int>(3)
+        if (browserActive) set.add(EFFECT_BROWSER)
+        if (workingActive) set.add(EFFECT_WORKING)
+        if (unreadMessageCount > 0) set.add(EFFECT_UNREAD)
+        return set
+    }
+
+    /** v3.9.28: 回転タイマーを表示種別に合わせて張る／止める。 */
+    private fun syncGlowRotationTimer(kind: Int) {
+        if (kind != EFFECT_NONE && glowSchedule.isRotating()) {
+            if (!glowRotationPending) {
+                glowRotationPending = true
+                handler.postDelayed(glowRotationRunnable, GLOW_ROTATION_MS)
+            }
+        } else {
+            stopGlowRotationTimer()
+        }
+    }
+
+    /** v3.9.28: 回転タイマーを止める（予約が無ければ何もしない）。 */
+    private fun stopGlowRotationTimer() {
+        if (glowRotationPending) {
+            handler.removeCallbacks(glowRotationRunnable)
+            glowRotationPending = false
+        }
     }
 
     /** 最優先の状態だけを、描画済みの本体に適用する。 */
@@ -3419,6 +3605,9 @@ class MascotService : Service() {
 
     /** v3.9.25: グローの遷移状態を畳む（本体窓の付け直し・失敗時の後片付け用）。 */
     private fun resetGlowTransition() {
+        // v3.9.28: 回転タイマーも一緒に止める（窓の付け直し後に
+        // 古い予約が発火して表示の無いままスケジュールが進むのを防ぐ）。
+        stopGlowRotationTimer()
         glowTransitionAnimator?.cancel()
         glowTransitionAnimator = null
         glowTransitionFraction = 1f
@@ -3484,7 +3673,7 @@ class MascotService : Service() {
 
     /**
      * v3.0: ブラウザ操作中状態を最新化する: ブラウザアニメへ切り替え（最優先）、
-     * アクション文の小窓を更新し、解除タイマー（最後の更新から120秒）を張り直す。
+     * アクション文の小窓を更新し、解除タイマー（最後の更新から約30秒、STATUS_EXPIRY_MS）を張り直す。
      * 通知イベントのほか、SpeechListener の存在確認（ACTION_BROWSER_ALIVE）からも
      * 呼ばれる。作業中状態とは独立に保持され、ブラウザ終了後はその時点で生きている
      * 下位状態（作業中など）へ戻る。
@@ -3524,7 +3713,7 @@ class MascotService : Service() {
     /** v3.8: ブラウザ状態の解除タイマーを張り直す（世代を進め、期限を記録する）。 */
     private fun armBrowserTimeout() {
         val gen = ++browserStateGen
-        browserDeadlineElapsedMs = SystemClock.elapsedRealtime() + STATUS_TIMEOUT_MS
+        browserDeadlineElapsedMs = SystemClock.elapsedRealtime() + STATUS_EXPIRY_MS
         browserTimeout?.let { handler.removeCallbacks(it) }
         browserTimeout = null
         scheduleBrowserExpiry(gen)
@@ -3548,11 +3737,14 @@ class MascotService : Service() {
     }
 
     /**
-     * v3.0: ブラウザ操作中状態を解除する。呼び出し元は「通常通知の到着」
-     * 「対象通知の消滅（ブラウザカードが残っていないことを SpeechListener が
-     * 確認済み）」「タイムアウト」の3経路（作業中状態と同じ考え方）。
-     * v3.6.4: 消滅経路は種別ごとの独立解除（ACTION_BROWSER_REMOVED）が
-     * 本線になり、ブラウザだけを落として作業中表示へ戻れるようになった。
+     * v3.0: ブラウザ操作中状態を解除する。
+     * v3.9.27 (subtask 1259) で解除経路を生存確認の失効に一本化した
+     * （作業中状態と同じ考え方。「通常通知の到着」「対象通知の
+     * 消滅」の両経路を廃止。ACTION_BROWSER_REMOVED の受け口は
+     * 互換のために残すが SpeechListener は送信しない）。
+     * あわせて、ブラウザタスクの完了信号で残りが無くなった場合の
+     * 解除（ACTION_BROWSER_COMPLETED 経路）は、通知の削除ではなく
+     * 明示的な完了の知らせなので従来どおり即時解除する。
      * v3.8: 解除でも世代を進めて満了予約を無効化する。
      * 承認待ちはここでも解除しない（仕様書 §57）。
      */
@@ -7529,7 +7721,8 @@ class MascotService : Service() {
     // プール切替（switchAnimPool / refreshAnimState）に置き換えた。プールが
     // 変わると判定矩形の張り替えと呼吸の組み直しも switchAnimPool 側で行う。
     // 作業中状態の保持・解除タイマーは従来どおり updateWorkingStatus /
-    // clearWorkingStatus（STATUS_TIMEOUT_MS = 120秒）に一元化されている。
+    // clearWorkingStatus に一元化されている（失効は v3.9.27 から
+    // STATUS_EXPIRY_MS = 約30秒）。
 
     /**
      * 呼吸ループ: 待機中はゆっくり、作業中は速い小刻みな上下動にする。
@@ -7735,6 +7928,26 @@ class MascotService : Service() {
         startDragTiltLoop()
     }
 
+    /**
+     * v3.9.27 レビュー修正（subtask 1264、継続P2）: 先行デコードの
+     * 完了を待つ側（playReleaseFromStart のケース2）の一覧。メイン
+     * スレッドだけで触る。先行デコードが進行中のまま到着すると、
+     * 従来は到着側が同じ素材へ2回目のデコードを発行していた
+     * （IME到着時の二重デコード）。到着側は新規デコードを発行せず、
+     * 先行デコードの結果をここで受け取る。
+     */
+    private val releasePrefetchWaiters =
+        mutableListOf<(android.graphics.drawable.Drawable?) -> Unit>()
+
+    private fun drainReleasePrefetchWaiters(
+        drawable: android.graphics.drawable.Drawable?
+    ) {
+        if (releasePrefetchWaiters.isEmpty()) return
+        val waiters = releasePrefetchWaiters.toList()
+        releasePrefetchWaiters.clear()
+        for (waiter in waiters) waiter(drawable)
+    }
+
     /** v3.5.2: 離し素材の先行デコード（未保持・デコード中でなければ開始）。 */
     private fun prefetchReleaseDrawable() {
         if (!assetsAnimated) return
@@ -7743,6 +7956,13 @@ class MascotService : Service() {
         releaseDecodeInFlight = true
         requestDecode(DRAG_RELEASE_RES, { drawable ->
             releaseDecodeInFlight = false
+            // v3.9.27 レビュー修正（subtask 1264、継続P2）: 到着側が
+            // このデコードを待っている場合は、結果をそちらへ渡す
+            // （キャッシュには入れない。到着側が再生に使うため）。
+            if (releasePrefetchWaiters.isNotEmpty()) {
+                drainReleasePrefetchWaiters(drawable)
+                return@requestDecode
+            }
             // v3.9.20 (subtask 942): 静止画フォールバックはキャッシュ
             // しない（ケース1で使うと終了通知が来ず RELEASE が残る。
             // Codex先生レビュー P1-1）。離した時点ではケース2へ進み、
@@ -7763,6 +7983,9 @@ class MascotService : Service() {
             // releaseDecodeInFlight が立ったままになり、以後の先読みが
             // 止まってしまうため、失敗通知で必ず戻す
             releaseDecodeInFlight = false
+            // v3.9.27 レビュー修正（subtask 1264）: 待っている到着側
+            // へも失敗（null）を伝える
+            drainReleasePrefetchWaiters(null)
         })
     }
 
@@ -8654,13 +8877,13 @@ class MascotService : Service() {
         // 見送ったインスタンスは停止して破棄する）
         val myPlayId = releasePlayId
         val myGen = animGen
-        requestDecode(DRAG_RELEASE_RES, { drawable ->
+        fun applyCase2Drawable(drawable: android.graphics.drawable.Drawable) {
             if (releasePlayId != myPlayId || animGen != myGen ||
                 dragPhase != DragPhase.RELEASE ||
                 animPoolKey != POOL_KEY_DRAG_RELEASE
             ) {
                 (drawable as? AnimatedImageDrawable)?.stop()
-                return@requestDecode
+                return
             }
             // v3.9.20 (subtask 942): 静止画フォールバックでは終了通知も
             // 見張りタイマーも来ないため、この素材ではリリースを再生
@@ -8668,7 +8891,7 @@ class MascotService : Service() {
             // （Codex先生レビュー P1-1。検証ケース「静止画だけ成功」）
             if (drawable !is AnimatedImageDrawable) {
                 recoverReleaseWithoutPlayback("static fallback (case2)")
-                return@requestDecode
+                return
             }
             // v3.9.20 (subtask 939): 反映時点で、この再生の素材として
             // 記録し、終了コールバックを現行世代で登録し直す。ここで
@@ -8682,7 +8905,8 @@ class MascotService : Service() {
             // crossfadeToDrawable が旧レイヤーの固定を終えてから解除
             // する（ケース1と対称）。
             crossfadeToDrawable(drawable, DRAG_RELEASE_RES, true, RELEASE_FADE_MS)
-        }, {
+        }
+        fun applyCase2Failure() {
             // v3.9.20 (subtask 942): デコード失敗（アニメーション・
             // 静止画の両方）または実行キューへの投入失敗。終了通知は
             // 永遠に来ないため、まだ同じ世代なら復帰処理へ合流させる
@@ -8693,6 +8917,100 @@ class MascotService : Service() {
             ) {
                 recoverReleaseWithoutPlayback("decode failed (case2)")
             }
+        }
+        // v3.9.27 レビュー修正（subtask 1264、継続P2）: 先行デコード
+        // （prefetchReleaseDrawable）が進行中のまま到着した場合は、
+        // 同じ素材へ2回目のデコードを発行しない。先行デコードの
+        // 結果を待ってケース2として適用する（IME到着時の二重
+        // デコードの解消）。
+        // v3.9.27 再レビュー修正（subtask 1268、継続P2付記）: 完了
+        // 待ちにタイムアウトを入れる。先行デコードの完了通知が
+        // 来ないまま（デコード側の異常など）だと、待ちが永久に
+        // 残りリリースが始まらない。
+        // v3.9.27 再々々々レビュー修正（subtask 1283、継続P2-3）:
+        // タイムアウト時の復帰方法を「新規デコードの再発行」から
+        // 「待ちを打ち切って状態を復帰させる」へ変えた。デコード
+        // は単一スレッドの実行キュー（requestDecode）で動くため、
+        // 先行デコード自体が返らない異常では、同じキューへ積んだ
+        // 再試行も後ろに並ぶだけで進まない（先生の指摘）。復帰は
+        // 世代照合のうえ recoverReleaseWithoutPlayback へ合流
+        // させる。先行デコードが遅れて完了した場合、その結果は
+        // 待ちが取り下げ済みのためキャッシュ経路へ回る（固定素材
+        // のみで、世代固有の解釈は持たない）か、別の再生の待ちへ
+        // 世代照合つきで渡るため、この再生の画面を書き換える
+        // ことはない。
+        if (releaseDecodeInFlight) {
+            Log.d(
+                "ReleasePlay",
+                "case2 waits for in-flight prefetch gen=$releasePlayGeneration"
+            )
+            var prefetchWaitSettled = false
+            val prefetchWaiter: (android.graphics.drawable.Drawable?) -> Unit =
+                { drawable ->
+                    if (!prefetchWaitSettled) {
+                        prefetchWaitSettled = true
+                        if (drawable != null) {
+                            applyCase2Drawable(drawable)
+                        } else {
+                            applyCase2Failure()
+                        }
+                    }
+                }
+            releasePrefetchWaiters.add(prefetchWaiter)
+            handler.postDelayed({
+                if (prefetchWaitSettled) return@postDelayed
+                prefetchWaitSettled = true
+                releasePrefetchWaiters.remove(prefetchWaiter)
+                Log.d(
+                    "ReleasePlay",
+                    "case2 prefetch wait timed out; recover " +
+                        "gen=$releasePlayGeneration"
+                )
+                // v3.9.27 再々々々レビュー修正（subtask 1283、
+                // 継続P2-3）: 再デコードは発行しない（同じ単一
+                // スレッドのキューでは進まない）。まだ同じ世代
+                // なら、待機中の再生を打ち切って状態を復帰させる
+                // （applyCase2Failure と同じ世代照合）。
+                if (releasePlayId == myPlayId && animGen == myGen &&
+                    dragPhase == DragPhase.RELEASE &&
+                    animPoolKey == POOL_KEY_DRAG_RELEASE
+                ) {
+                    recoverReleaseWithoutPlayback(
+                        "prefetch wait timed out (case2)"
+                    )
+                }
+            }, RELEASE_DECODE_WAIT_TIMEOUT_MS)
+            return
+        }
+        // v3.9.27 再々々々レビュー修正（subtask 1283、継続P2-3）:
+        // 直接デコードにも同じ上限を入れる。デコードが返らない
+        // まま（実行キューが詰まる等）だと、成功・失敗どちらの
+        // 通知も来ず RELEASE が残り続ける。タイムアウトしたら
+        // 失敗として復帰させ、遅れて届いた結果は破棄する（成功
+        // 側は settled で弾き、万一すり抜けても applyCase2Drawable
+        // の世代照合で止まる）。
+        var case2Settled = false
+        handler.postDelayed({
+            if (case2Settled) return@postDelayed
+            case2Settled = true
+            Log.d(
+                "ReleasePlay",
+                "case2 decode timed out; recover " +
+                    "gen=$releasePlayGeneration"
+            )
+            applyCase2Failure()
+        }, RELEASE_DECODE_WAIT_TIMEOUT_MS)
+        requestDecode(DRAG_RELEASE_RES, { drawable ->
+            if (case2Settled) {
+                (drawable as? AnimatedImageDrawable)?.stop()
+                return@requestDecode
+            }
+            case2Settled = true
+            applyCase2Drawable(drawable)
+        }, {
+            if (case2Settled) return@requestDecode
+            case2Settled = true
+            applyCase2Failure()
         })
     }
 
@@ -10664,6 +10982,18 @@ class MascotService : Service() {
         // 開始を届けた通知のキー（StatusBarNotification.key）。回の
         // 同一性判定（同じ通知の更新かどうか）に使う
         private const val EXTRA_NOTIFICATION_KEY = "extra_notification_key"
+        // v3.9.27 レビュー修正（subtask 1264、P2-2）: 分類に使った
+        // 文面（代替フィールドの候補）が表示用の本文と別の場合に、
+        // 分類用の文面だけを伝える。サービス側は承認バナーの検知に
+        // だけこれを使い、表示本文は元の本文のままにする（分類に
+        // 使う文面と表示する本文の分離）。
+        private const val EXTRA_CLASSIFY_BODY = "extra_classify_body"
+        // v3.9.27 レビュー修正（subtask 1264、P2-3）: 設定画面から
+        // 対応待ちタグを個別解除する非常口（終了タグが届かなかった
+        // 場合専用。通常の解除は終了タグだけ）
+        private const val ACTION_CLEAR_LOCAL_WAITING =
+            "jp.hiromu.myuchan.mascot.CLEAR_LOCAL_WAITING"
+        private const val EXTRA_WAITING_ID = "extra_waiting_id"
 
         /**
          * v3.7.2: 通知の4状態分類（仕様書 §55）。SpeechListener が投稿時に
@@ -10706,6 +11036,18 @@ class MascotService : Service() {
          * ブラウザ対応必須の解除信号としてだけ使う。
          */
         const val KIND_BROWSER_FAILED = 7
+        /**
+         * v3.9.27 再々々々々々レビュー修正（subtask 1291、新規P2）:
+         * リスナー内部専用の破棄マーカー。サービスへは渡らない。
+         * 墓標に一致した旧進捗（完了済み実行の同一キー更新）を
+         * 終端種別で返して配送へ回すと、完了・失敗の配送がその
+         * 通知自身の投稿時刻で対応必須の解除信号を送り、後から
+         * 始まった新しい要求まで解除してしまう（先生の指摘）。
+         * SpeechListener.applyStickyKind がこの値を返したら、
+         * リスナーは表示・状態・解除のいずれにも使わず、その場
+         * で破棄する。
+         */
+        const val KIND_DISCARD = -1
         /** v3.8: 特殊タグの種別（parseSpecialTag の戻り値用。仕様書 §57）。 */
         const val SPECIAL_APPROVAL_START = 10
         const val SPECIAL_APPROVAL_END = 11
@@ -10734,6 +11076,47 @@ class MascotService : Service() {
         /** v3.9.15: 承認通知として照合する文面の長さ上限（subtask 895）。
          *  長い通常メッセージに同句が引用される誤検知を抑えるため。 */
         const val APPROVAL_NOTICE_TEXT_MAX_CHARS = 120
+        /**
+         * v3.9.27 (subtask 1260): 対応待ちの開始・終了タグ。形式は
+         * 承認タグと同じ「#対応待ち <ID> [本文]」と
+         * 「#対応待ち終了 <ID> [本文]」。ID が空のものは承認タグと
+         * 同じく無効入力として扱う。タグ経路の対応待ちは文面ベース
+         * 検知（120秒タイムアウト）とは別に ID の集合で保持し、
+         * 終了タグでしか解除しない。
+         */
+        const val SPECIAL_WAITING_START = 16
+        const val SPECIAL_WAITING_END = 17
+        /** v3.9.27 レビュー修正（subtask 1264、P2-3）: 文面ベースの
+         *  対応待ち検知を適用する文面の長さ上限。長い報告文が
+         *  「対応待ち」の語に触れただけで誤検知するのを防ぐ。
+         *  承認バナーの上限（120字）と同じ値に揃える。 */
+        const val WAITING_TEXT_MAX_CHARS = 120
+
+        /** v3.9.27 レビュー修正（subtask 1264、P2-3）: 未解決の
+         *  対応待ちタグIDの一覧（設定画面の手動解除用）。サービス
+         *  側の waitingTagIds と同期する。 */
+        @Volatile
+        var pendingWaitingTagIds: List<String> = emptyList()
+            private set
+
+        /**
+         * v3.9.27 レビュー修正（subtask 1264、P2-3）: 設定画面から
+         * 対応待ちタグを個別に手動解除する非常口。終了タグが届か
+         * なかった場合専用で、通常の解除は終了タグだけ（自動失効
+         * やタイムアウトでの解除は入れない）。
+         */
+        fun clearLocalWaitingTag(context: Context, id: String) {
+            if (!isRunning) return
+            val intent = Intent(context, MascotService::class.java).apply {
+                action = ACTION_CLEAR_LOCAL_WAITING
+                putExtra(EXTRA_WAITING_ID, id)
+            }
+            try {
+                context.startService(intent)
+            } catch (e: RuntimeException) {
+                Log.w("MascotService", "Unable to clear waiting display", e)
+            }
+        }
 
         const val NOTIF_FGS_ID = 1001
         const val NOTIF_RECALL_ID = 1002
@@ -10778,6 +11161,11 @@ class MascotService : Service() {
          *  範囲で自然に見える中間として 300ms を採用。 */
         private const val GLOW_TRANSITION_MS = 300L
 
+        /** v3.9.28 (subtask 1303): グロー下段3色の交互表示で、1色を
+         *  表示する時間（ms）。色数によらず約2秒で統一する（本人の
+         *  決定。Codex先生の調整可能範囲 1.8〜2.5秒の内側）。 */
+        private const val GLOW_ROTATION_MS = 2_000L
+
         /** v3.8: 状態エフェクトの種別（仕様書 §57）。 */
         private const val EFFECT_NONE = 0
         private const val EFFECT_WORKING = 1
@@ -10819,6 +11207,19 @@ class MascotService : Service() {
          *  ため、窓は実尺より十分に小さく取る。 */
         private const val RELEASE_STALE_END_WINDOW_MS = 500L
 
+        /** v3.9.27 再レビュー修正（subtask 1268、継続P2付記）:
+         * ケース2がデコードの完了を待つ時間の上限。先行デコード
+         * はドラッグ開始・スライド開始の時点で始まっており、到着
+         * 時点では通常ほぼ完了している。3秒待っても来なければ
+         * デコード側の異常とみなす。
+         * v3.9.27 再々々々レビュー修正（subtask 1283、継続P2-3）:
+         * 先行デコード待ちと直接デコードの両方に使うよう名前を
+         * RELEASE_DECODE_WAIT_TIMEOUT_MS へ改めた。タイムアウト
+         * 時は再デコードせず、待機中の再生を打ち切って状態を
+         * 復帰させる（同じ単一スレッドのキューへの再試行は、
+         * 先行デコード自体が返らない異常では進まないため）。 */
+        private const val RELEASE_DECODE_WAIT_TIMEOUT_MS = 3_000L
+
         private const val FG_POLL_INTERVAL_MS = 900L
         /** v3.9.22 (subtask 1051): 前面判定の初回ポーリングの遡り幅。 */
         private const val FG_INITIAL_LOOKBACK_MS = 24 * 60 * 60 * 1000L
@@ -10836,6 +11237,18 @@ class MascotService : Service() {
 
         /** v2.4: 作業中表示の解除タイムアウト（最後の状態更新からこの時間で待機へ戻す）。 */
         private const val STATUS_TIMEOUT_MS = 120_000L
+        /**
+         * v3.9.27 (subtask 1259): 作業中／ブラウザ状態の失効までの猶予
+         * （最後の生存確認からこの時間で解除する）。当初は先生処方の
+         * 約120秒（STATUS_TIMEOUT_MS と同値）で設計したが、本人の
+         * 希望「理想はリアルタイムで、今作業してるかしてないかの
+         * 実態を知りたいだけ」（2026-11-23）で約30秒に短縮した。
+         * 文面ベース対応待ちのタイムアウト（STATUS_TIMEOUT_MS）は
+         * 別機能のため従来どおり120秒。定期存在確認の間隔
+         * （SpeechListener 側 15秒）は、この窓の中で生きている
+         * カードを複数回再確認できる値に合わせている。
+         */
+        private const val STATUS_EXPIRY_MS = 30_000L
         /** v3.9.22 (subtask 996): ステータス小窓の短時間表示の上限。
          *  基本は吹き出しと同じ長さ計算（4秒＋文字数）だが、常駐廃止が
          *  目的のため上限はこちらで別に絞る。 */
@@ -11360,7 +11773,12 @@ class MascotService : Service() {
                 "ダウンロード完了" to SPECIAL_DOWNLOAD,
                 // v3.9.22 (subtask 988): ブラウザ対応必須の開始・終了
                 "ブラウザ対応必須" to SPECIAL_BROWSER_ACTION_START,
-                "ブラウザ対応終了" to SPECIAL_BROWSER_ACTION_END
+                "ブラウザ対応終了" to SPECIAL_BROWSER_ACTION_END,
+                // v3.9.27 (subtask 1260): 対応待ちの開始・終了。
+                // 承認系と同じ else 側の解析（先頭トークン＝ID、
+                // 残り＝表示本文、IDなしは無効入力）へ流す
+                "対応待ち" to SPECIAL_WAITING_START,
+                "対応待ち終了" to SPECIAL_WAITING_END
             )
             for ((word, kind) in words) {
                 for (form in listOf("#$word", "＃$word", word)) {
@@ -11449,6 +11867,23 @@ class MascotService : Service() {
 
         /** Museの通知は文頭ラベルとファイル名がタイトル・本文に分かれることがある。 */
         private fun parseNotificationSpecial(title: String, body: String): SpecialTag? {
+            val result = parseNotificationSpecialRaw(title, body) ?: return null
+            if (result.kind != SPECIAL_APPROVAL_NOTICE) return result
+            // v3.9.27 レビュー修正（subtask 1264、P2-2）: 分類に使った
+            // 文面と表示する本文を分ける。承認バナーで検知した場合の
+            // 表示本文は、バナーの行そのものではなく元の本文（空なら
+            // タイトル）全体にする。タイトル側で検知した形では元の
+            // 本文にある操作依頼が、行単位で検知した形では説明文を
+            // 含む本文全体が、吹き出しと呼び戻し通知に残るようにする。
+            val source = (if (body.isNotBlank()) body else title).trim()
+            return if (source.isNotEmpty() && source != result.displayText) {
+                result.copy(displayText = source)
+            } else {
+                result
+            }
+        }
+
+        private fun parseNotificationSpecialRaw(title: String, body: String): SpecialTag? {
             if (body.isBlank()) {
                 return parseSpecialTag(title.trim())
                     ?: parseApprovalNotice(title.trim())
@@ -11481,17 +11916,157 @@ class MascotService : Service() {
          * 誤検知しても次の通常メッセージ到着で解除される（v3.9.6(b)）
          * ため、影響は一時的な黄色グローに留まる。要求IDは持たない
          * ため、固定の合成IDで登録する。表示本文は通知文面そのもの。
+         * v3.9.27 (subtask 1210): 行単位の照合を追加した。承認バナーの
+         * 文言と説明文が同じ本文に入って合計が 120 字を超える形
+         * （1196 の残候補 (b)）では、従来の全文照合が長さ上限で外れ、
+         * 承認が通常通知に落ちていた。全文が上限以内で一致しない
+         * 場合は、行ごとに切り分け、各行が上限以内で中核句を含む
+         * 場合も承認として拾う。行単位でも上限は維持するため、
+         * 長文の引用行は従来どおり対象外。
+         * v3.9.27 レビュー修正（subtask 1264、P2-2）: 部分一致は
+         * やめ、確認済みのバナー文型への「行全体」の一致に絞った
+         * （isApprovalBannerLine）。従来の部分一致では、長文中の
+         * 短い引用行（「承認を得る必要があります」は表示例です）
+         * まで拾っていた。例示・疑問形の行と、引用符の外側に文が
+         * 続く引用行は、文型の形をしていても要求そのものではなく
+         * 会話での言及とみなして除外する（ブラウザ対応必須の定型
+         * 照合と同じ考え方）。行全体が引用符で囲まれているだけの
+         * 行は、囲みを外して照合する（subtask 1268、P2-2）。
+         * 表示本文はこの関数の戻り値ではなく、呼び出し側
+         * （parseNotificationSpecial）が元の本文全体へ差し替える
+         * （分類に使う文面と表示する本文の分離）。
          */
         private fun parseApprovalNotice(text: String): SpecialTag? {
             val trimmed = text.trim()
-            if (trimmed.isEmpty() ||
-                trimmed.length > APPROVAL_NOTICE_TEXT_MAX_CHARS
-            ) return null
-            if (!trimmed.contains(APPROVAL_NOTICE_PHRASE)) return null
-            return SpecialTag(
-                SPECIAL_APPROVAL_NOTICE, APPROVAL_NOTICE_REQUEST_ID, trimmed
-            )
+            if (trimmed.isEmpty()) return null
+            // v3.9.27 再々々々レビュー修正（subtask 1283、継続P2-2）:
+            // 全文照合でも引用符を含む文は照合対象にしない（行単位
+            // 照合と扱いを揃えた）。1268 で入れた引用符剥がしは
+            // 「文面全体が引用行だけ」の形を強い形として残して
+            // いたが、その形は実機で確認された本物のバナー
+            // （引用符なし2形式）には無く、通常返信がバナー文を
+            // 1行だけ引用した形と区別がつかない（先生の指摘）。
+            // 検知の本命はタグ方式で、バナー検知は補助のため、
+            // 引用符で囲まれた形は言及として外す。判定の実体は
+            // isApprovalBannerLine 側（引用符を含む行・文は一律に
+            // 対象外）にある。
+            if (trimmed.length <= APPROVAL_NOTICE_TEXT_MAX_CHARS &&
+                isApprovalBannerLine(trimmed)
+            ) {
+                return SpecialTag(
+                    SPECIAL_APPROVAL_NOTICE, APPROVAL_NOTICE_REQUEST_ID, trimmed
+                )
+            }
+            for (line in trimmed.lineSequence()) {
+                val segment = line.trim()
+                if (segment.isEmpty() ||
+                    segment.length > APPROVAL_NOTICE_TEXT_MAX_CHARS
+                ) continue
+                // v3.9.27 再々々レビュー修正（subtask 1278、P2-2）:
+                // 行単位の照合では、引用符を含む行は言及・引用と
+                // みなして照合対象にしない。
+                // v3.9.27 再々々々レビュー修正（subtask 1283、
+                // 継続P2-2）: 全文照合も同じ扱いに揃えた（上の
+                // 全文照合のコメントを参照）。引用符剥がしは廃止し、
+                // 引用符を含む行・文は全文・行単位のどちらでも
+                // 照合対象にしない。
+                if (!isApprovalBannerLine(segment)) {
+                    continue
+                }
+                return SpecialTag(
+                    SPECIAL_APPROVAL_NOTICE, APPROVAL_NOTICE_REQUEST_ID, segment
+                )
+            }
+            return null
         }
+
+        /**
+         * v3.9.27 レビュー修正（subtask 1264、P2-2）: 1行が確認済みの
+         * 承認バナー文型そのものかどうか。句読点・空白を取り除いた
+         * 形で定型全体と照合する（ブラウザ対応必須の定型照合と
+         * 同じ方式）。例示で始まる行、疑問形で終わる行は、言及・
+         * 例文とみなして除外する。
+         * v3.9.27 再レビュー修正（subtask 1268、P2-2）:
+         * (1) 引用符の扱いを見直した。1264 では引用符を含む行を
+         * 一律に除外していたため、バナー文面そのものが引用符で
+         * 囲まれて届く形まで承認として拾えなかった。行全体が
+         * 1組の引用符で囲まれているだけの行は、囲みを外して
+         * 照合する。引用符の外側に文が続く行（「…」は表示例
+         * です／「…」という表示 等）や、引用符が行の途中から
+         * 始まる行は、引用・言及とみなして従来どおり除外する。
+         * 内側に別の引用符が残る行（二重引用）も言及の可能性が
+         * 高いため除外する。
+         * (2) 正規化は、除去する文字を列挙する方式をやめ、文字と
+         * 数字以外（句読点・全角記号・空白・改行を含む）を全て
+         * 取り除く方式にした。列挙方式では「（）」「【】」等の
+         * 未列挙の記号が残って文型が外れる偽陰性があった。
+         * v3.9.27 再々々レビュー修正（subtask 1278、P2-2）:
+         * 引用符剥がしを許すかどうかを allowQuotedLine で受ける。
+         * 通知文全体への照合（強い形）では従来どおり許し、複数行
+         * の行単位照合では許さない（引用符を含む行は言及として
+         * 除外する）。詳細は parseApprovalNotice 側のコメントを
+         * 参照。
+         * v3.9.27 再々々々レビュー修正（subtask 1283、継続P2-2）:
+         * 引用符剥がし自体を廃止した。全文照合・行単位照合の
+         * どちらでも、引用符（「」『』）を含む行・文は言及・引用
+         * として照合対象にしない。実機で確認された本物のバナー
+         * 2形式はいずれも引用符なしで、引用符で囲まれた形は
+         * 通常返信がバナー文を引用した形と区別がつかないため
+         * （先生の指摘）。allowQuotedLine 引数もあわせて廃止した。
+         * v3.9.27 再々々々々レビュー修正（subtask 1287、補足）:
+         * 引用符ガードの対象に “” ‘’ と半角の " ' も加えた。
+         * 正規化（文字と数字以外を全て除去）がこれらの囲みも剥が
+         * してしまうため、「」『』だけでは同じ偽陽性が残っていた。
+         * v3.9.27 再々々々々々レビュー修正（subtask 1291、確認
+         * 事項）: Markdown の引用行（行頭の >）も言及として対象
+         * 外に加えた。正規化は > も剥がすため、引用符なしの
+         * Markdown 引用が文型に一致する偽陽性が残っていた。
+         */
+        private fun isApprovalBannerLine(line: String): Boolean {
+            if (line.startsWith("例：") || line.startsWith("例:")) return false
+            if (line.endsWith("？") || line.endsWith("?")) return false
+            // v3.9.27 再々々々々レビュー修正（subtask 1287、補足）:
+            // 引用符ガードの対象を「」『』以外へ広げた。下の正規化は
+            // 文字と数字以外を全て取り除くため、「“…”」や半角の
+            // "…" で囲まれた引用行でも、囲みが剥がれて文型に一致
+            // してしまう偽陽性があった（先生の補足指摘）。引用符の
+            // 類を含む行・文は言及・引用として一律に対象外にする。
+            // 本物のバナー（実機確認済みの2形式）は引用符の類を
+            // 含まないため、この拡張で取りこぼしは生じない。
+            if (line.contains('「') || line.contains('」') ||
+                line.contains('『') || line.contains('』') ||
+                line.contains('“') || line.contains('”') ||
+                line.contains('‘') || line.contains('’') ||
+                line.contains('"') || line.contains('\'')
+            ) return false
+            // v3.9.27 再々々々々々レビュー修正（subtask 1291、確認
+            // 事項）: Markdown の引用行（行頭の >）も言及として
+            // 対象外にする。下の正規化は > も剥がしてしまうため、
+            // 「> みゅーちゃんさんは承認を得る必要があります」が
+            // 文型に一致して承認に化ける偽陽性があった（先生の
+            // 確認事項）。引用符ガードと同じ考え方で、全文照合
+            // （引数が文面全体）ではいずれかの行が引用行なら全体
+            // を対象外にし、行単位照合ではその行だけを対象外に
+            // する。本物のバナー（実機確認済みの2形式）は引用行
+            // を含まないため、取りこぼしは生じない。
+            if (line.lineSequence().any {
+                    it.trimStart().startsWith(">")
+                }
+            ) return false
+            val normalized = line.filter { it.isLetterOrDigit() }
+            return APPROVAL_NOTICE_TEMPLATE.matches(normalized)
+        }
+
+        /**
+         * v3.9.27 レビュー修正（subtask 1264、P2-2）: 確認済みの
+         * 承認バナー文型（句読点・空白を取り除いた形で照合）。
+         * 実機で確認された文面は「みゅーちゃんさんは承認を得る
+         * 必要があります」で、名前部分（〜さんは）は変わりうる
+         * ため任意にし、それ以外の部分は全文一致を必須にする。
+         */
+        private val APPROVAL_NOTICE_TEMPLATE = Regex(
+            """(?:.{1,24}さんは)?承認を得る必要があります"""
+        )
 
         /**
          * v3.9.22: ブラウザ対応必須の補助検知（subtask 988、Codex先生の
@@ -11571,6 +12146,98 @@ class MascotService : Service() {
         private const val BROWSER_ACTION_TEXT_MAX_CHARS = 120
 
         /**
+         * v3.9.27 再レビュー修正（subtask 1268、P2-1）: 終端判定
+         * （isBrowserSuccess／isBrowserFailure）用の先頭行。末尾の
+         * 句読点と省略記号は落とす（表現揺れの吸収）。
+         */
+        private fun terminalFirstLine(text: String): String {
+            return text.trim().lineSequence().first().trim()
+                .trimEnd('.', '。', '!', '！', '…')
+        }
+
+        /**
+         * v3.9.27 再レビュー修正（subtask 1268、P2-1）: 終端判定用の
+         * 全行。行全体が引用符で囲まれているだけの行は、囲みを外して
+         * から照合する（引用符付きで届く終端行への対処）。引用符の
+         * 外側に文が続く行は囲みとみなさず、そのままでは文型に
+         * 一致しないため言及として扱われる。
+         */
+        private fun terminalStatusLines(text: String): List<String> =
+            text.trim().lineSequence().map { raw ->
+                var line = raw.trim()
+                if (line.length >= 2) {
+                    val close = when (line.first()) {
+                        '「' -> '」'
+                        '『' -> '』'
+                        '"' -> '"'
+                        '“' -> '”'
+                        else -> null
+                    }
+                    if (close != null && line.last() == close) {
+                        line = line.substring(1, line.length - 1).trim()
+                    }
+                }
+                line.trimEnd('.', '。', '!', '！', '…')
+            }.filter { it.isNotEmpty() }.toList()
+
+        /**
+         * v3.9.27 再レビュー修正（subtask 1268、P2-1）: 終端判定を
+         * 先頭行以外へ広げてよい「カード形」の通知かどうか。
+         * v3.9.27 再々レビュー修正（subtask 1272、P2-2）: 1268 の
+         * 条件（タイトルにブラウザの語を含む／本文の先頭行に
+         * ブラウザの語を含む）は緩すぎた。ブラウザが話題の会話
+         * タイトルや、ブラウザに触れる文で始まる通常の返信まで
+         * カード形になり、全行照合＋引用符剥がしによって、返信の
+         * 途中行にある引用された完了語（ユーザーの入力内容の
+         * 「作業完了」等）まで終端に化ける経路があった。そのため
+         * カード形は「強い形」だけに限る: タイトル／本文の先頭行が
+         * ブラウザラベルそのもの、またはラベル付きの状態行
+         * （成功／失敗ヘッダー）であること。実カードはタイトルが
+         * 状態名（Browser／ブラウザ）であり、この形に収まる。
+         * 強い形でない通知は従来どおり先頭行だけを見る（親版の
+         * 挙動そのもの）ため、途中行の引用が終端に化ける経路は
+         * 塞がれる。引用符剥がし（terminalStatusLines）も強い形の
+         * 展開時にだけ効く。
+         */
+        private fun isTerminalCardShaped(
+            title: String,
+            firstTitleLine: String,
+            firstBodyLine: String
+        ): Boolean {
+            if (BROWSER_LABEL.matches(firstTitleLine)) return true
+            if (BROWSER_LABEL.matches(firstBodyLine)) return true
+            if (BROWSER_SUCCESS_HEADER.matches(firstTitleLine) ||
+                BROWSER_FAILURE_HEADER_STRICT.matches(firstTitleLine) ||
+                BROWSER_SUCCESS_HEADER.matches(firstBodyLine) ||
+                BROWSER_FAILURE_HEADER_STRICT.matches(firstBodyLine)
+            ) return true
+            return false
+        }
+
+        /**
+         * v3.9.27 再レビュー修正（subtask 1268、P2-1）: ブラウザ
+         * ラベル行と失敗ステータス行の組み合わせ判定。タイトル／
+         * 本文に分かれている形に加え、同じフィールド内で行が
+         * 分かれている形（例: 本文1行目「Browser」・2行目
+         * 「Failed」）も含める。片方だけでは一致しない。
+         */
+        private fun terminalFailureCombo(
+            tLines: List<String>,
+            bLines: List<String>
+        ): Boolean {
+            val labelT = tLines.any { BROWSER_LABEL.matches(it) }
+            val labelB = bLines.any { BROWSER_LABEL.matches(it) }
+            val statusT = tLines.any {
+                BROWSER_FAILURE_STATUS_ONLY.matches(it)
+            }
+            val statusB = bLines.any {
+                BROWSER_FAILURE_STATUS_ONLY.matches(it)
+            }
+            return (labelT && statusB) || (labelB && statusT) ||
+                (labelT && statusT) || (labelB && statusB)
+        }
+
+        /**
          * v3.9.22: ブラウザタスクの失敗・キャンセル・タイムアウトの
          * 検知（subtask 989）。成功判定（isBrowserSuccess）と同じく
          * タイトル・本文の先頭行だけを照合する。用途は同じタスクの
@@ -11581,24 +12248,36 @@ class MascotService : Service() {
          * みます。」）まで失敗カードに落ちていた。ブラウザラベルを
          * 必須とする厳格ヘッダーに限定し、ブラウザ固有の通知と
          * 確認できる場合だけを失敗とみなす。
+         * v3.9.27 再レビュー修正（subtask 1268、P2-1）: 先頭行だけ
+         * では、失敗行が最終行などにあるカードで終端（墓標）を
+         * 取りこぼす。カード形の通知では全行を対象に広げる。
+         * 照合は厳格ヘッダー（行頭ラベル必須）と組み合わせ判定
+         * だけに限るため、文中の言及では一致しない。
          */
         fun isBrowserFailure(title: String, body: String): Boolean {
-            fun statusLine(text: String): String = text.trim().lineSequence().first()
-                .trim().trimEnd('.', '。', '!', '！')
-            val t = statusLine(title)
-            val b = statusLine(body)
-            if (BROWSER_FAILURE_HEADER_STRICT.matches(t) ||
-                BROWSER_FAILURE_HEADER_STRICT.matches(b)
+            val tFirst = terminalFirstLine(title)
+            val bFirst = terminalFirstLine(body)
+            val cardShaped = isTerminalCardShaped(title, tFirst, bFirst)
+            val tLines = if (cardShaped) {
+                terminalStatusLines(title)
+            } else {
+                listOf(tFirst)
+            }
+            val bLines = if (cardShaped) {
+                terminalStatusLines(body)
+            } else {
+                listOf(bFirst)
+            }
+            if (tLines.any { BROWSER_FAILURE_HEADER_STRICT.matches(it) } ||
+                bLines.any { BROWSER_FAILURE_HEADER_STRICT.matches(it) }
             ) return true
             // v3.9.22 再レビュー修正（subtask 1079、P1・989）: ブラウザ
             // ラベルと失敗ステータスがタイトル／本文に分かれている形
             // （タイトル「Browser」・本文「Failed」）も、組み合わせで
             // 失敗と判定する。片方だけ（ラベルだけ・失敗の語だけ）では
-            // 従来どおり失敗にしない。
-            return (BROWSER_LABEL.matches(t) &&
-                BROWSER_FAILURE_STATUS_ONLY.matches(b)) ||
-                (BROWSER_LABEL.matches(b) &&
-                    BROWSER_FAILURE_STATUS_ONLY.matches(t))
+            // 従来どおり失敗にしない。同じフィールド内で行が分かれて
+            // いる形も組み合わせに含める（subtask 1268）。
+            return terminalFailureCombo(tLines, bLines)
         }
 
         /**
@@ -11663,8 +12342,13 @@ class MascotService : Service() {
 
         private const val BROWSER_STATUS_LABEL =
             """(?:Browser\b(?:\s+(?:task|work|operation)\b)?|ブラウザー?(?:の?(?:作業|操作|タスク))?)"""
+        // v3.9.27 再レビュー修正（subtask 1268、P2-1）: 成功ステータスの
+        // 表現揺れを広げた（complete／done／完了いたしました／作業完了／
+        // タスク完了）。いずれも行全体一致とブラウザラベルの文脈が前提で、
+        // 文中の言及では一致しない。incomplete は complete の代替には
+        // 当たらない（照合位置の先頭文字が異なる）ため誤検知しない。
         private const val SUCCESS_STATUS =
-            """(?:(?:successfully\s+)?completed(?:\s+(?:the\s+)?task)?(?:\s+successfully)?|succeeded|(?:正常に)?完了(?:しました)?)"""
+            """(?:(?:successfully\s+)?completed?(?:\s+(?:the\s+)?task)?(?:\s+successfully)?|succeeded|done|(?:正常に)?完了(?:しました|いたしました)?|(?:作業|タスク)完了(?:しました|いたしました)?)"""
         private val BROWSER_LABEL = Regex(BROWSER_STATUS_LABEL, RegexOption.IGNORE_CASE)
         private val BROWSER_SUCCESS_STATUS = Regex(SUCCESS_STATUS, RegexOption.IGNORE_CASE)
         private val BROWSER_SUCCESS_HEADER = Regex(
@@ -11691,10 +12375,16 @@ class MascotService : Service() {
             """(?i)(?:partially\b|with\s+(?:an?\s+)?errors?\b|一部失敗|エラー).*"""
         )
 
-        /** 成功の状態行を検出する。通常の本文中の語句やブラウザの消滅は成功に含めない。 */
+        /**
+         * 成功の状態行を検出する。通常の本文中の語句やブラウザの
+         * 消滅は成功に含めない。
+         * v3.9.27 再レビュー修正（subtask 1268、P2-1）: 終端の成功行
+         * も先頭行とは限らないため、カード形の通知では全行を対象に
+         * する（isBrowserFailure と同じ広げ方）。先頭行への失敗除外
+         * （ラベル任意の広い文型）は従来どおり維持し、加えて厳格な
+         * 失敗判定に一致する文面は成功にしない（失敗優先）。
+         */
         private fun isBrowserSuccess(title: String, body: String): Boolean {
-            fun statusLine(text: String): String = text.trim().lineSequence().first()
-                .trim().trimEnd('.', '。', '!', '！')
             fun matchesSuccess(line: String, pattern: Regex): Boolean {
                 if (pattern.matches(line)) return true
                 // 完了ラベルの区切りだけを探す。長い返答の本文は走査しない。
@@ -11706,13 +12396,42 @@ class MascotService : Service() {
                 }
                 return false
             }
-            val t = statusLine(title)
-            val b = statusLine(body)
-            if (BROWSER_FAILURE_HEADER.matches(t) || BROWSER_FAILURE_HEADER.matches(b)) return false
-            val browserTitle = BROWSER_LABEL.matches(t) || isBrowserNotification(t, "")
-            return matchesSuccess(t, BROWSER_SUCCESS_HEADER) || matchesSuccess(b, BROWSER_SUCCESS_HEADER) ||
-                (browserTitle && matchesSuccess(b, BROWSER_SUCCESS_STATUS)) ||
-                (BROWSER_LABEL.matches(b) && matchesSuccess(t, BROWSER_SUCCESS_STATUS))
+            val tFirst = terminalFirstLine(title)
+            val bFirst = terminalFirstLine(body)
+            if (BROWSER_FAILURE_HEADER.matches(tFirst) ||
+                BROWSER_FAILURE_HEADER.matches(bFirst)
+            ) return false
+            if (isBrowserFailure(title, body)) return false
+            val cardShaped = isTerminalCardShaped(title, tFirst, bFirst)
+            val tLines = if (cardShaped) {
+                terminalStatusLines(title)
+            } else {
+                listOf(tFirst)
+            }
+            val bLines = if (cardShaped) {
+                terminalStatusLines(body)
+            } else {
+                listOf(bFirst)
+            }
+            val browserTitle = BROWSER_LABEL.matches(tFirst) ||
+                isBrowserNotification(tFirst, "")
+            return tLines.any { matchesSuccess(it, BROWSER_SUCCESS_HEADER) } ||
+                bLines.any { matchesSuccess(it, BROWSER_SUCCESS_HEADER) } ||
+                (browserTitle && bLines.any {
+                    matchesSuccess(it, BROWSER_SUCCESS_STATUS)
+                }) ||
+                (bLines.any { BROWSER_LABEL.matches(it) } &&
+                    tLines.any {
+                        matchesSuccess(it, BROWSER_SUCCESS_STATUS)
+                    }) ||
+                (tLines.any { BROWSER_LABEL.matches(it) } &&
+                    tLines.any {
+                        matchesSuccess(it, BROWSER_SUCCESS_STATUS)
+                    }) ||
+                (bLines.any { BROWSER_LABEL.matches(it) } &&
+                    bLines.any {
+                        matchesSuccess(it, BROWSER_SUCCESS_STATUS)
+                    })
         }
 
         /** 同じ通知枠を再利用するアプリでは、明示的な実行中通知を次の作業の開始として扱う。 */
@@ -11862,13 +12581,26 @@ class MascotService : Service() {
          * v2.4.2: 通知が「状態」通知かどうか。本文があれば本文だけで判定し、
          * 本文が空の場合だけタイトルで判定する（v2.4 までの抽出優先順位を踏襲）。
          * これにより、長い通常メッセージはタイトルに何が入っていても吹き出しへ回る。
+         * v3.9.27 (subtask 1210): 本文が短いカード形
+         * （STATUS_TEXT_MAX_CHARS 字以内）の場合だけ、タイトルの
+         * 状態文もあわせて見るよう緩めた。本文優先の原則は維持し、
+         * 長い本文は従来どおりタイトルを見ない。従来はタイトル
+         * 「作業中」・本文「内容を確認しています」のような、状態名が
+         * タイトル側に分かれたカードが本文だけの判定で normal に
+         * 落ちていた（先生の指摘）。本文が短い通知はチャット返信の
+         * 長文ではなくカード形とみなせるため、この範囲では
+         * タイトル側の状態文も拾う。
          */
         fun isStatusNotification(title: String, body: String): Boolean {
-            return if (body.isNotBlank()) {
-                isStatusText(body)
-            } else {
-                isStatusText(title)
+            if (body.isNotBlank()) {
+                if (isStatusText(body)) return true
+                val bodyText = body.replace('\n', ' ').trim()
+                if (bodyText.length <= STATUS_TEXT_MAX_CHARS) {
+                    return isStatusText(title)
+                }
+                return false
             }
+            return isStatusText(title)
         }
 
         /** v3.7.1: 自動消去の安全ガードに使うタスクカードらしい語（§54）。 */
@@ -12266,7 +12998,10 @@ class MascotService : Service() {
             taskId: String? = null, postTimeMs: Long = 0L,
             // v3.9.22 レビュー6回目修正（subtask 1103、P1・988/989）:
             // 元通知のキー（回の同一性判定用）
-            notificationKey: String? = null
+            notificationKey: String? = null,
+            // v3.9.27 レビュー修正（subtask 1264、P2-2）: 分類に
+            // 使った文面が表示本文と別の場合の分類専用文面
+            classifyBody: String? = null
         ) {
             if (!Prefs.isResidentEnabled(context)) return
             val intent = Intent(context, MascotService::class.java).apply {
@@ -12274,6 +13009,7 @@ class MascotService : Service() {
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_BODY, body)
                 putExtra(EXTRA_KIND, kind)
+                if (classifyBody != null) putExtra(EXTRA_CLASSIFY_BODY, classifyBody)
                 // v3.9.22 (subtask 988): ブラウザ対応必須の要求をタスクへ
                 // ひもづけるため、通知から読めたタスクIDも渡す
                 if (taskId != null) putExtra(EXTRA_TASK_ID, taskId)
