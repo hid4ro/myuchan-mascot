@@ -6609,13 +6609,11 @@ class MascotService : Service() {
         R.drawable.anim_drag_grab -> 542L
         R.drawable.anim_drag_move -> 2_708L
         // リリース素材は v3.9.16 版（v3.5.2 の67フレームカット版、
-        // 2,791ms）だった。v3.9.17 で種素材の全125フレーム逆再生構成
+        // 2,791ms）。v3.9.17 で種素材の全125フレーム逆再生構成
         // （5,208ms、subtask 922）へ作り替えたが、本人の実機指摘
         // （逆再生になっていない・大きさが変わった）により
         // v3.9.16 版へ復元した（2026-11-22、subtask 930）。
-        // v3.9.31: 第8陣 var8「立ち上がりのみ」（take1 [0,96]、
-        // 97フレーム・4,026ms、subtask 1342）へ差し替え（subtask 1352）。
-        R.drawable.anim_drag_release -> 4_026L
+        R.drawable.anim_drag_release -> 2_791L
         // v3.9.17: 旧・到着後ワンショット素材5本は、到着再生の廃止に伴い
         // アイドルプールの短尺バリエーションへ振り分けた（subtask 922）。
         // 由来と作り方は v3.9.16 の等速化（subtask 901）のまま:
@@ -11415,8 +11413,7 @@ class MascotService : Service() {
         /** v3.9.20 (subtask 939): ケース3（同一インスタンスの stop()→start()）
          *  で、停止した前回再生の終了通知が非同期に混ざるのを弾く窓の幅。
          *  古い終了通知は stop() の時点で既に発信済みで、この窓内に届く。
-         *  本物の終了は素材の実尺（離し素材は 4,026ms。v3.9.31 で
-         *  var8 素材へ差し替え、subtask 1352）が経つまで来ない
+         *  本物の終了は素材の実尺（離し素材は 2,791ms）が経つまで来ない
          *  ため、窓は実尺より十分に小さく取る。 */
         private const val RELEASE_STALE_END_WINDOW_MS = 500L
 
@@ -11637,10 +11634,7 @@ class MascotService : Service() {
             R.drawable.anim_cat_wake to floatArrayOf(0.0641f, 0.0270f, 0.8346f, 0.9089f),
             R.drawable.anim_drag_grab to floatArrayOf(0.2141f, 0.0077f, 0.8654f, 0.9795f),
             R.drawable.anim_drag_move to floatArrayOf(0.1205f, 0.0077f, 0.8795f, 0.9923f),
-            // v3.9.31: var8 素材への差し替えに伴い実測し直し（subtask 1352）。
-            // 旧値は [0.1244, 0.0013, 0.9205, 1.0000]。新素材の全97フレーム
-            // を alpha>10 で実測し、先生の実測値と一致を確認済み。
-            R.drawable.anim_drag_release to floatArrayOf(0.0821f, 0.0000f, 0.8577f, 1.0000f),
+            R.drawable.anim_drag_release to floatArrayOf(0.1244f, 0.0013f, 0.9205f, 1.0000f),
             // v3.9.16: 旧・到着素材の等速化に合わせて実測した値
             // （耳・見回し・くんくんは作り直し、しっぽ・前足は試作851採用）
             // v3.9.17: 到着再生の廃止に伴い、アイドルプールの短尺
@@ -11829,10 +11823,6 @@ class MascotService : Service() {
          * v3.9.16 版へ復元した（2026-11-22、subtask 930）。
          * 復元後の素材は v3.5.2 の67フレームカット版（2,791ms）で、
          * 控え anim_drag_release_v3916_backup.webp とバイト同一。
-         * v3.9.31 で第8陣 var8「立ち上がりのみ」（97フレーム・
-         * 4,026ms、subtask 1342）へ差し替え（subtask 1352）。
-         * 旧67フレーム版の控えは
-         * release_var8_work/backup_pre_var8/anim_drag_release.webp。
          */
         private val DRAG_RELEASE_RES: Int = R.drawable.anim_drag_release
 
