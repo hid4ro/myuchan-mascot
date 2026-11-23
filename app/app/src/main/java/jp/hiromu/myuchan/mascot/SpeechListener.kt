@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -326,20 +327,100 @@ class SpeechListener : NotificationListenerService() {
         // 一度削除された場合は、onNotificationRemoved 側でスロット
         // を空けるため、削除後の再投稿はここを通る（削除→再投稿を
         // 繰り返しとみなさない）。
-        val fingerprint = sbn.key + "|" + title + "|" + body
+        // v3.9.27 レビュー7回目確認点の修正（subtask 1295）:
+        // (1) フィンガープリントに実行IDも含める。進捗文面は定型で
+        // 回が違っても同じになり、実行IDは extras 側にあって文面
+        // には現れない。キー・タイトル・本文だけでは、別実行の
+        // 同一文面を重複として落としてしまう。
+        // (2) 記録はここでは行わない。従来は判定の直後に記録を
+        // 更新していたため、分類で墓標に一致して破棄される通知
+        // でも記録が残り、破棄した旧進捗の直後に来た新しい実行
+        // の同一文面まで重複として落ちていた。記録は配送が確定
+        // した後（破棄の早期リターンの後）で recordDedupePost
+        // が行う。判定から記録までの間に別の投稿が割り込むこと
+        // は、リスナーのコールバックがメインスレッドで直列に
+        // 処理されるため無い。
+        val postedTaskId = browserTaskId(sbn)
+        val fingerprint = dedupeFingerprint(sbn.key, postedTaskId, title, body)
         val now = System.currentTimeMillis()
-        if (fingerprint == lastFingerprint && now - lastPostedAtMs < DEDUPE_WINDOW_MS) return
-        lastFingerprint = fingerprint
-        lastPostedAtMs = now
-        // v3.9.22 レビュー9回目修正（subtask 1124、P2-1）: スロットを
-        // 占めた通知のキーも記録する（削除時の解除はキーで照合する）
-        lastPostedKey = sbn.key
+        if (isDuplicatePost(fingerprint, now)) return
 
         // v3.7.2: 分類をここで一元的に確定し、結果を Intent の extra で
         // MascotService へ伝える（仕様書 §55）。従来は showSpeech が
         // 無条件に送られ、分類不能のタスク通知がサービス側で通常
         // メッセージとして処理されていた（状態の両解除＋吹き出し表示）。
-        val kind = MascotService.classifyNotification(title, body)
+        // v3.9.27 (subtask 1210): 本文の取りこぼし対策と格下げ防止。
+        // (1) extractBody が優先フィールド（MessagingStyle 等）から
+        // 採った本文で特殊判定に届かない場合、他のフィールド
+        // （BIG_TEXT／TEXT／TEXT_LINES／MessagingStyle）も候補として
+        // 照合し、特殊（承認バナー等）と判定できた候補を本文として
+        // サービスへ渡す。1196 の残候補 (a)（文言が優先フィールド
+        // 以外に載る形）への対処。対象は通常／UNKNOWN_TASK に落ちた
+        // 場合だけ（状態系の分類は従来どおり本文で確定する）。
+        // (2) 分類結果へキーごとの保持（applyStickyKind）を適用し、
+        // 状態系に分類済みのキーが文面更新だけで通常へ格下げ
+        // されないようにする。
+        var effectiveBody = body
+        // v3.9.27 レビュー修正（subtask 1264、P2-2）: 代替候補で特殊と
+        // 判定できた場合、分類に使った候補は classifyBody として別に
+        // 渡し、表示用の本文（effectiveBody）は元の本文のままにする
+        // （分類に使う文面と表示する本文の分離）。従来は候補を本文
+        // そのものへ差し替えていたため、別フィールドで承認を検知
+        // すると元の本文にある操作依頼が吹き出しから落ちていた。
+        var classifyBody: String? = null
+        var classifiedKind = MascotService.classifyNotification(title, body)
+        if (classifiedKind == MascotService.KIND_NORMAL ||
+            classifiedKind == MascotService.KIND_UNKNOWN_TASK
+        ) {
+            // v3.9.27 再レビュー修正（subtask 1268、P2-2）: 主本文が
+            // 120字を超える場合に代替候補の照合自体をやめる設計は
+            // 廃止する。候補側の文面が長いと、候補の照合が主本文の
+            // 長さに引きずられて承認を取りこぼしていた（1264 の
+            // ゲートは「主本文が長い」場合を塞いでいたが、取りこぼし
+            // は「候補が長い」場合にも起きる）。長文ガードは照合の
+            // 形で担保する: 候補の分類は classifyNotification 経由で
+            // parseApprovalNotice の行単位の照合（全文が120字以内、
+            // または120字以内の行の行全体一致）に委ね、部分一致では
+            // 決して特殊にならない。したがって短い候補が長文ガード
+            // をすり抜ける問題（1264 で塞いだ経路）は再発しない。
+            for (candidate in alternateBodyCandidates(extras, body)) {
+                if (MascotService.classifyNotification(title, candidate) ==
+                    MascotService.KIND_SPECIAL
+                ) {
+                    classifyBody = candidate
+                    classifiedKind = MascotService.KIND_SPECIAL
+                    break
+                }
+            }
+        }
+        // v3.9.27 再々々々レビュー修正（subtask 1283、継続P2-1）:
+        // 墓標の存在ベース判定のため、投稿時刻も一緒に渡す
+        // v3.9.27 再々々々々レビュー修正（subtask 1287、継続P2）:
+        // 投稿時刻ではなく実行ID（taskId）を渡す。同一キー・同一
+        // 実行IDの更新は完了済みカードの更新であり、新しい回と
+        // して扱わない（applyStickyKind のコメントを参照）
+        val kind = applyStickyKind(sbn.key, classifiedKind, postedTaskId)
+        // v3.9.27 再々々々々々レビュー修正（subtask 1291、新規
+        // P2）: 墓標に一致した旧進捗はその場で破棄する。終端種別
+        // として配送へ回すと、完了・失敗の配送がこの通知自身の
+        // 投稿時刻で対応必須の解除信号を送り、完了後に始まった
+        // 新しい要求まで解除してしまう（先生の指摘）。表示・
+        // 状態・解除・自動消去のいずれにも使わず、ここで終える
+        // （診断ログはメタデータだけ、§55 と同じ扱い）。
+        if (kind == MascotService.KIND_DISCARD) {
+            Log.d(
+                "SpeechListener",
+                "notify kind=discard guarded=true" +
+                    " titleLen=${title.length} bodyLen=${body.length}"
+            )
+            return
+        }
+        // v3.9.27 レビュー7回目確認点の修正（subtask 1295）: 重複
+        // 判定の記録は、配送が確定したここで行う（破棄した通知
+        // では更新しない）。スロットを占めた通知のキーも記録
+        // する（削除時の解除はキーで照合する。v3.9.22 レビュー
+        // 9回目修正、subtask 1124、P2-1）。
+        recordDedupePost(fingerprint, sbn.key, now)
         // v3.9.22 レビュー9回目修正（subtask 1124、P2-1・988）:
         // 開始通知と分類できたキーを投稿時点で記録する。削除時は
         // 文面の再分類が失敗し得るため、削除された通知が開始通知
@@ -392,8 +473,16 @@ class SpeechListener : NotificationListenerService() {
             // v3.9.22 レビュー6回目修正（subtask 1103、P1・988/989）:
             // 通知のキーも渡す。AOSP では同じ通知の更新でも新しい
             // postTime が付くため、回の同一性はキーで判定する
+            // v3.9.27 (subtask 1210): 本文は分類に使った実効本文を渡す
+            // （代替フィールドで特殊と判定できた場合はその候補。
+            // サービス側は渡された本文で特殊タグ・承認バナーを再解析
+            // するため、分類と解析の本文を一致させる）
+            // v3.9.27 レビュー修正（subtask 1264、P2-2）: 表示本文は
+            // 元の本文に戻し、分類に使った候補は classifyBody として
+            // 別に渡す（サービス側は承認バナーの検知にだけ使う）
             MascotService.showSpeech(
-                this, title, body, kind, speechTaskId, sbn.postTime, sbn.key
+                this, title, effectiveBody, kind, speechTaskId, sbn.postTime,
+                sbn.key, classifyBody
             )
         }
         // v2.4 機能2: 内容を取り込んだ後でのみ消去する（順序が重要。
@@ -423,7 +512,7 @@ class SpeechListener : NotificationListenerService() {
             }
             else -> {
                 // ブラウザ／ステータス: 状態カードが出ている間は定期
-                // 存在確認を回し、サービス側の解除タイマー（120秒）を
+                // 存在確認を回し、サービス側の解除タイマー（約30秒）を
                 // 延長し続ける（§54）
                 ensureAliveRecheck()
             }
@@ -505,6 +594,38 @@ class SpeechListener : NotificationListenerService() {
         )
     }
 
+    /**
+     * v3.9.27 レビュー7回目確認点の修正（subtask 1295）: 重複判定の
+     * フィンガープリント。キー・タイトル・本文に実行IDを加える
+     * （実行IDは extras 側にあり文面には現れないため、文面が同じ
+     * 別実行を重複とみなさないために必要）。
+     */
+    private fun dedupeFingerprint(
+        key: String?,
+        taskId: String?,
+        title: String,
+        body: String
+    ): String {
+        return key + "|" + (taskId ?: "") + "|" + title + "|" + body
+    }
+
+    /** 重複判定だけを行う（記録は recordDedupePost が別に行う）。 */
+    private fun isDuplicatePost(fingerprint: String, nowMs: Long): Boolean {
+        return fingerprint == lastFingerprint &&
+            nowMs - lastPostedAtMs < DEDUPE_WINDOW_MS
+    }
+
+    /**
+     * 重複判定の記録。配送が確定した通知についてだけ呼ぶ。破棄
+     * （KIND_DISCARD）した通知では呼ばない（破棄した旧進捗の記録
+     * が、直後の新しい実行の同一文面を重複として落とさないため）。
+     */
+    private fun recordDedupePost(fingerprint: String, key: String?, nowMs: Long) {
+        lastFingerprint = fingerprint
+        lastPostedAtMs = nowMs
+        lastPostedKey = key
+    }
+
     private fun browserNotificationKey(sbn: StatusBarNotification): String = "notification:${sbn.key}"
 
     private fun browserTaskId(sbn: StatusBarNotification): String? {
@@ -567,7 +688,10 @@ class SpeechListener : NotificationListenerService() {
      * 「処理中です」系の通知が消える = 処理完了の目安として、作業中表示の解除に使う。
      * （ユーザーが手動で消した場合も解除されるが、表示上のヒューリスティクスとして許容する）
      * ★v2.4: 機能2で自分が消した通知はここで消費し、終了シグナルとして転送しない。
-     * ステータスは通常通知の到着かタイムアウト（サービス側 120秒）で解除される。
+     * ステータスはタイムアウト（サービス側 約30秒）で解除される。
+     * v3.9.27 (subtask 1259): 通常通知の到着による解除に続いて、
+     * 削除検知による即時解除も廃止した（解除は生存確認の失効に
+     * 一本化。削除は「状態の更新が止まった」として扱う）。
      * ★v2.4.2: 削除後もアクティブ通知に処理中系が残っている場合は解除せず、
      * 代わりに存在シグナル（notifyWorkingAlive）を送って作業中表示を維持する。
      * 無関係な通知の削除で作業中表示が落ちる事故を防ぐための存在ベース化。
@@ -612,6 +736,22 @@ class SpeechListener : NotificationListenerService() {
         // 「Processing」）ではブラウザ分岐だけが実行され、作業中状態が
         // タイマー（最大120秒）まで残る穴があった。
         val kind = MascotService.classifyNotification(title, body)
+        // v3.9.27 (subtask 1210): キーごとの分類の保持は、この削除の
+        // 観測で消費する（格下げは削除でのみ起きる）。削除時の文面は
+        // AOSP の軽量化で投稿時と変わり、再分類が通常に落ちることが
+        // あるため、再分類が通常で保持が作業中／ブラウザだった場合は
+        // 保持側の分類で削除分岐を判定する（状態カードの削除で
+        // 対応する状態だけが解除される従来の形を、文面が変わった
+        // 削除でも維持する）。
+        val stickyRemovedKind = consumeStickyKind(sbn.key)
+        val removalKind = if (kind == MascotService.KIND_NORMAL &&
+            (stickyRemovedKind == MascotService.KIND_WORKING ||
+                stickyRemovedKind == MascotService.KIND_BROWSER)
+        ) {
+            stickyRemovedKind
+        } else {
+            kind
+        }
         // v3.9.22 レビュー8回目修正（subtask 1118、P2・988）:
         // 削除された通知が直近の重複判定スロット（キー・タイトル・
         // 本文）と一致したら、その分の重複判定を解除する。従来は、
@@ -668,10 +808,14 @@ class SpeechListener : NotificationListenerService() {
         }
         when {
             title.isEmpty() && body.isEmpty() -> {
-                // 文面が取れず分類できない削除は、従来どおり残存ベースで
-                // 判定する（残っていれば維持、無ければ一括解除）
-                // v3.7.2: 取得に失敗したら一括解除もしない（§55）。
+                // 文面が取れず分類できない削除は、残存ベースで生存
+                // シグナルだけを判定する（残っていれば維持の確認を送る）
+                // v3.7.2: 取得に失敗したら何もしない（§55）。
                 // v3.7.3: 残存確認も分類ベースの走査で数える（§56）。
+                // v3.9.27 (subtask 1259、設計の微修正): 残っていない
+                // ことが分かっても即時の一括解除は送らない。解除は
+                // サービス側の生存確認の失効（最終確認から約30秒）に
+                // 一本化した（下の種別ごとの削除分岐と同じ方針）。
                 val actives = fetchActiveNotifications() ?: return
                 val cards = scanActiveStateCards(actives)
                 // v3.8: 適用直前の世代照合（§57）
@@ -685,7 +829,7 @@ class SpeechListener : NotificationListenerService() {
                     MascotService.notifyWorkingAlive(this)
                     return
                 }
-                MascotService.notifyNotificationRemoved(this)
+                // v3.9.27: 即時解除は送らない（失効に委ねる）
                 // v3.8: 状態カードが1枚も残っていないことが確定した
                 // ため、定期存在確認もここで止める（監視の所有物を
                 // 削除と一緒に解除する。仕様書 §57）
@@ -693,12 +837,17 @@ class SpeechListener : NotificationListenerService() {
                 // 対応必須の復元が未完了の間は止めない
                 if (!cards.hasAnyStateCard) stopAliveRecheckUnlessRestorePending()
             }
-            kind == MascotService.KIND_BROWSER -> {
-                // ブラウザカードの削除: ブラウザ状態だけを対象にする。
-                // 別のブラウザカードが残っていれば維持し、無ければ
-                // ブラウザだけを解除する（作業中が生きていれば表示は
-                // 作業中へ戻る。作業中状態には触らない）。
-                // v3.7.2: 残存確認の取得に失敗したら解除しない（§55）。
+            removalKind == MascotService.KIND_BROWSER -> {
+                // ブラウザカードの削除: 別のブラウザカードが残って
+                // いれば生存シグナルで維持する。
+                // v3.9.27 (subtask 1259、設計の微修正): 残っていなく
+                // てもブラウザ状態を即時解除しない。Muse アプリの
+                // 状態通知は生成のたびに出て消える断続的なもので、
+                // 裏で作業が続いていても通知が無い時間帯があるため、
+                // 削除＝「状態の更新が止まった」として扱い、解除は
+                // サービス側の生存確認の失効（最終確認から約30秒）
+                // に一本化する（2026-11-23 本人指摘）。
+                // v3.7.2: 残存確認の取得に失敗したら何もしない（§55）。
                 val actives = fetchActiveNotifications()
                 if (actives != null) {
                     val cards = scanActiveStateCards(actives)
@@ -708,7 +857,7 @@ class SpeechListener : NotificationListenerService() {
                     if (rest != null) {
                         MascotService.notifyBrowserAlive(this, rest)
                     } else {
-                        MascotService.notifyBrowserRemoved(this)
+                        // v3.9.27: 即時解除は送らない（失効に委ねる）
                         // v3.8: 他の状態カードも残っていなければ
                         // 定期存在確認を止める（§57）
                         // v3.9.22 レビュー5回目修正（subtask 1097、
@@ -717,9 +866,15 @@ class SpeechListener : NotificationListenerService() {
                     }
                 }
             }
-            kind == MascotService.KIND_WORKING -> {
-                // ステータス通知の削除: 作業中状態だけを対象にする。
-                // v3.7.2: 残存確認の取得に失敗したら解除しない（§55）。
+            removalKind == MascotService.KIND_WORKING -> {
+                // ステータス通知の削除: 別のステータス通知が残って
+                // いれば生存シグナルで維持する。
+                // v3.9.27 (subtask 1259、設計の微修正): 残っていなく
+                // ても作業中状態を即時解除しない（ブラウザ分岐と
+                // 同じ方針。処理中カードの取り下げは「状態の更新が
+                // 止まった」として扱い、解除は生存確認の失効に
+                // 一本化する）。
+                // v3.7.2: 残存確認の取得に失敗したら何もしない（§55）。
                 val actives = fetchActiveNotifications()
                 if (actives != null) {
                     val cards = scanActiveStateCards(actives)
@@ -728,7 +883,7 @@ class SpeechListener : NotificationListenerService() {
                     if (cards.workingAlive) {
                         MascotService.notifyWorkingAlive(this)
                     } else {
-                        MascotService.notifyWorkingRemoved(this)
+                        // v3.9.27: 即時解除は送らない（失効に委ねる）
                         // v3.8: 他の状態カードも残っていなければ
                         // 定期存在確認を止める（§57）
                         // v3.9.22 レビュー5回目修正（subtask 1097、
@@ -810,7 +965,24 @@ class SpeechListener : NotificationListenerService() {
             val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
             val body = extractBody(extras)
             if (title.isEmpty() && body.isEmpty()) continue
-            when (MascotService.classifyNotification(title, body)) {
+            // v3.9.27 レビュー修正（subtask 1264、P2-1）: 走査は
+            // 分類保持（sticky）を生存確認に使わない。保持は自動
+            // 消去の保護（投稿経路の格下げ防止）専用で、生存確認の
+            // 期限が延びるのは「現行カードが今も作業中／ブラウザと
+            // 判定できた場合」だけにする。従来は保持を走査にも
+            // 使っていたため、working だったキーが通常返信に差し
+            // 替わっても、返信が残る限り15秒ごとに期限が延び続け
+            // た。あわせて、同じキーの明示完了（墓標）が保持より
+            // 優先され、旧カードから再点灯しない（scanKindFor）。
+            val rawScanKind = MascotService.classifyNotification(title, body)
+            // v3.9.27 再々々々レビュー修正（subtask 1283、継続P2-1）:
+            // 墓標の存在ベース判定のため、カードの投稿時刻も渡す
+            // v3.9.27 再々々々々レビュー修正（subtask 1287、
+            // 継続P2）: 投稿時刻ではなくカードの実行ID（taskId）を
+            // 渡す。完了した実行と同一IDのカードは、同一キーの
+            // 更新で投稿時刻が進んでいても旧カードとして除外する
+            val scanKind = scanKindFor(sbn.key, rawScanKind, browserTaskId(sbn))
+            when (scanKind) {
                 MascotService.KIND_BROWSER -> {
                     if (browserText == null) {
                         browserText = MascotService.browserActionText(title, body)
@@ -933,6 +1105,43 @@ class SpeechListener : NotificationListenerService() {
         }
     }
 
+    /**
+     * v3.9.27 (subtask 1210): extractBody が採らなかった側の本文候補。
+     * 承認バナーの文言が優先フィールド以外（BIG_TEXT／TEXT／
+     * TEXT_LINES／MessagingStyle の最新文）に載る形でも、分類が
+     * 文言へ届くようにするための照合用候補。表示用の本文
+     * （extractBody の優先順位）は変えない。重複と空は除く。
+     */
+    private fun alternateBodyCandidates(extras: Bundle, primary: String): List<String> {
+        val candidates = mutableListOf<String>()
+        fun add(text: String) {
+            val trimmed = text.trim()
+            if (trimmed.isNotEmpty() && trimmed != primary &&
+                !candidates.contains(trimmed)
+            ) {
+                candidates.add(trimmed)
+            }
+        }
+        extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
+            ?.toString()?.let { add(it) }
+        extras.getCharSequence(Notification.EXTRA_TEXT)
+            ?.toString()?.let { add(it) }
+        val lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+        if (!lines.isNullOrEmpty()) {
+            add(lines.joinToString("\n") { it.toString() })
+        }
+        try {
+            @Suppress("DEPRECATION")
+            val messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+            if (!messages.isNullOrEmpty()) {
+                val last = messages.lastOrNull() as? Bundle
+                last?.getCharSequence("text")?.toString()?.let { add(it) }
+            }
+        } catch (_: Exception) {
+        }
+        return candidates
+    }
+
     private fun extractBody(extras: Bundle): String {
         // MessagingStyle: 履歴ではなく最新メッセージだけを採る
         try {
@@ -964,8 +1173,12 @@ class SpeechListener : NotificationListenerService() {
         private val completedBrowserTasks = LinkedHashSet<String>()
 
         /** v3.7.1: 状態カードの定期存在確認の間隔（§54）。サービス側の
-         *  解除タイマー（120秒）より十分短く取る。 */
-        private const val ALIVE_RECHECK_INTERVAL_MS = 45_000L
+         *  解除タイマーより十分短く取る。
+         *  v3.9.27 (subtask 1259): サービス側の失効が約30秒
+         *  （STATUS_EXPIRY_MS）へ短縮されたため、間隔も45秒→15秒へ
+         *  詰めた。生きているカードは失効窓の中で複数回再確認され、
+         *  カードが消えた場合は最終確認から約30秒で状態が落ちる。 */
+        private const val ALIVE_RECHECK_INTERVAL_MS = 15_000L
 
         // v3.7.2: タスクカードらしい語の一覧と looksLikeTaskCard は、
         // 分類の一元化に伴い MascotService 側へ移した（仕様書 §55）。
@@ -1013,6 +1226,387 @@ class SpeechListener : NotificationListenerService() {
                 postedBrowserActionKeys.remove(
                     postedBrowserActionKeys.first()
                 )
+            }
+        }
+
+        private const val MAX_STICKY_KIND_KEYS = 64
+
+        /**
+         * v3.9.27 再レビュー修正（subtask 1268、P2-1）: 墓標
+         * （terminatedStickyKeys）の有効期限。墓標は「同じキーで
+         * 新しい回が始まった」ことを示す投稿・削除の観測で下りる
+         * のが原則だが、その観測自体を取りこぼすと、古い墓標が
+         * 正当な再点灯まで消してしまう。期限を設け、切れた墓標は
+         * 参照時に自動で下ろす。長さは 120 秒: サービス側の作業中
+         * 状態の失効（約30秒）の4倍、定期確認の間隔（15秒）の
+         * 8周期分あり、完了直後に旧カードが走査で状態系に見える
+         * 滞留窓を十分に覆う。一方で、再開の投稿を取りこぼして
+         * も最大2分で遮断が解ける。なおこれは分類保持側の期限で
+         * あり、承認待ち／対応待ちタグのグロー自体を時間で消す
+         * ものではない（タグ方式に自動失効は入れない確定仕様）。
+         * v3.9.27 再々々レビュー修正（subtask 1278、P2-1）: 時刻の
+         * 基準は壁時計（System.currentTimeMillis）ではなく単調
+         * 時計（SystemClock.elapsedRealtime）にする。墓標は
+         * メモリ内のみで、寿命はプロセス起動中（＝単調時計の
+         * スコープ）に閉じる。壁時計基準では、端末時刻の巻き
+         * 戻し（手動変更・NTP補正）で立てた時刻が未来へずれ、
+         * TTL を実時間で大きく超えても期限切れにならない穴が
+         * あった。単調時計では時刻変更の影響を受けず、TTL は
+         * 常に実時間どおりに効く。再起動で単調時計がリセット
+         * されても、その時点で墓標の保持自体が消えているため
+         * 不整合は生じない。
+         * v3.9.27 再々々々レビュー修正（subtask 1283、継続P2-1）:
+         * 墓標の主たる解除条件を「時間」から「カードの存在」へ
+         * 移した。完了を観測したカードの投稿時刻（postTime）を
+         * 墓標と一緒に記録し、走査で
+         * 同じ投稿時刻のカードが残っている間は、TTL が切れて
+         * いても除外を維持する。投稿時刻が新しいカードは完了後
+         * に再投稿された新しい回とみなして受理し、墓標を下ろす。
+         * TTL は、投稿時刻で照合できない場合（記録が無い・走査
+         * 側が投稿時刻を渡さない場合）の予備として残す。
+         * v3.9.27 再々々々々レビュー修正（subtask 1287、継続P2）:
+         * 投稿時刻による墓標解除は廃止した。Android では同一キー
+         * の更新でも新しい postTime が付くため、「進捗→完了→
+         * 同じキーのまま進捗へ更新」の流れで、完了したはずの
+         * 旧カードの更新を新しい回と誤認して再点灯していた
+         * （先生の指摘）。投稿時刻は順序付けにだけ使い、墓標の
+         * 解除は「実行ID（ブラウザカードの taskId）の変化」と
+         * 「削除の観測のあとの再投稿」だけに限る。墓標には完了
+         * した実行の taskId を対で記録する
+         * （terminatedCardTaskIds）。実行IDが記録側・観測側の
+         * どちらかで読めない場合に限り、TTL を予備の解除条件
+         * として残す。
+         * v3.9.27 再々々々々々レビュー修正（subtask 1291、新規
+         * P2）: 1287 では墓標と対で終端種別
+         * （terminatedCardKinds）も記録し、投稿経路で同一実行
+         * の更新が来たらその終端種別を返して重複の終端信号と
+         * して扱っていた。しかし完了・失敗の配送は、その通知
+         * 自身の投稿時刻で対応必須の解除信号
+         * （notifyBrowserActionResolved）を送るため、完了後に
+         * 同じ taskId を参照する新しい対応必須が始まっていた
+         * 場合、その新しい要求まで解除してしまう（先生の指摘：
+         * 完了200・新しい対応必須の開始230・旧進捗の更新250）。
+         * 終端種別を返して配送へ回す設計自体をやめ、墓標に一致
+         * した旧進捗は投稿経路でその場で破棄する
+         * （KIND_DISCARD）形へ変更した。終端種別の記録
+         * （terminatedCardKinds）は不要になったため廃止した。
+         */
+        private const val TOMBSTONE_TTL_MS = 120_000L
+
+        /**
+         * v3.9.27 (subtask 1210): 通知キーごとの分類の保持
+         * （格下げ防止）。一度状態系（ブラウザ／作業中／特殊／
+         * ブラウザ対応必須）に分類されたキーは、同じ通知の文面
+         * 更新だけで通常（KIND_NORMAL）へ格下げしない。状態系の
+         * 通知は文面が更新されるたびに再分類され、更新後の文面が
+         * 分類に一致しなくなると normal に化けて自動消去の対象に
+         * までなっていた（先生の指摘）。格下げが起きるのは、その
+         * 通知の削除を観測した時と、サービス側の生存確認の失効
+         * （約30秒）だけにする。完了・失敗の信号は終端として
+         * 保持を解く。保持は上限 64 件で古い順に押し出す。
+         * v3.9.27 レビュー修正（subtask 1264、P2-1）: 保持の役割は
+         * 投稿経路の格下げ防止（＝自動消去の保護）に限る。定期
+         * 走査の生存確認には使わない（scanKindFor を参照。生存
+         * 確認の期限更新は、現行カードが今も状態系と判定できた
+         * 場合だけ）。明示完了は保持より優先され、墓標
+         * （terminatedStickyKeys）で旧カードの再点灯も防ぐ。
+         */
+        private val stickyKindByKey = LinkedHashMap<String, Int>()
+
+        private fun isStickyKind(kind: Int): Boolean {
+            return kind == MascotService.KIND_BROWSER ||
+                kind == MascotService.KIND_WORKING ||
+                kind == MascotService.KIND_SPECIAL ||
+                kind == MascotService.KIND_BROWSER_ACTION
+        }
+
+        /**
+         * v3.9.27 (subtask 1210): 投稿時の分類へ保持を適用する。
+         * 状態系へ分類されたら保持し、保持済みのキーが通常／
+         * UNKNOWN_TASK に落ちたら保持側の分類を返す（サービス側の
+         * 状態を文面更新だけで壊さない）。完了・失敗は保持を解く。
+         */
+        private fun applyStickyKind(
+            key: String?,
+            newKind: Int,
+            cardTaskId: String? = null
+        ): Int {
+            if (key.isNullOrBlank()) return newKind
+            synchronized(stickyKindByKey) {
+                when {
+                    newKind == MascotService.KIND_BROWSER_COMPLETED ||
+                        newKind == MascotService.KIND_BROWSER_FAILED -> {
+                        // v3.9.27 レビュー修正（subtask 1264、P2-1）:
+                        // 明示完了は分類保持より優先する。保持を解く
+                        // だけでなく墓標を立て、その後の走査で旧
+                        // カードから再点灯しないようにする。
+                        // v3.9.27 再レビュー修正（subtask 1268、P2-1）:
+                        // 墓標には立てた時刻を持たせ、有効期限
+                        // （TOMBSTONE_TTL_MS）を過ぎたものは自動で
+                        // 下ろす。立てる時に期限切れの掃除も行う。
+                        stickyKindByKey.remove(key)
+                        // v3.9.27 再々々レビュー修正（subtask 1278、
+                        // P2-1）: 墓標の時刻は単調時計で記録する
+                        // （TOMBSTONE_TTL_MS のコメントを参照）
+                        val nowMs = SystemClock.elapsedRealtime()
+                        terminatedStickyKeys[key] = nowMs
+                        // v3.9.27 再々々々レビュー修正（subtask
+                        // 1283、継続P2-1）: 完了を観測したカードの
+                        // 投稿時刻も記録する。走査側はこの投稿時刻と
+                        // 照合し、同じカードが残る間は TTL が切れて
+                        // いても除外を維持する（scanKindFor）。
+                        // v3.9.27 再々々々々レビュー修正（subtask
+                        // 1287、継続P2）: 投稿時刻による照合は廃止
+                        // し、完了した実行のID（ブラウザカードの
+                        // taskId）を記録する形へ置き換えた。同一
+                        // キー・同一実行IDの更新は同じ実行のカード
+                        // の更新であり、新しい回ではない
+                        // （scanKindFor と同じ判定を投稿経路でも
+                        // 行う）。
+                        // v3.9.27 再々々々々々レビュー修正
+                        // （subtask 1291、新規P2）: 1287 で対に記録
+                        // していた終端種別（terminatedCardKinds）
+                        // は廃止した。投稿経路で同一実行の更新へ
+                        // 終端種別を返して配送へ回すと、その通知
+                        // 自身の投稿時刻で対応必須の解除信号が送
+                        // られ、新しい要求を巻き込むため（下の
+                        // isStickyKind 分岐のコメントを参照）。
+                        if (!cardTaskId.isNullOrBlank()) {
+                            terminatedCardTaskIds[key] = cardTaskId
+                        } else {
+                            terminatedCardTaskIds.remove(key)
+                        }
+                        pruneTerminatedStickyKeys(nowMs)
+                        return newKind
+                    }
+                    isStickyKind(newKind) -> {
+                        // v3.9.27 再々々々々レビュー修正（subtask
+                        // 1287、継続P2）: 墓標があり、完了した実行の
+                        // ID と今回の投稿の実行ID がどちらも読めて
+                        // 一致する場合は、完了済みカードの同一キー
+                        // 更新（進捗表示への差し替え等）であり、
+                        // 新しい回ではない。対象は進捗系（ブラウザ／
+                        // 作業中）だけに限る。
+                        // v3.9.27 再々々々々々レビュー修正
+                        // （subtask 1291、新規P2）: 1287 ではこの
+                        // 一致で記録した終端種別を返し、重複の終端
+                        // 信号として配送へ回していた。しかし完了・
+                        // 失敗の配送は重複でも、この通知自身の投稿
+                        // 時刻で対応必須の解除信号
+                        // （notifyBrowserActionResolved）を送る。
+                        // 完了の後に同じ taskId を参照する新しい
+                        // 対応必須が始まっていた場合、その解除信号
+                        // が新しい要求まで解除してしまう（先生の
+                        // 具体例：完了200・新しい対応必須の開始
+                        // 230・旧進捗の更新250）。捨てるべき旧進捗
+                        // は配送へ回さず、墓標は下ろさないまま
+                        // KIND_DISCARD を返して投稿経路でその場で
+                        // 破棄する（呼び出し側は表示・状態・解除の
+                        // いずれにも使わない）。
+                        val tombTaskId = terminatedCardTaskIds[key]
+                        if ((newKind == MascotService.KIND_BROWSER ||
+                                newKind == MascotService.KIND_WORKING) &&
+                            terminatedStickyKeys.containsKey(key) &&
+                            tombTaskId != null &&
+                            !cardTaskId.isNullOrBlank() &&
+                            cardTaskId == tombTaskId
+                        ) {
+                            return MascotService.KIND_DISCARD
+                        }
+                        // 新しい状態系の投稿は新しい回とみなし、墓標を
+                        // 下ろす（キー再利用での再開を取りこぼさない）
+                        terminatedStickyKeys.remove(key)
+                        terminatedCardTaskIds.remove(key)
+                        stickyKindByKey[key] = newKind
+                        while (stickyKindByKey.size > MAX_STICKY_KIND_KEYS) {
+                            stickyKindByKey.remove(stickyKindByKey.keys.first())
+                        }
+                        return newKind
+                    }
+                    else -> {
+                        val stored = stickyKindByKey[key]
+                        if (stored != null && isStickyKind(stored)) {
+                            return stored
+                        }
+                        return newKind
+                    }
+                }
+            }
+        }
+
+        /**
+         * v3.9.27 レビュー修正（subtask 1264、P2-1）: 明示完了が
+         * 観測されたキーの墓標。保持（sticky）とは別に持ち、定期
+         * 走査の生存確認で旧カードを数えないために使う。新しい
+         * 状態系の投稿が同じキーで来たら下ろす（applyStickyKind）。
+         * v3.9.27 再レビュー修正（subtask 1268、P2-1）: 値に立てた
+         * 時刻（ミリ秒）を持ち、有効期限を持つ形へ変更した。
+         */
+        private val terminatedStickyKeys = LinkedHashMap<String, Long>()
+
+        /**
+         * v3.9.27 再々々々レビュー修正（subtask 1283、継続P2-1）:
+         * 墓標を立てたカード（完了を観測した投稿）の投稿時刻を
+         * 対で保持していた。
+         * v3.9.27 再々々々々レビュー修正（subtask 1287、継続P2）:
+         * 投稿時刻による照合は廃止し、完了した実行のID（ブラウザ
+         * カードの taskId）へ置き換えた。Android では同一キーの
+         * 更新でも新しい postTime が付くため、投稿時刻では旧
+         * カードの更新と新しい回の再投稿を区別できない（先生の
+         * 指摘）。実行IDが同じ間は同じ実行のカードとして除外を
+         * 維持し、実行IDの変化と、削除の観測のあとの再投稿
+         * （consumeStickyKind で墓標が下りている）だけを新しい
+         * 回として受理する。実行IDが読めなかった完了では記録を
+         * 持たず、TTL が予備の解除条件になる。
+         */
+        private val terminatedCardTaskIds = LinkedHashMap<String, String>()
+
+        /**
+         * v3.9.27 再レビュー修正（subtask 1268、P2-1）: 墓標が
+         * 有効かどうかを、そのキーについてだけ判定する。期限
+         * 切れなら、そのキーの墓標だけを下ろして false を返す
+         * （他のキーの墓標には触れない）。呼び出し側は
+         * stickyKindByKey の synchronized の中から呼ぶこと。
+         * v3.9.27 再々々々レビュー修正（subtask 1283、継続P2-1）:
+         * これは投稿時刻で照合できない場合の予備判定。投稿時刻の
+         * 記録があるキーでは scanKindFor が存在ベースで判定する
+         * ため、ここには来ない。
+         * v3.9.27 再々々々々レビュー修正（subtask 1287、継続P2）:
+         * 位置づけは「実行IDで照合できない場合の予備判定」へ
+         * 変わった。実行IDの記録があるキーで走査側の実行IDが
+         * 読める場合は scanKindFor が実行IDで判定するため、ここ
+         * には来ない。
+         */
+        private fun isTerminatedStickyKey(key: String, nowMs: Long): Boolean {
+            val markedAt = terminatedStickyKeys[key] ?: return false
+            if (nowMs - markedAt >= TOMBSTONE_TTL_MS) {
+                terminatedStickyKeys.remove(key)
+                terminatedCardTaskIds.remove(key)
+                return false
+            }
+            return true
+        }
+
+        /**
+         * v3.9.27 再レビュー修正（subtask 1268、P2-1）: 墓標の
+         * 掃除。期限切れのものを下ろし、上限を超えたら古いもの
+         * から下ろす。呼び出し側は stickyKindByKey の
+         * synchronized の中から呼ぶこと。
+         * v3.9.27 再々々々レビュー修正（subtask 1283、継続P2-1）:
+         * 投稿時刻の記録がある墓標は存在ベースで管理するため、
+         * TTL では下ろさない（旧カードが残る間、掃除で除外が
+         * 切れてしまうのを防ぐ）。上限による押し出しと、対の
+         * 記録の同期は従来どおり行う。
+         * v3.9.27 再々々々々レビュー修正（subtask 1287、継続P2）:
+         * TTL で下ろさない対象は「実行IDの記録がある墓標」へ
+         * 置き換えた（実行IDで管理する墓標は、旧カードが残る
+         * 間は掃除で除外が切れてはならないため）。対の記録
+         * （実行ID）の同期もあわせて行う。
+         */
+        private fun pruneTerminatedStickyKeys(nowMs: Long) {
+            val iterator = terminatedStickyKeys.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (!terminatedCardTaskIds.containsKey(entry.key) &&
+                    nowMs - entry.value >= TOMBSTONE_TTL_MS
+                ) {
+                    iterator.remove()
+                }
+            }
+            while (terminatedStickyKeys.size > MAX_STICKY_KIND_KEYS) {
+                val eldest = terminatedStickyKeys.keys.first()
+                terminatedStickyKeys.remove(eldest)
+                terminatedCardTaskIds.remove(eldest)
+            }
+            terminatedCardTaskIds.keys
+                .retainAll(terminatedStickyKeys.keys)
+        }
+
+        /**
+         * v3.9.27 レビュー修正（subtask 1264、P2-1）: 定期走査での
+         * 1枚のカードの数え方。分類保持は使わず、現行の分類だけを
+         * 見る。ただし墓標が立っているキーは、現行の分類が状態系
+         * に戻って見えても旧カードとして数えず、通常として返す
+         * （明示完了が分類保持より優先される）。墓標の判定と解除
+         * はこのキーに限定される（キーごとに呼ばれる前提で、他の
+         * キーの墓標は走査では下ろさない）。
+         * v3.9.27 再々々々レビュー修正（subtask 1283、継続P2-1）:
+         * 呼び出し側は走査中のカードの投稿時刻（postTime）も渡す。
+         * 墓標に投稿時刻の記録がある場合は、TTL ではなく投稿時刻
+         * の照合で判定する（下の実装部分のコメントを参照）。
+         * v3.9.27 再々々々々レビュー修正（subtask 1287、継続P2）:
+         * 投稿時刻の照合は廃止し、呼び出し側は走査中のカードの
+         * 実行ID（taskId）を渡す。墓標に完了した実行のIDの記録
+         * があり、走査中のカードの実行IDも読める場合は、実行ID
+         * で判定する（下の実装部分のコメントを参照）。実行IDで
+         * 照合できない場合だけ TTL の予備判定へ委ねる。
+         */
+        private fun scanKindFor(
+            key: String?,
+            rawKind: Int,
+            cardTaskId: String? = null
+        ): Int {
+            if (key.isNullOrBlank()) return rawKind
+            if (!isStickyKind(rawKind)) return rawKind
+            synchronized(stickyKindByKey) {
+                // v3.9.27 再々々々々レビュー修正（subtask 1287、
+                // 継続P2）: 墓標に完了した実行IDの記録があり、
+                // 走査中のカードの実行IDも読める場合は、実行ID
+                // で判定する。同じ実行ID＝完了した旧カードがまだ
+                // 残っている（同一キーの更新で投稿時刻が進んで
+                // いても、TTL が切れていても除外を維持）。違う
+                // 実行ID＝新しい回（墓標を下ろして受理する）。
+                // 削除の観測のあとの再投稿は、削除の時点で墓標
+                // が下りているため、この判定以前に受理される。
+                val tombTaskId = terminatedCardTaskIds[key]
+                if (terminatedStickyKeys.containsKey(key) &&
+                    tombTaskId != null && !cardTaskId.isNullOrBlank()
+                ) {
+                    return if (cardTaskId == tombTaskId) {
+                        MascotService.KIND_NORMAL
+                    } else {
+                        terminatedStickyKeys.remove(key)
+                        terminatedCardTaskIds.remove(key)
+                        rawKind
+                    }
+                }
+                return if (isTerminatedStickyKey(
+                        key,
+                        SystemClock.elapsedRealtime()
+                    )
+                ) {
+                    MascotService.KIND_NORMAL
+                } else {
+                    rawKind
+                }
+            }
+        }
+
+        /** v3.9.27 (subtask 1210): 保持中の分類を参照する。 */
+        private fun stickyKindFor(key: String?): Int? {
+            if (key.isNullOrBlank()) return null
+            synchronized(stickyKindByKey) {
+                return stickyKindByKey[key]
+            }
+        }
+
+        /**
+         * v3.9.27 (subtask 1210): 削除時の保持の消費。保持していた
+         * 分類を返し、保持からは除く（格下げは削除でのみ起きる）。
+         */
+        private fun consumeStickyKind(key: String?): Int? {
+            if (key.isNullOrBlank()) return null
+            synchronized(stickyKindByKey) {
+                // v3.9.27 レビュー修正（subtask 1264、P2-1）: 削除を
+                // 観測したら墓標も下ろす（キーの寿命が終わったため）
+                // v3.9.27 再々々々々レビュー修正（subtask 1287、
+                // 継続P2）: この「削除の観測で墓標が下りる」ことが、
+                // 削除のあとの再投稿を新しい回として受理する根拠
+                // になる（実行IDが同じ再投稿でも、削除を挟めば
+                // 受理される）。
+                terminatedStickyKeys.remove(key)
+                terminatedCardTaskIds.remove(key)
+                return stickyKindByKey.remove(key)
             }
         }
 
