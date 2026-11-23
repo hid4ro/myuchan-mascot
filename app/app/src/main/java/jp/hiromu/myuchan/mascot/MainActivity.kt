@@ -368,7 +368,7 @@ class MainActivity : Activity() {
         workingCard.addView(
             actionRow(
                 "承認待ちの表示を解除",
-                "終了通知が届かなかった要求（承認待ち・ブラウザ対応必須）を選んで、マスコットの表示を解除します",
+                "終了通知が届かなかった要求（承認待ち・ブラウザ対応必須・対応待ちタグ）を選んで、マスコットの表示を解除します",
                 null
             ) { chooseApprovalToClear() }.root
         )
@@ -411,26 +411,39 @@ class MainActivity : Activity() {
         // 解除時にも種別を渡す。承認とブラウザ対応必須で同じ要求IDが
         // あっても、選んだ側だけが解除される。一覧の表示にも種別を
         // 出して取り違えを防ぐ。
+        // v3.9.27 レビュー修正（subtask 1264、P2-3）: 対応待ちタグも
+        // 同じ一覧に加える。終了タグが届かなかった場合に、未解決IDを
+        // 確認して個別に解除できる非常口。通常の解除は終了タグだけ
+        // で、ここは本人が手動で消すための経路。
+        // 種別: 0=承認、1=ブラウザ対応必須、2=対応待ちタグ
         val entries =
-            MascotService.pendingApprovalIds.map { it to false } +
-                MascotService.pendingBrowserActionIds.map { it to true }
+            MascotService.pendingApprovalIds.map { Triple(it, 0, it) } +
+                MascotService.pendingBrowserActionIds.map {
+                    Triple(it, 1, "$it（ブラウザ対応必須）")
+                } +
+                MascotService.pendingWaitingTagIds.map {
+                    Triple(it, 2, "$it（対応待ちタグ）")
+                }
         if (entries.isEmpty()) {
-            Toast.makeText(this, "承認待ち・ブラウザ対応必須の表示はありません", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "承認待ち・ブラウザ対応必須・対応待ちの表示はありません", Toast.LENGTH_SHORT).show()
             return
         }
-        val labels = entries.map { (id, isBrowser) ->
-            if (isBrowser) "$id（ブラウザ対応必須）" else id
-        }
+        val labels = entries.map { it.third }
         AlertDialog.Builder(this)
             .setTitle("解除する要求を選ぶ")
             .setItems(labels.toTypedArray()) { _, index ->
-                val (id, isBrowser) = entries[index]
+                val (id, kind, _) = entries[index]
                 AlertDialog.Builder(this)
                     .setTitle("承認待ちの表示を解除")
                     .setMessage("要求 $id の表示を解除します。この操作はマスコットの表示だけに反映されます。")
                     .setNegativeButton("キャンセル", null)
                     .setPositiveButton("表示を解除") { _, _ ->
-                        MascotService.clearLocalApproval(this, id, isBrowser)
+                        when (kind) {
+                            2 -> MascotService.clearLocalWaitingTag(this, id)
+                            else -> MascotService.clearLocalApproval(
+                                this, id, kind == 1
+                            )
+                        }
                     }
                     .show()
             }

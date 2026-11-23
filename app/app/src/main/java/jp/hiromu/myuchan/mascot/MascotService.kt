@@ -2832,7 +2832,14 @@ class MascotService : Service() {
                         ) {
                             return
                         }
-                        if (waitingTextPresent && waitingTextShort) {
+                        // v3.9.28 再レビュー修正（継続P2-5）: ここの
+                        // 受理後の更新にも、文面ベース検知と同じ否定
+                        // ガードを入れる。開始タグの文面が否定・解消の
+                        // 報告（「対応待ちの案件はありません」等）の
+                        // 場合に、受理されただけで黄色を立てない。
+                        if (waitingTextPresent && waitingTextShort &&
+                            !waitingNegated
+                        ) {
                             noteWaitingResponse()
                         }
                         val isNew = registerOutcome.result ==
@@ -3364,9 +3371,6 @@ class MascotService : Service() {
     // 付けない」決定と食い違うため、水色は上段も下段も何も表示
     // していない時だけ表示対象にする。
     private fun resolveEffectKind(): Int {
-        // 状態集合の変化をスケジュールへ取り込む（追加の即時表示、
-        // 消滅時の繰り上げは GlowSchedule 側で判定する）。
-        glowSchedule.updateSet(lowerGlowSet())
         val upper = when {
             hasUrgentAttention() -> EFFECT_APPROVAL
             // v3.9.27 (subtask 1260): 文面ベース（タイムアウト付き）と
@@ -3376,10 +3380,22 @@ class MascotService : Service() {
         }
         if (upper != EFFECT_NONE) {
             // 上段が点いている間は下段の回転とタイマーを完全に止める。
+            // v3.9.28 再レビュー修正（新規P2）: 集合の取り込みより
+            // 先に suspend する。先に updateSet すると、窓が隠れて
+            // いる間などに増えた新色が「表示済み」の現在色へ進んで
+            // しまい、上段が解けた時にその色の初回表示が飛ぶ（青の
+            // 表示中に窓が隠れ、その間に対応待ちと作業中が加わった
+            // ケースで、黄色が解けると緑から始めるはずが青へ進んだ。
+            // 先生の JVM 再現）。停止中に取り込めば新色は保留され、
+            // 再開時にまず1回表示される。
             glowSchedule.suspend()
+            glowSchedule.updateSet(lowerGlowSet())
             stopGlowRotationTimer()
             return upper
         }
+        // 状態集合の変化をスケジュールへ取り込む（追加の即時表示、
+        // 消滅時の繰り上げは GlowSchedule 側で判定する）。
+        glowSchedule.updateSet(lowerGlowSet())
         // 上段が消えたら、保持した回転位置の次の色から再開する
         // （resume は停止中だった時だけ位置を進める）。
         val kind = glowSchedule.resume()
@@ -11950,24 +11966,53 @@ class MascotService : Service() {
          * のような文でも、従来は「対応待ち」を含むだけで黄色が立ち、
          * 上段化した結果、下段の巡回まで120秒止めていた。検知の本命は
          * タグ方式（subtask 1260）で、文面ベースは実際に対応を求める
-         * 短文だけに絞る。空白（半角・全角・改行）を除いた形で、
-         * 「対応待ち」直後の否定・解消の定型句と照合する。
+         * 短文だけに絞る。
+         * v3.9.28 再レビュー修正（継続P2-5）: 初版は「対応待ち」直後の
+         * 定型句の列挙だったため、「現在、対応待ちの案件はありません。」
+         * のように前置きや「の案件は」の挿入がある文を取りこぼした。
+         * 先生の処方どおり、判定を文言の切り出しへ一本化する: 空白を
+         * 除いた文面から最後の「対応待ち」の後ろ（文末の句点まで）を
+         * 切り出し、その間に入る助詞・読点・名詞（案件・件・状態など）
+         * と副詞（現在・今）を読み飛ばした先頭が、否定・解消の語幹に
+         * 一致するかで判定する。定型句を増やす対症療法にはしない。
          * 切り出しハーネス（harness3928）でこの関数をそのまま検証する。
          */
         private fun isWaitingNegationText(text: String): Boolean {
             val compact = text.replace(Regex("[\\s　]+"), "")
-            if (!compact.contains("対応待ち")) return false
-            val phrases = listOf(
-                "対応待ちはありません", "対応待ちはありませ",
-                "対応待ちはない", "対応待ちは無い", "対応待ちは無し",
-                "対応待ちはなし", "対応待ちなし", "対応待ち無し",
-                "対応待ちは解消", "対応待ち解消",
-                "対応待ちではなく", "対応待ちじゃない",
-                "対応待ちではありませ",
-                "対応待ちは終了し", "対応待ちが終了し",
-                "対応待ちは終わり", "対応待ちが終わり"
+            val idx = compact.lastIndexOf("対応待ち")
+            if (idx < 0) return false
+            var rest = compact.substring(idx + "対応待ち".length)
+            // 判定範囲は同じ文の中（句点まで）に限る。
+            val end = rest.indexOf('。')
+            if (end >= 0) rest = rest.substring(0, end)
+            // 「対応待ち」と否定・解消の間に入る助詞・読点・名詞・
+            // 副詞を読み飛ばす（「の案件は」「の件、」「は現在」等）。
+            // 読み飛ばしの各段で先に語幹を照合する: 「ではなく」の
+            // 「では」を助詞として読み飛ばしてしまうと、語幹の側が
+            // 壊れて一致しなくなるため。
+            val fillers = listOf(
+                "では", "の", "は", "が", "、",
+                "案件", "件", "もの", "状態", "表示", "通知",
+                "現在", "今"
             )
-            return phrases.any { compact.contains(it) }
+            // 否定・解消の語幹が先頭に来ていれば、否定・解消の報告。
+            val stems = listOf(
+                "ありませ", "ない", "無い", "なし", "無し",
+                "解消", "終了", "終わり",
+                "ではなく", "じゃない", "0件", "ゼロ"
+            )
+            while (true) {
+                if (stems.any { rest.startsWith(it) }) return true
+                var advanced = false
+                for (filler in fillers) {
+                    if (rest.startsWith(filler)) {
+                        rest = rest.substring(filler.length)
+                        advanced = true
+                        break
+                    }
+                }
+                if (!advanced) return false
+            }
         }
 
         /**
