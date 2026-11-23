@@ -1967,8 +1967,9 @@ class MascotService : Service() {
     private var glowLastPhase = 0f
     private var browserCompletionPlaying = false
 
-    // --- v3.9.28 (subtask 1303): グロー下段3色の交互表示 ---
-    /** 下段（青・緑・紫）の回転スケジュール（状態集合と分離した純粋ロジック）。 */
+    // --- v3.9.28 (subtask 1303): グロー下段4色の交互表示 ---
+    /** 下段（青・緑・紫・黄）の回転スケジュール（状態集合と分離した純粋ロジック）。
+     *  黄は v3.9.33 (subtask 1363) で上段から下段へ移った。 */
     private val glowSchedule = GlowSchedule()
     /** 回転タイマーの予約が入っているか。 */
     private var glowRotationPending = false
@@ -3384,16 +3385,20 @@ class MascotService : Service() {
     // 割り込んで回転タイマーを止めるのは「割り込み・優先表示を
     // 付けない」決定と食い違うため、水色は上段も下段も何も表示
     // していない時だけ表示対象にする。
+    // v3.9.33 (subtask 1363): 対応待ち（黄）を上段から下段の回転へ
+    // 移した。v3.9.28 の構成では、作業中（緑）と対応待ち（黄）が
+    // 同時に立つと黄だけが光り続け、緑は対応待ちが解けるまで一度も
+    // 出なかった（作業中が黄を上書きするのとは逆向きだが、交互に
+    // 光らない点は同じ）。以後は上段＝承認系（赤）だけが固定優先で
+    // 回転を止め、下段＝青・緑・紫・黄が重なったら交互表示する。
+    // 黄の提示順は末尾（青→緑→紫→黄）で、既存3色の相対順は変えない。
     private fun resolveEffectKind(): Int {
         val upper = when {
             hasUrgentAttention() -> EFFECT_APPROVAL
-            // v3.9.27 (subtask 1260): 文面ベース（タイムアウト付き）と
-            // タグ経路（ID集合）のどちらかが立っていれば対応待ち
-            waitingResponseActive || waitingTagIds.isNotEmpty() -> EFFECT_WAITING
             else -> EFFECT_NONE
         }
         if (upper != EFFECT_NONE) {
-            // 上段が点いている間は下段の回転とタイマーを完全に止める。
+            // 上段（承認待ち）が点いている間は下段の回転とタイマーを完全に止める。
             // v3.9.28 再レビュー修正（新規P2）: 集合の取り込みより
             // 先に suspend する。先に updateSet すると、窓が隠れて
             // いる間などに増えた新色が「表示済み」の現在色へ進んで
@@ -3433,12 +3438,17 @@ class MascotService : Service() {
     /**
      * v3.9.28: 下段（回転対象）の状態集合を返す。EFFECT_* の値は
      * GlowSchedule の KIND_* と一致させてある（BROWSER=2／WORKING=1／
-     * UNREAD=6）。
+     * WAITING=5／UNREAD=6）。
+     * v3.9.33 (subtask 1363): 対応待ち（黄）を下段へ移した。
+     * v3.9.27 (subtask 1260) の立ち条件はそのまま: 文面ベース
+     * （タイムアウト付き）とタグ経路（ID集合）のどちらかが立って
+     * いれば対応待ち。承認待ち（赤）だけが上段に残る。
      */
     private fun lowerGlowSet(): Set<Int> {
-        val set = HashSet<Int>(3)
+        val set = HashSet<Int>(4)
         if (browserActive) set.add(EFFECT_BROWSER)
         if (workingActive) set.add(EFFECT_WORKING)
+        if (waitingResponseActive || waitingTagIds.isNotEmpty()) set.add(EFFECT_WAITING)
         if (unreadMessageCount > 0) set.add(EFFECT_UNREAD)
         return set
     }
@@ -11371,9 +11381,10 @@ class MascotService : Service() {
          *  範囲で自然に見える中間として 300ms を採用。 */
         private const val GLOW_TRANSITION_MS = 300L
 
-        /** v3.9.28 (subtask 1303): グロー下段3色の交互表示で、1色を
+        /** v3.9.28 (subtask 1303): グロー下段4色の交互表示で、1色を
          *  表示する時間（ms）。色数によらず約2秒で統一する（本人の
-         *  決定。Codex先生の調整可能範囲 1.8〜2.5秒の内側）。 */
+         *  決定。Codex先生の調整可能範囲 1.8〜2.5秒の内側）。
+         *  黄は v3.9.33 (subtask 1363) で下段へ移った。 */
         private const val GLOW_ROTATION_MS = 2_000L
 
         /** v3.8: 状態エフェクトの種別（仕様書 §57）。 */
