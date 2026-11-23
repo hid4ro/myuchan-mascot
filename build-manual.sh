@@ -1,4 +1,5 @@
 #!/bin/bash
+# v3.9.31: versionCode 88。リリースモーションのバリエーション第8陣（subtask 1342）を差し替え。take1 [0,96]「立ち上がりのみ」（97フレーム・4,026ms・durations {41,42}）を res の anim_drag_release.webp へ入れた（旧67フレーム・2,791msの v3.9.16 版は release_var8_work/backup_pre_var8/ に保存）。正規素材 animation_assets/mascot_drag_release_transparent.webp は125フレーム・5,208msの種素材（マスター）で、res のトリム版とは別物のため今回は触らない（release_success_recipe_20261122.md の種素材／トリム版の区別どおり）。コードは無変更（素材のみ）。納品前に Codex先生の完成品レビューと実機確認を通す手順のため、本ビルド時点では未納品。
 # v3.9.30: versionCode 87。耳ゆらゆらモーション anim_idle_earalt の白フリンジ修正（subtask 1257）。Work 回答（局所リカラーで仕上げる）を受け、B2 の残り物（塗った面の根元側の白い三角・上縁の細い明るい線）を B3 で磨き上げ（ear1257_work/b3/anim_idle_earalt_b3.webp、238フレーム・全83ms・合計19,754ms・耳バンド純白0px・アルファ最大差0、詳細は qc_earalt_fringe_1257_20261123.md §9）。B3 を res の anim_idle_earalt.webp と正規素材 animation_assets/mascot_idle_earalt_transparent.webp の両方へ差し替え（差し替え前は ear1257_work/b3/backup_pre_b3/ に保存）。コードは無変更（素材のみ）。納品前に Codex先生の完成品レビューと実機確認を通す手順のため、本ビルド時点では未納品。
 # v3.9.29: versionCode 86。キーボード避難・復帰の連続時にリリースモーションの出が遅れる問題の修正（subtask 1314、subtask 1277 の調査に基づく。みゅーちゃんの決定「常に最新到着を即時再生」、しきい値なし）。原因は v3.9.22（subtask 1050）の保留キュー設計の残存コストで、復帰の到着リリースは先行リリースの終了まで待たされ、遅れは先行リリースの残り時間で 0〜約2,791ms。修正は finishSlideToCorner() の末尾と新設の打ち切り処理 tryPreemptPriorReleaseForPendingArrival() のみで、tryConsumePendingArrivalRelease() の条件自体は変えない。打ち切りの対象は先行リリースの再生中だけで、承認系・ブラウザ完了再生中・表示抑制・隅変更など他の理由で待っている場合は従来どおり保留を残す。順序の要点は、新しい再生を先に開始して世代（releasePlayGeneration）を進めてから旧素材を止めること（939 の世代管理で旧素材の終了通知を棄却し、先に止めた場合の二度流しを防ぐ）。保留は再生の前に消す。旧素材を finishedDrawable へは記録しない（945）。新しい再生がデコード失敗・静止画フォールバックになった場合は既存の recoverReleaseWithoutPlayback へ合流する（942）。到着経由は avoidSameInstanceRestart=true を維持し、ケース3の巻き戻しは使わない（1076）。先読みが進行中の場合はケース2の待ち＋タイムアウト経路が働く（1283）。切り出しハーネス harness3929 で構造チェック（世代・見張り・保留の整合）を追加し、harness3928 の既存テストも回帰として再実行する。素材は無変更（コードのみ）。納品前に Codex先生のレビューを通す手順のため、本ビルド時点では未納品。
 # v3.9.28: versionCode 85。グロー下段3色の交互表示（subtask 1303、本人の発案＋Codex先生の設計相談 codex_consult_glow_rotation_20261123.md、本人の確定設計）。状態表示を2段構成へ変更: 上段＝承認系（赤 F44336）・対応待ち（黄 FFC400）は固定優先で従来どおり。下段＝ブラウザ作業中（青 2979FF）・作業中（緑 00E676）・未読（紫 AA00FF）は重なったら1色あたり約2秒（GLOW_ROTATION_MS = 2000）で交互表示する。提示順は固定（青→緑→紫）で、未読がある時は紫を1つおきに入れて出現頻度を2倍にする（3色なら 青→紫→緑→紫→青→…。本人の設計）。新しい状態は到着直後に即1回表示してから固定順の回転へ戻り、表示中の色が消えたら残り時間を待たず即座に次の色へ進む。追加・消滅でサイクルは回し直さない。上段が点いている間は回転とタイマーを完全に止め、上段が消えたら保持した位置の次の色から再開する（停止中に来た新しい色は再開時にまず1回表示）。ブラウザ完了（水色 00BCD4）は回転に含めず割り込み・優先表示も付けない（本人の決定）が、上段の下に置くため対応待ちとの前後だけ従来から入れ替わる（旧: 完了＞対応待ち → 新: 対応待ち＞完了）。実装は状態の集合（GlowSet）と表示スケジュール（GlowSchedule.kt、Android 非依存の純粋ロジック）を分離し、resolveEffectKind は「上段があれば上段、無ければ回転の現在色」を返す形にした。切り出しハーネス harness3928 で69件検証（サイクル構成・回転列・到着即時表示・消滅繰り上げ・停止と再開・先生指定の4パターン）。既存の300msフェード遷移（v3.9.25〜26）・色6種・alpha 帯 205〜255・半径 12dp・ハロー3回重ね・失効ルール（作業中は約30秒、承認・対応待ちタグは自動失効なし）は無変更。素材は無変更（コードのみ）。納品前に Codex先生のレビューを通す手順のため、本ビルド時点では未納品。
@@ -708,7 +709,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 87 --version-name 3.9.30
+  --version-code 88 --version-name 3.9.31
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -736,9 +737,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v3930.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v3931.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v3930.apk"
-cp "$OUT/myuchan_mascot_v3930.apk" ~/workspace/your_files/myuchan_mascot_v3930.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v3930.apk
-echo "BUILD OK (v3.9.30)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v3931.apk"
+cp "$OUT/myuchan_mascot_v3931.apk" ~/workspace/your_files/myuchan_mascot_v3931.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v3931.apk
+echo "BUILD OK (v3.9.31)"
