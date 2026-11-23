@@ -8525,10 +8525,19 @@ class MascotService : Service() {
         // 塞ぐ。プール切替の流し直しは、登録があった場合と保留が
         // あった場合に限る（従来どおり何も無い到着では触らない）。
         val hadPendingArrival = pendingArrivalRelease != null
-        if (!tryConsumePendingArrivalRelease() &&
-            (arrivalReleaseRegistered || hadPendingArrival)
-        ) {
-            refreshAnimState()
+        if (!tryConsumePendingArrivalRelease()) {
+            // v3.9.29 (subtask 1314): 消費に失敗した理由が先行リリース
+            // の再生中なら、最新到着を即時再生するため先行を打ち切る。
+            // 他の理由（承認系・ブラウザ完了再生中・表示抑制・隅変更
+            // など）では従来どおり保留を残す。打ち切って再生できた
+            // 場合は、状態プールへの切替は次のリリースの終了時へ回る
+            // ため、ここでは refreshAnimState を流さない（消費成功時
+            // と同じ扱い）。
+            if (!tryPreemptPriorReleaseForPendingArrival() &&
+                (arrivalReleaseRegistered || hadPendingArrival)
+            ) {
+                refreshAnimState()
+            }
         }
     }
 
@@ -8608,6 +8617,100 @@ class MascotService : Service() {
         // v3.9.22 レビュー修正（subtask 1076）: 到着経由では表示中の
         // 旧インスタンスの巻き戻し（ケース3）を避ける
         playReleaseFromStart(avoidSameInstanceRestart = true)
+    }
+
+    /**
+     * v3.9.29 (subtask 1314): 保留中の到着リリースのため、先行する
+     * リリース再生を打ち切って最新到着を即時再生する。キーボード避難・
+     * 復帰が連続した時、復帰の到着リリースは v3.9.22 の保留キューで
+     * 先行リリースの終了まで待たされ、最大 2,791ms 遅れて出ていた
+     * （subtask 1277 の調査）。本人の決定「常に最新到着を即時再生」
+     * に従い、しきい値は入れない。
+     * 打ち切りの対象は「先行リリースの再生中」だけ。承認系・ブラウザ
+     * 完了再生中・表示抑制・隅変更など、他の理由で待っている場合は
+     * 従来どおり保留を残す。tryConsumePendingArrivalRelease の条件
+     * 自体は変えない（他経路への影響を避ける）。
+     * 順序の要点: 新しい再生を先に開始して世代を進めてから旧素材を
+     * 止める。playReleaseFromStart が releasePlayGeneration を進め、
+     * 反映済み素材の記録を消すため、この後に旧素材を止めても、その
+     * 終了通知は世代不一致・対象不一致で judgeReleaseEnd が棄却する
+     * （939 の世代管理）。先に止めると、stop() 由来の終了通知が旧
+     * 世代のまま受理され、復帰処理が保留を消費してから新しい再生が
+     * もう一度始まる二度流しになる恐れがある。保留は tryConsume と
+     * 同じく再生の前に消す（新しい再生の終了時に同じ到着をもう一度
+     * 再生しないため）。旧素材を finishedDrawable へは記録しない
+     * （記録すると復帰後の pinSettledLayer が旧素材を start() して
+     * 巻き戻す。945）。新しい再生がデコード失敗・静止画フォール
+     * バックになった場合は、playReleaseFromStart の既存経路が
+     * recoverReleaseWithoutPlayback へ合流させる（942）。
+     * 戻り値は打ち切って再生を開始したか。
+     */
+    private fun tryPreemptPriorReleaseForPendingArrival(): Boolean {
+        val req = pendingArrivalRelease ?: return false
+        if (dragPhase != DragPhase.RELEASE) return false
+        if (rootView == null || !isOverlayShown || suppressed ||
+            Prefs.isHidden(this)
+        ) return false
+        if (cornerSlideAnimator != null) return false
+        if (browserCompletionPlaying) return false
+        // v3.9.22 レビュー修正（subtask 1076）と対称: 承認系が未解決の
+        // 間は、後発の到着リリースで承認系の本体モーションを上書き
+        // しない。保留は残し、承認が解けた後の到着で改めて消費を試す。
+        if (hasUrgentAttention()) return false
+        // 再生中のリリースがこの到着自身のもの（またはこの到着より
+        // 新しい到着のもの）なら打ち切らない。931 の二度流し対策と
+        // 競合させない。ドラッグ由来（currentReleaseArrivalId == 0）
+        // の先行は打ち切り対象にする（検証項目3）。
+        if (currentReleaseArrivalId != 0L &&
+            currentReleaseArrivalId >= req.arrivalId
+        ) return false
+        // 到着した隅に今もいるか（tryConsumePendingArrivalRelease と
+        // 同じ照合。隅が変わっていたら古い到着の要求として破棄する）。
+        val displayCorner = if (imeEvacuated) {
+            cornerOf(cornerIsLeft(currentCorner()), true)
+        } else {
+            currentCorner()
+        }
+        if (displayCorner != req.targetCorner) {
+            pendingArrivalRelease = null
+            Log.d(
+                "ArrivalRelease",
+                "drop queued arrival release on preempt: corner changed" +
+                    " id=${req.arrivalId} target=${req.targetCorner}" +
+                    " current=$displayCorner"
+            )
+            return false
+        }
+        val oldDrawable = releasePlayDrawable
+        val oldArrivalId = currentReleaseArrivalId
+        val oldGen = releasePlayGeneration
+        // 保留を先に消してから新しい再生へ進む（tryConsume と同じ順序。
+        // 消さないと新しい再生の終了時に同じ到着をもう一度再生する）。
+        pendingArrivalRelease = null
+        Log.d(
+            "ArrivalRelease",
+            "preempt prior release for latest arrival" +
+                " oldArrivalId=$oldArrivalId newArrivalId=${req.arrivalId}" +
+                " oldGen=$oldGen" +
+                " at=${SystemClock.uptimeMillis()}"
+        )
+        // 新しい再生は復帰スライド開始時の先読みインスタンス（ケース1）
+        // を使うためデコード待ちは入らない。先読みが進行中の場合は
+        // ケース2の待ち＋タイムアウト経路が働く（1283）。
+        playArrivalRelease(req.arrivalId)
+        // 先行リリースを clean に止める。新しい再生が世代を進めた後
+        // なので、stop() 由来の終了通知（同期・非同期を問わず）は
+        // judgeReleaseEnd で棄却される。旧見張りも無効化する（新しい
+        // 再生が張り直した見張りには触らない。disarmAnimWatchdogFor
+        // は対象不一致なら何もしない）。
+        // 旧素材がまだデコード待ち（releasePlayDrawable == null）の
+        // 場合は、止める素材が無いだけで、新しい再生の世代照合が
+        // 古い待ちを無効化する。
+        if (oldDrawable != null) {
+            disarmAnimWatchdogFor(oldDrawable)
+            (oldDrawable as? AnimatedImageDrawable)?.stop()
+        }
+        return true
     }
 
     /**
