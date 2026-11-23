@@ -1957,6 +1957,9 @@ class MascotService : Service() {
     private val glowSchedule = GlowSchedule()
     /** 回転タイマーの予約が入っているか。 */
     private var glowRotationPending = false
+    /** v3.9.28 レビュー修正（P2-1）: 直近に表示した下段の色。
+     *  表示色が変わった時だけ2秒枠を始め直すための照合用。 */
+    private var lastLowerGlowKind = EFFECT_NONE
     /** 1色あたり約2秒で次の色へ進める回転タイマー。 */
     private val glowRotationRunnable = object : Runnable {
         override fun run() {
@@ -2704,7 +2707,13 @@ class MascotService : Service() {
         // 終了タグの文面にも「対応待ち」が含まれるため、ここで
         // 文面ベースを立てると終了した直後に120秒だけ黄が残る。
         // タグの受理は後段の特殊タグ処理で行う。
-        if (waitingTextPresent && waitingTextShort &&
+        // v3.9.28 レビュー修正（P2-5）: 否定・解消の報告（「対応待ちは
+        // ありません」「対応待ちは解消しました」等）でも立てない。
+        // 文面ベースは実際に対応を求める短文だけに絞る（タグ方式が
+        // 本命経路であることは変えない）。
+        val waitingNegated =
+            isWaitingNegationText(title) || isWaitingNegationText(body)
+        if (waitingTextPresent && waitingTextShort && !waitingNegated &&
             parsedSpecialEarly?.kind != SPECIAL_BROWSER_ACTION_START &&
             parsedSpecialEarly?.kind != SPECIAL_WAITING_START &&
             parsedSpecialEarly?.kind != SPECIAL_WAITING_END
@@ -3349,8 +3358,11 @@ class MascotService : Service() {
     // させない。下段＝ブラウザ作業中（青）・作業中（緑）・未読（紫）は
     // 重なったら GlowSchedule で交互表示（回転）する。ブラウザ完了
     // （水色）は回転に含めず、割り込み・優先表示も付けない（本人の
-    // 決定）。ただし上段の下に置くため、対応待ちとの前後だけ従来から
-    // 入れ替わる（旧: 完了＞対応待ち → 新: 対応待ち＞完了）。
+    // 決定）。当初は上段の下（対応待ちの下）に置いていたが、
+    // v3.9.28 レビュー修正（P2-2）で最下位へ降格した: 水色が下段を
+    // 割り込んで回転タイマーを止めるのは「割り込み・優先表示を
+    // 付けない」決定と食い違うため、水色は上段も下段も何も表示
+    // していない時だけ表示対象にする。
     private fun resolveEffectKind(): Int {
         // 状態集合の変化をスケジュールへ取り込む（追加の即時表示、
         // 消滅時の繰り上げは GlowSchedule 側で判定する）。
@@ -3360,21 +3372,32 @@ class MascotService : Service() {
             // v3.9.27 (subtask 1260): 文面ベース（タイムアウト付き）と
             // タグ経路（ID集合）のどちらかが立っていれば対応待ち
             waitingResponseActive || waitingTagIds.isNotEmpty() -> EFFECT_WAITING
-            browserCompletionPlaying -> EFFECT_BROWSER_COMPLETED
             else -> EFFECT_NONE
         }
-        return if (upper != EFFECT_NONE) {
+        if (upper != EFFECT_NONE) {
             // 上段が点いている間は下段の回転とタイマーを完全に止める。
             glowSchedule.suspend()
             stopGlowRotationTimer()
-            upper
-        } else {
-            // 上段が消えたら、保持した回転位置の次の色から再開する
-            // （resume は停止中だった時だけ位置を進める）。
-            val kind = glowSchedule.resume()
-            syncGlowRotationTimer(kind)
-            kind
+            return upper
         }
+        // 上段が消えたら、保持した回転位置の次の色から再開する
+        // （resume は停止中だった時だけ位置を進める）。
+        val kind = glowSchedule.resume()
+        // v3.9.28 レビュー修正（P2-1）: 表示色が変わった時だけ、その
+        // 色の2秒枠を始め直す。新色の即時表示や表示中の色の消滅で
+        // 色が変わっても前の色のタイマーが残ると、新しい色が枠の
+        // 残り時間（最悪100ms程度）で切り替わってしまう。同じ色の
+        // 再評価では期限を延ばさない（slotRestart=false で既存の
+        // 予約を維持する）。
+        val slotRestart = kind != lastLowerGlowKind
+        lastLowerGlowKind = kind
+        syncGlowRotationTimer(kind, slotRestart)
+        if (kind != EFFECT_NONE) return kind
+        // v3.9.28 レビュー修正（P2-2）: 水色は最下位。上段も下段も
+        // 表示していない時だけ表示対象にする（下段表示中は巡回を
+        // 続け、水色でタイマーを止めない）。
+        if (browserCompletionPlaying) return EFFECT_BROWSER_COMPLETED
+        return kind
     }
 
     /**
@@ -3390,10 +3413,19 @@ class MascotService : Service() {
         return set
     }
 
-    /** v3.9.28: 回転タイマーを表示種別に合わせて張る／止める。 */
-    private fun syncGlowRotationTimer(kind: Int) {
+    /**
+     * v3.9.28: 回転タイマーを表示種別に合わせて張る／止める。
+     * v3.9.28 レビュー修正（P2-1）: restartSlot=true（表示色が変わった）
+     * の時は既存の予約を取り消して2秒枠を始め直す。false（同じ色の
+     * 再評価）の時は既存の予約を維持し、期限を延ばさない。
+     */
+    private fun syncGlowRotationTimer(kind: Int, restartSlot: Boolean = false) {
         if (kind != EFFECT_NONE && glowSchedule.isRotating()) {
-            if (!glowRotationPending) {
+            if (restartSlot) {
+                handler.removeCallbacks(glowRotationRunnable)
+                glowRotationPending = true
+                handler.postDelayed(glowRotationRunnable, GLOW_ROTATION_MS)
+            } else if (!glowRotationPending) {
                 glowRotationPending = true
                 handler.postDelayed(glowRotationRunnable, GLOW_ROTATION_MS)
             }
@@ -7800,7 +7832,15 @@ class MascotService : Service() {
             val frame = animator.animatedValue as Float
             val rise = if (browserCompletion) {
                 val pulse = kotlin.math.sin(frame * Math.PI).toFloat().coerceAtLeast(0f)
-                renderGlow(pulse)
+                // v3.9.28 レビュー修正（P2-2）: 完了パルスは水色が
+                // 実際に表示対象の時だけ描画へ渡す。従来は無条件に
+                // renderGlow(pulse) を呼んでいたため、対応待ち（黄）
+                // 等が優先表示されている間も黄色の明滅に完了パルスが
+                // 混ざっていた。他の色の明滅は各自のアニメーターが
+                // 担うので、ここでは渡さない。
+                if (effectKind == EFFECT_BROWSER_COMPLETED) {
+                    renderGlow(pulse)
+                }
                 dp(6) * pulse
             } else {
                 frame
@@ -11902,6 +11942,32 @@ class MascotService : Service() {
                 ?: parseSpecialTag(title.trim())
                     ?.takeIf { it.kind == SPECIAL_DOWNLOAD }
                     ?.let { if (it.payload.isEmpty()) downloadSpecial(body.trim()) else it }
+        }
+
+        /**
+         * v3.9.28 レビュー修正（P2-5）: 文面ベースの対応待ち補助検知で、
+         * 否定・解消の報告を除外するための判定。「対応待ちはありません」
+         * のような文でも、従来は「対応待ち」を含むだけで黄色が立ち、
+         * 上段化した結果、下段の巡回まで120秒止めていた。検知の本命は
+         * タグ方式（subtask 1260）で、文面ベースは実際に対応を求める
+         * 短文だけに絞る。空白（半角・全角・改行）を除いた形で、
+         * 「対応待ち」直後の否定・解消の定型句と照合する。
+         * 切り出しハーネス（harness3928）でこの関数をそのまま検証する。
+         */
+        private fun isWaitingNegationText(text: String): Boolean {
+            val compact = text.replace(Regex("[\\s　]+"), "")
+            if (!compact.contains("対応待ち")) return false
+            val phrases = listOf(
+                "対応待ちはありません", "対応待ちはありませ",
+                "対応待ちはない", "対応待ちは無い", "対応待ちは無し",
+                "対応待ちはなし", "対応待ちなし", "対応待ち無し",
+                "対応待ちは解消", "対応待ち解消",
+                "対応待ちではなく", "対応待ちじゃない",
+                "対応待ちではありませ",
+                "対応待ちは終了し", "対応待ちが終了し",
+                "対応待ちは終わり", "対応待ちが終わり"
+            )
+            return phrases.any { compact.contains(it) }
         }
 
         /**

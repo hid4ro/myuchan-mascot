@@ -163,14 +163,23 @@ class GlowSchedule {
         if (!suspended) return current
         suspended = false
         val pending = pendingArrival
+        // v3.9.28 レビュー修正（P2-3）: 停止期間の印（停止中に表示色が
+        // 繰り上がった）は、再開のどの分岐でもここで消費する。保留
+        // 到着の分岐で消費し忘れると印が残り、次の停止・再開で前回の
+        // 繰り上がり扱いになって同じ色を繰り返してしまう（先生の
+        // JVM 検証で再現：青→停止中に緑へ繰り上がり＋紫が到着→再開で
+        // 紫を表示した後、再び止めて再開すると本来は緑へ進むところで
+        // 紫を繰り返した）。
+        val replaced = currentReplacedWhileSuspended
+        currentReplacedWhileSuspended = false
         when {
             pending != null && pending in cycle -> {
                 pendingArrival = null
                 current = pending
                 index = cycle.indexOf(pending)
             }
-            currentReplacedWhileSuspended -> {
-                currentReplacedWhileSuspended = false
+            replaced -> {
+                // 繰り上がった色をそのまま出す（位置は付け替え済み）。
             }
             else -> advance()
         }
