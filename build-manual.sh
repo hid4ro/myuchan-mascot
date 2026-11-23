@@ -1,4 +1,5 @@
 #!/bin/bash
+# v3.9.30: versionCode 87。耳ゆらゆらモーション anim_idle_earalt の白フリンジ修正（subtask 1257）。Work 回答（局所リカラーで仕上げる）を受け、B2 の残り物（塗った面の根元側の白い三角・上縁の細い明るい線）を B3 で磨き上げ（ear1257_work/b3/anim_idle_earalt_b3.webp、238フレーム・全83ms・合計19,754ms・耳バンド純白0px・アルファ最大差0、詳細は qc_earalt_fringe_1257_20261123.md §9）。B3 を res の anim_idle_earalt.webp と正規素材 animation_assets/mascot_idle_earalt_transparent.webp の両方へ差し替え（差し替え前は ear1257_work/b3/backup_pre_b3/ に保存）。コードは無変更（素材のみ）。納品前に Codex先生の完成品レビューと実機確認を通す手順のため、本ビルド時点では未納品。
 # v3.9.29: versionCode 86。キーボード避難・復帰の連続時にリリースモーションの出が遅れる問題の修正（subtask 1314、subtask 1277 の調査に基づく。みゅーちゃんの決定「常に最新到着を即時再生」、しきい値なし）。原因は v3.9.22（subtask 1050）の保留キュー設計の残存コストで、復帰の到着リリースは先行リリースの終了まで待たされ、遅れは先行リリースの残り時間で 0〜約2,791ms。修正は finishSlideToCorner() の末尾と新設の打ち切り処理 tryPreemptPriorReleaseForPendingArrival() のみで、tryConsumePendingArrivalRelease() の条件自体は変えない。打ち切りの対象は先行リリースの再生中だけで、承認系・ブラウザ完了再生中・表示抑制・隅変更など他の理由で待っている場合は従来どおり保留を残す。順序の要点は、新しい再生を先に開始して世代（releasePlayGeneration）を進めてから旧素材を止めること（939 の世代管理で旧素材の終了通知を棄却し、先に止めた場合の二度流しを防ぐ）。保留は再生の前に消す。旧素材を finishedDrawable へは記録しない（945）。新しい再生がデコード失敗・静止画フォールバックになった場合は既存の recoverReleaseWithoutPlayback へ合流する（942）。到着経由は avoidSameInstanceRestart=true を維持し、ケース3の巻き戻しは使わない（1076）。先読みが進行中の場合はケース2の待ち＋タイムアウト経路が働く（1283）。切り出しハーネス harness3929 で構造チェック（世代・見張り・保留の整合）を追加し、harness3928 の既存テストも回帰として再実行する。素材は無変更（コードのみ）。納品前に Codex先生のレビューを通す手順のため、本ビルド時点では未納品。
 # v3.9.28: versionCode 85。グロー下段3色の交互表示（subtask 1303、本人の発案＋Codex先生の設計相談 codex_consult_glow_rotation_20261123.md、本人の確定設計）。状態表示を2段構成へ変更: 上段＝承認系（赤 F44336）・対応待ち（黄 FFC400）は固定優先で従来どおり。下段＝ブラウザ作業中（青 2979FF）・作業中（緑 00E676）・未読（紫 AA00FF）は重なったら1色あたり約2秒（GLOW_ROTATION_MS = 2000）で交互表示する。提示順は固定（青→緑→紫）で、未読がある時は紫を1つおきに入れて出現頻度を2倍にする（3色なら 青→紫→緑→紫→青→…。本人の設計）。新しい状態は到着直後に即1回表示してから固定順の回転へ戻り、表示中の色が消えたら残り時間を待たず即座に次の色へ進む。追加・消滅でサイクルは回し直さない。上段が点いている間は回転とタイマーを完全に止め、上段が消えたら保持した位置の次の色から再開する（停止中に来た新しい色は再開時にまず1回表示）。ブラウザ完了（水色 00BCD4）は回転に含めず割り込み・優先表示も付けない（本人の決定）が、上段の下に置くため対応待ちとの前後だけ従来から入れ替わる（旧: 完了＞対応待ち → 新: 対応待ち＞完了）。実装は状態の集合（GlowSet）と表示スケジュール（GlowSchedule.kt、Android 非依存の純粋ロジック）を分離し、resolveEffectKind は「上段があれば上段、無ければ回転の現在色」を返す形にした。切り出しハーネス harness3928 で69件検証（サイクル構成・回転列・到着即時表示・消滅繰り上げ・停止と再開・先生指定の4パターン）。既存の300msフェード遷移（v3.9.25〜26）・色6種・alpha 帯 205〜255・半径 12dp・ハロー3回重ね・失効ルール（作業中は約30秒、承認・対応待ちタグは自動失効なし）は無変更。素材は無変更（コードのみ）。納品前に Codex先生のレビューを通す手順のため、本ビルド時点では未納品。
 # v3.9.27: versionCode 84。作業中グローが一瞬で終わる問題の修正（subtask 1259、Codex先生への相談 codex_consult_glow_early_clear_20261123.md の結論に基づく）。原因: MascotService.handleSpeech() が通常通知（kind=normal）の受信だけで、ステータスカードの残存やタスクの一致を確認せずに作業中（working）とブラウザ作業中（browser）の両状態を解除していた。そのため作業中カードが残っていても、通常メッセージが届いた瞬間に作業中（緑）のグローが落ち、通常通知で増えた未読（紫）が表に出ていた。修正: handleSpeech の通常通知経路から両状態の解除を外した。あわせて設計の微修正（2026-11-23 本人指摘）として、カードの削除検知（種別ごとの独立解除＋分類できない削除のフォールバック一括解除）でも即時解除しないよう SpeechListener の削除分岐を変更し、解除は「定期確認（生存確認）の失効（最後の確認から約30秒のタイマー満了）」に一本化した。失効の猶予は当初は先生処方の約120秒で設計したが、本人の希望（2026-11-23「理想はリアルタイムで、今作業してるかしてないかの実態を知りたいだけ」）で約30秒へ短縮した（STATUS_EXPIRY_MS = 30秒。定期存在確認の間隔も45秒→15秒へ詰め、生きているカードは失効窓の中で複数回再確認される。文面ベース対応待ちの120秒タイムアウトは別機能のため不変）。理由: Museアプリの処理中通知は生成のたびに出て消える断続的なもので、返信が届いた時点で処理中カード自体が取り下げられ、裏で作業（サブエージェント）が続いていても通知が無い時間帯がある（2026-11-23 12:20／12:22の実機スクショで確認）。削除は「状態の更新が止まった」として扱い、作業が本当に終われば失効で自然に消える。ブラウザタスクの完了信号など明示的な完了経路の即時解除は従来どおり。通常通知本来の処理（未読カウントの増加・吹き出し表示・自動消去は KIND_NORMAL のみで従来どおり）は無変更。承認待ちの解除経路（通常メッセージ到着による clearAllApprovalRequests）は v3.9.14 以来の確定仕様のため対象外で無変更。状態の優先順位・色6種・alpha 帯 205〜255・半径 12dp・ハロー3回重ね・300ms フェードは v3.9.26 のまま不変。素材は無変更（コードのみ）。納品前に Codex先生のレビューを通す手順のため、本ビルド時点では未納品。
@@ -707,7 +708,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 86 --version-name 3.9.29
+  --version-code 87 --version-name 3.9.30
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -735,9 +736,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v3929.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v3930.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v3929.apk"
-cp "$OUT/myuchan_mascot_v3929.apk" ~/workspace/your_files/myuchan_mascot_v3929.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v3929.apk
-echo "BUILD OK (v3.9.29)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v3930.apk"
+cp "$OUT/myuchan_mascot_v3930.apk" ~/workspace/your_files/myuchan_mascot_v3930.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v3930.apk
+echo "BUILD OK (v3.9.30)"
