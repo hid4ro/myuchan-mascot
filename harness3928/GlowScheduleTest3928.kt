@@ -121,6 +121,36 @@ fun main() {
         check("4色の回転列は紫→緑→紫→黄→紫→青の繰り返し", seq, listOf(U, W, U, Y, U, B, U))
     }
     run {
+        // v3.9.33 レビュー修正（低1）: 4色回転で緑の直後の紫を表示中に
+        // 黄が消えても、紫の付け替えが起きず次は青へ進む（緑の繰り返しなし）。
+        // 旧実装（色だけの indexOf）では紫が先頭側へ付き、緑→紫→緑→紫→青
+        // と緑がもう一度表示された（先生の JVM 再現）。
+        val s = GlowSchedule()
+        checkKind("4色一括到着は青から", s.updateSet(setOf(B, W, U, Y)), B)
+        checkKind("次は紫", s.advance(), U)
+        checkKind("次は緑", s.advance(), W)
+        checkKind("次は紫（緑の直後）", s.advance(), U)
+        checkKind("黄が消えても紫のまま", s.updateSet(setOf(B, W, U)), U)
+        check("黄なし3色のサイクル", s.cycle, listOf(B, U, W, U))
+        checkKind("次は青（緑の繰り返しなし）", s.advance(), B)
+        checkKind("その次は紫", s.advance(), U)
+        checkKind("その次は緑", s.advance(), W)
+    }
+    run {
+        // v3.9.33 レビュー修正（低1）: 表示中の緑が消えて直後の紫へ
+        // 繰り上がる時も、紫の付け替えが起きないこと。旧実装では紫が
+        // 先頭側へ付き、次は黄へ進んでいた。
+        val s = GlowSchedule()
+        checkKind("4色一括到着は青から", s.updateSet(setOf(B, W, U, Y)), B)
+        checkKind("次は紫", s.advance(), U)
+        checkKind("次は緑", s.advance(), W)
+        checkKind("緑が消えたら直後の紫へ", s.updateSet(setOf(B, U, Y)), U)
+        check("消滅後のサイクル", s.cycle, listOf(B, U, Y, U))
+        checkKind("次は青", s.advance(), B)
+        checkKind("その次は紫", s.advance(), U)
+        checkKind("その次は黄", s.advance(), Y)
+    }
+    run {
         // 黄が無い集合のサイクルは v3.9.28 と同一（既存3色の相対順を維持）
         val s = GlowSchedule()
         s.updateSet(setOf(B, W, U))

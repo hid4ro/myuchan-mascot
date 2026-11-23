@@ -93,6 +93,50 @@ class GlowSchedule {
     }
 
     /**
+     * v3.9.33 レビュー修正（低1）: 旧サイクルのスロットを新サイクルへ
+     * 付ける。色だけ（indexOf）で付け替えると、紫はサイクル内に複数
+     * あるため先頭側の紫スロットへ付け替わってしまう。4色回転で緑の
+     * 直後の紫を表示中に黄が消えると、新サイクルでは紫が先頭側（青の
+     * 直後）へ付き、次に進むと緑がもう一度表示される（緑→紫→緑→紫→青。
+     * 先生の JVM 再現）。紫スロットは「直前の紫以外の色」（＝その紫の
+     * 前置き）で識別する。前置きの色が消えていた時は、提示順で前置きの
+     * 次に残っている色の紫へ付ける（無ければ新サイクルの最初の紫）。
+     */
+    private fun mapSlotToNewCycle(oldCycle: List<Int>, oldSlot: Int, newCycle: List<Int>): Int {
+        if (newCycle.isEmpty()) return 0
+        val kind = oldCycle.getOrNull(oldSlot) ?: return 0
+        if (kind != KIND_UNREAD) {
+            val i = newCycle.indexOf(kind)
+            return if (i >= 0) i else 0
+        }
+        // 紫：前置き（旧スロットの直前の紫以外の色）と同じ紫へ付ける。
+        val prevOther = if (oldSlot > 0) oldCycle.getOrNull(oldSlot - 1) else null
+        if (prevOther != null && prevOther != KIND_UNREAD) {
+            val target = purpleSlotAfter(newCycle, prevOther)
+            if (target >= 0) return target
+            // 前置きが消えた時：提示順で前置きの次に残っている色の紫へ。
+            val orderIdx = ORDER.indexOf(prevOther)
+            if (orderIdx >= 0) {
+                for (step in 1..ORDER.size) {
+                    val next = ORDER[(orderIdx + step) % ORDER.size]
+                    if (next == KIND_UNREAD) continue
+                    val t = purpleSlotAfter(newCycle, next)
+                    if (t >= 0) return t
+                }
+            }
+        }
+        return newCycle.indexOf(KIND_UNREAD).coerceAtLeast(0)
+    }
+
+    /** cycle 内で、other の直後に来る紫スロットの位置（無ければ -1）。 */
+    private fun purpleSlotAfter(cycle: List<Int>, other: Int): Int {
+        for (i in cycle.indices) {
+            if (cycle[i] == KIND_UNREAD && i > 0 && cycle[i - 1] == other) return i
+        }
+        return -1
+    }
+
+    /**
      * 状態集合の変化を取り込み、表示すべき色を返す。
      * 追加された色は即時表示（停止中は再開時まで保留）、表示中の色が
      * 消えたら次の色へ繰り上げ、それ以外は表示中の色を維持する。
@@ -112,26 +156,34 @@ class GlowSchedule {
         // 表示中の色が消えていたら、次の色（旧サイクルを前へ辿って
         // 生き残った最初の色）へ繰り上げる。
         if (oldCurrent != KIND_NONE && oldCurrent !in active) {
+            var survivorSlot = -1
             current = if (active.isEmpty()) {
                 KIND_NONE
             } else {
                 var survivor: Int? = null
                 if (oldCycle.isNotEmpty()) {
                     for (step in 1..oldCycle.size) {
-                        val cand = oldCycle[(oldIndex + step) % oldCycle.size]
+                        val slot = (oldIndex + step) % oldCycle.size
+                        val cand = oldCycle[slot]
                         if (cand in active) {
                             survivor = cand
+                            survivorSlot = slot
                             break
                         }
                     }
                 }
                 survivor ?: cycle.first()
             }
-            index = if (current == KIND_NONE) 0 else cycle.indexOf(current)
+            // v3.9.33 レビュー修正（低1）: 繰り上がった色の位置も
+            // スロットで追う（色だけの indexOf だと紫が先頭側へ付く）。
+            index = if (current == KIND_NONE) 0 else mapSlotToNewCycle(oldCycle, survivorSlot, cycle)
             if (suspended) currentReplacedWhileSuspended = true
         } else if (current != KIND_NONE) {
             // 表示中の色は維持。位置だけ新しいサイクルへ付け替える。
-            index = cycle.indexOf(current)
+            // v3.9.33 レビュー修正（低1）: 色だけ（indexOf）で付け替え
+            // ると紫が先頭側のスロットへ付いてしまうため、スロット位置
+            // で追う mapSlotToNewCycle を使う。
+            index = mapSlotToNewCycle(oldCycle, oldIndex, cycle)
         }
         // 新しい色の到着は即時表示（停止中は再開時まで保留）。
         if (added.isNotEmpty()) {

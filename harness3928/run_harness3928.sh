@@ -13,7 +13,11 @@
 # 表す短文の全文一致」へ置き換え）。否定ガード方式の検証
 # （WaitingNegationTest3928）は廃止し、isWaitingStartText の切り出し
 # 検証（WaitingStartTest3928）と共用判定の構造チェックへ置き換えた。
+# v3.9.33 レビュー修正: 低1のスロット付け替えテスト追加、低2の
+# サービス側優先判定の構造チェック、pipefail 追加（中：末尾の tee が
+# 成功して全体の終了コードが 0 になるのを防ぐ）。
 set -e
+set -o pipefail
 cd ~/workspace/mascot-apk
 export JAVA_HOME=~/workspace/mascot-apk/toolchain/jdk-17.0.21+9
 export PATH=$JAVA_HOME/bin:$PATH
@@ -72,6 +76,27 @@ j = body.index('if (upper != EFFECT_NONE)')
 seg = body[j:j + 1200]
 assert seg.index('glowSchedule.suspend()') < seg.index('glowSchedule.updateSet(lowerGlowSet())'), 'suspend/updateSet order NG'
 print('新規P2 suspend → updateSet の順序 OK')
+"
+  # v3.9.33 レビュー修正（低2）: サービス側の優先判定の構造チェック。
+  # 色集合を直接渡す GlowSchedule 側のテストや、suspend() を直接呼ぶ
+  # 割り込みテストでは、黄が上段へ戻る回帰を検出できないため、ここで
+  # resolveEffectKind／lowerGlowSet を直接検証する。黄が上段の when に
+  # 残っていたら失敗する。
+  python3 -c "
+import pathlib
+src = pathlib.Path('$SRC/MascotService.kt').read_text(encoding='utf-8')
+i = src.index('private fun resolveEffectKind()')
+body = src[i:i + 4000]
+j = body.index('val upper = when {')
+k = body.index('}', j)
+upper_block = body[j:k]
+assert 'EFFECT_APPROVAL' in upper_block, 'upper tier lost EFFECT_APPROVAL'
+assert 'EFFECT_WAITING' not in upper_block, 'upper tier still contains EFFECT_WAITING (yellow must be lower tier)'
+print('低2 上段は承認待ち（赤）だけ OK')
+i2 = src.index('private fun lowerGlowSet()')
+body2 = src[i2:i2 + 1500]
+assert 'EFFECT_WAITING' in body2, 'lowerGlowSet lost EFFECT_WAITING'
+print('低2 下段に黄がある OK')
 "
 
   echo "== コンパイル（GlowSchedule） =="
