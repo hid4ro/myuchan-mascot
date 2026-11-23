@@ -1876,7 +1876,8 @@ class MascotService : Service() {
     // v3.8 の本来の設計（終了タグでだけ解除）へ戻す形になる。
 
     // --- v3.9.6: 対応待ち（オレンジグロー）の状態 ---
-    /** 通知文面に「対応待ち」が含まれたら立つ。120秒の期限方式で
+    /** 文面ベースの補助検知（待ち開始の定型文との全文一致、
+     *  isWaitingStartText）が成立したら立つ。120秒の期限方式で
      *  管理し、優先順位は最下位（承認＞ブラウザ＞作業中＞対応待ち）。
      *  v3.9.27: 作業中／ブラウザの失効は約30秒（STATUS_EXPIRY_MS）へ
      *  短縮したが、文面ベース対応待ちの期限はこちらで従来どおり。 */
@@ -2664,18 +2665,19 @@ class MascotService : Service() {
         // 更新を止め、タグ処理の中で受理後に更新する。判定に使う
         // タグ解析はここで先に行う（解析自体は純粋で、後段の解析
         // 結果とそのまま共有する）。
-        val waitingTextPresent =
-            title.contains("対応待ち") || body.contains("対応待ち")
-        // v3.9.27 レビュー修正（subtask 1264、P2-3）: 文面ベースの
-        // 対応待ち検知は、文面全体が短い通知（WAITING_TEXT_MAX_CHARS
-        // 字以内）だけに限る。従来は長さ無制限だったため、通常の
-        // 報告文が「対応待ち」という言葉に触れただけで黄色グローが
-        // 出る誤検知が実機で確認された（2026-11-23 12:36 本人
-        // スクショ）。対応待ちの確実な経路はタグ方式（subtask
-        // 1260）で、文面ベースは短い通知文への補助に絞る。
-        val waitingTextShort =
-            (if (body.isNotBlank()) body else title).trim().length <=
-                WAITING_TEXT_MAX_CHARS
+        // v3.9.28 再々レビュー修正（継続P2）: 文面ベースの対応待ち
+        // 補助検知は「待ち開始を表す短文の全文一致」だけに絞る
+        // （isWaitingStartText）。従来の「『対応待ち』を含めば立て、
+        // 否定・解消の語幹で除外する」方式は、否定文・説明文の
+        // 除外漏れと、依頼文の誤除外が解消しなかった（先生のJVM
+        // 検証）。判定はここで1回だけ行い、通常経路とブラウザ
+        // 対応必須の開始分岐で共用する。対象文面は実効テキスト
+        // （本文があれば本文、無ければタイトル）で、長さ上限は
+        // 全文一致の対象が短文の定型だけのため不要になった。
+        // 対応待ちの確実な経路はタグ方式（subtask 1260）。
+        val waitingStartMatched = isWaitingStartText(
+            if (body.isNotBlank()) body else title
+        )
         val parsedSpecialEarly =
             if (!isBrowser && !isStatus) {
                 // v3.9.27 レビュー修正（subtask 1264、P2-2）: 分類
@@ -2701,19 +2703,18 @@ class MascotService : Service() {
             } else {
                 null
             }
-        // v3.9.6: 文面に「対応待ち」があれば対応待ち状態（オレンジ）を立てる
+        // v3.9.6: 文面ベースで対応待ち状態を立てる（補助検知）。
         // v3.9.27 (subtask 1260): 対応待ちタグ（開始・終了）は文面
         // ベースの検知から外す。開始はタグ経路の集合で保持され、
         // 終了タグの文面にも「対応待ち」が含まれるため、ここで
         // 文面ベースを立てると終了した直後に120秒だけ黄が残る。
         // タグの受理は後段の特殊タグ処理で行う。
-        // v3.9.28 レビュー修正（P2-5）: 否定・解消の報告（「対応待ちは
-        // ありません」「対応待ちは解消しました」等）でも立てない。
-        // 文面ベースは実際に対応を求める短文だけに絞る（タグ方式が
-        // 本命経路であることは変えない）。
-        val waitingNegated =
-            isWaitingNegationText(title) || isWaitingNegationText(body)
-        if (waitingTextPresent && waitingTextShort && !waitingNegated &&
+        // v3.9.28 再々レビュー修正（継続P2）: 立てるのは、実効
+        // テキストが待ち開始の定型文と全文一致した場合だけ
+        // （waitingStartMatched、冒頭で判定済み）。否定文・説明文
+        // ・報告文では一切立てない（タグ方式が本命経路である
+        // ことは変えない）。
+        if (waitingStartMatched &&
             parsedSpecialEarly?.kind != SPECIAL_BROWSER_ACTION_START &&
             parsedSpecialEarly?.kind != SPECIAL_WAITING_START &&
             parsedSpecialEarly?.kind != SPECIAL_WAITING_END
@@ -2832,14 +2833,13 @@ class MascotService : Service() {
                         ) {
                             return
                         }
-                        // v3.9.28 再レビュー修正（継続P2-5）: ここの
-                        // 受理後の更新にも、文面ベース検知と同じ否定
-                        // ガードを入れる。開始タグの文面が否定・解消の
-                        // 報告（「対応待ちの案件はありません」等）の
-                        // 場合に、受理されただけで黄色を立てない。
-                        if (waitingTextPresent && waitingTextShort &&
-                            !waitingNegated
-                        ) {
+                        // v3.9.28 再々レビュー修正（継続P2）: ここの
+                        // 受理後の更新も、通常経路と判定を共用する
+                        // （冒頭の waitingStartMatched）。受理された
+                        // 開始タグの実効テキストが待ち開始の定型文と
+                        // 全文一致した場合だけ立てる。否定文・説明文
+                        // では立てない。
+                        if (waitingStartMatched) {
                             noteWaitingResponse()
                         }
                         val isNew = registerOutcome.result ==
@@ -3344,7 +3344,7 @@ class MascotService : Service() {
         }
     }
 
-    /** 通知文面に「対応待ち」が含まれていたら対応待ち状態を立てる。 */
+    /** 文面ベースの補助検知が成立したら対応待ち状態を立てる。 */
     private fun noteWaitingResponse() {
         waitingResponseActive = true
         waitingDeadlineElapsedMs =
@@ -11142,11 +11142,10 @@ class MascotService : Service() {
          */
         const val SPECIAL_WAITING_START = 16
         const val SPECIAL_WAITING_END = 17
-        /** v3.9.27 レビュー修正（subtask 1264、P2-3）: 文面ベースの
-         *  対応待ち検知を適用する文面の長さ上限。長い報告文が
-         *  「対応待ち」の語に触れただけで誤検知するのを防ぐ。
-         *  承認バナーの上限（120字）と同じ値に揃える。 */
-        const val WAITING_TEXT_MAX_CHARS = 120
+        // v3.9.28 再々レビュー修正（継続P2）: 文面ベース検知の
+        // 長さ上限（旧 WAITING_TEXT_MAX_CHARS）は廃止した。補助
+        // 検知を待ち開始の定型文との全文一致に絞ったため、上限で
+        // 絞る必要が無くなった（isWaitingStartText を参照）。
 
         /** v3.9.27 レビュー修正（subtask 1264、P2-3）: 未解決の
          *  対応待ちタグIDの一覧（設定画面の手動解除用）。サービス
@@ -11961,58 +11960,47 @@ class MascotService : Service() {
         }
 
         /**
-         * v3.9.28 レビュー修正（P2-5）: 文面ベースの対応待ち補助検知で、
-         * 否定・解消の報告を除外するための判定。「対応待ちはありません」
-         * のような文でも、従来は「対応待ち」を含むだけで黄色が立ち、
-         * 上段化した結果、下段の巡回まで120秒止めていた。検知の本命は
-         * タグ方式（subtask 1260）で、文面ベースは実際に対応を求める
-         * 短文だけに絞る。
-         * v3.9.28 再レビュー修正（継続P2-5）: 初版は「対応待ち」直後の
-         * 定型句の列挙だったため、「現在、対応待ちの案件はありません。」
-         * のように前置きや「の案件は」の挿入がある文を取りこぼした。
-         * 先生の処方どおり、判定を文言の切り出しへ一本化する: 空白を
-         * 除いた文面から最後の「対応待ち」の後ろ（文末の句点まで）を
-         * 切り出し、その間に入る助詞・読点・名詞（案件・件・状態など）
-         * と副詞（現在・今）を読み飛ばした先頭が、否定・解消の語幹に
-         * 一致するかで判定する。定型句を増やす対症療法にはしない。
+         * v3.9.28 再々レビュー修正（継続P2）: 文面ベースの対応待ち
+         * 補助検知の判定。従来の方式（短文に「対応待ち」を含めば
+         * 立て、否定・解消の語幹を照合して除外する）では、「対応
+         * 待ちの案件はまだありません。」「対応待ちではありません。
+         * 対応待ちタグの説明です。」のような否定文・説明文を除外
+         * しきれず黄色が立ち、逆に「対応待ちの解消には本人の入力
+         * が必要です。」が語幹「解消」で誤って除外されるなど、
+         * 文面の意味を機械的に読み分けること自体に無理があった
+         * （先生のJVM検証で確認）。先生の処方どおり、補助検知は
+         * 「確認済みの待ち開始を表す短文の全文一致」に絞る:
+         * 発火するのは、待ち開始の告知として定義した定型文と
+         * 全文一致した場合だけ。否定文・説明文・報告文・依頼文は
+         * 一切発火しない（誤除外という概念自体が無くなる）。
+         * 検知の本命はタグ方式（subtask 1260）で、文面ベースは
+         * この補助に徹する。判定は handleSpeech の通常経路と
+         * ブラウザ対応必須の開始分岐で共用する
+         * （waitingStartMatched）。
          * 切り出しハーネス（harness3928）でこの関数をそのまま検証する。
          */
-        private fun isWaitingNegationText(text: String): Boolean {
-            val compact = text.replace(Regex("[\\s　]+"), "")
-            val idx = compact.lastIndexOf("対応待ち")
-            if (idx < 0) return false
-            var rest = compact.substring(idx + "対応待ち".length)
-            // 判定範囲は同じ文の中（句点まで）に限る。
-            val end = rest.indexOf('。')
-            if (end >= 0) rest = rest.substring(0, end)
-            // 「対応待ち」と否定・解消の間に入る助詞・読点・名詞・
-            // 副詞を読み飛ばす（「の案件は」「の件、」「は現在」等）。
-            // 読み飛ばしの各段で先に語幹を照合する: 「ではなく」の
-            // 「では」を助詞として読み飛ばしてしまうと、語幹の側が
-            // 壊れて一致しなくなるため。
-            val fillers = listOf(
-                "では", "の", "は", "が", "、",
-                "案件", "件", "もの", "状態", "表示", "通知",
-                "現在", "今"
+        private fun isWaitingStartText(text: String): Boolean {
+            // 待ち開始を表す短文の定型（全文一致の対象）。
+            // 「対応待ちが発生しました」は、タグ経路（開始タグ）で
+            // 本文が無い場合のプレビュー文として本サービス自身が
+            // 使う正規形（qc_v3927 にも記録）。残りの3件は、送信側
+            // （みゅーちゃん）がタグなしの短文だけで待ち開始を
+            // 知らせる場合の定型として定義したもの（口語形・
+            // 最短形・通常口調形）。これ以外の文面では文面ベース
+            // の補助検知は発火しない。
+            val startTexts = listOf(
+                "対応待ちが発生しました",
+                "対応待ちになりました",
+                "対応待ちです",
+                "対応待ちだよ"
             )
-            // 否定・解消の語幹が先頭に来ていれば、否定・解消の報告。
-            val stems = listOf(
-                "ありませ", "ない", "無い", "なし", "無し",
-                "解消", "終了", "終わり",
-                "ではなく", "じゃない", "0件", "ゼロ"
-            )
-            while (true) {
-                if (stems.any { rest.startsWith(it) }) return true
-                var advanced = false
-                for (filler in fillers) {
-                    if (rest.startsWith(filler)) {
-                        rest = rest.substring(filler.length)
-                        advanced = true
-                        break
-                    }
-                }
-                if (!advanced) return false
-            }
+            // 最小限の正規化だけを行う: 空白（半角・全角・改行）を
+            // 除き、末尾の文末記号（。／！）を落とす。それ以外の
+            // 加工（部分一致・語幹照合など）はしない。
+            val normalized = text.replace(Regex("[\\s　]+"), "")
+                .trimEnd('。', '！')
+            if (normalized.isEmpty()) return false
+            return normalized in startTexts
         }
 
         /**
