@@ -482,6 +482,20 @@ class MascotService : Service() {
      *  不具合の原因）。onAnimFinished で記録し、明示的な再生し直しの経路
      *  （同一素材の再選択・プール内リプレイ）でのみ解除する。 */
     private var finishedDrawable: android.graphics.drawable.Drawable? = null
+    /** v3.9.29 レビュー修正 (subtask 1314): 打ち切ったリリース素材の集合
+     *  （同一性判定用）。先行リリースを打ち切って stop() した素材は、
+     *  自然終了したもの（finishedDrawable）とは別にここへ記録する。
+     *  打ち切りで止めた素材は現行レイヤーに残ったままになるため、
+     *  記録がないと pinSettledLayer が「止まっているから再開する」と
+     *  誤認して先頭から再始動し、新リリースのフェードの下で巻き戻って
+     *  見える（Codex先生レビュー P2）。同じく、失敗復帰で RELEASE を
+     *  抜けた後に遅れて届く終了通知も、ここに残っている素材は
+     *  onAnimFinished の手前で棄却する。レイヤーから外れた素材は
+     *  pinSettledLayer で記録から外す（参照を溜めない）。明示的な
+     *  再生し直し（ケース3・showAsset の同素材再開）では、その素材を
+     *  記録から外す。 */
+    private val abortedReleaseDrawables =
+        mutableSetOf<android.graphics.drawable.Drawable>()
 
     /** v3.5.2: 離し素材（anim_drag_release）の先行デコード済み Drawable。
      *  v3.5.1 までは手を離した瞬間に switchAnimPool → showAsset が背景
@@ -6394,6 +6408,9 @@ class MascotService : Service() {
             (current as? AnimatedImageDrawable)?.start()
             // v3.5.1: 明示的な再生し直しなので最終フレーム保持の対象から外す
             finishedDrawable = null
+            // v3.9.29 レビュー修正 (subtask 1314): 明示的な再生し直し
+            // なので、打ち切り記録からも外す。
+            if (current != null) abortedReleaseDrawables.remove(current)
             if (current != null) armAnimWatchdog(current, resId)
             return
         }
@@ -6748,9 +6765,16 @@ class MascotService : Service() {
         // dragPhase が RELEASE の間は現在の再生の終了として
         // judgeReleaseEnd が判定するため、このガードは対象外にする
         // （completedReleaseDrawable は新しい再生の開始で解除される）。
+        // v3.9.29 レビュー修正 (subtask 1314): 打ち切った素材も同じく
+        // 棄却する。失敗復帰で RELEASE を抜けた後、打ち切った旧素材が
+        // まだ現行レイヤーに残っていると、遅れて届いた旧通知は
+        // judgeReleaseEnd を通らず通常の終了処理へ進み得る（Codex先生
+        // レビュー §5.2）。新しい再生が反映されなかった復帰経路では
+        // completedReleaseDrawable に旧素材が入らないため、打ち切り
+        // 記録（abortedReleaseDrawables）でも照合する。
         if (dragPhase != DragPhase.RELEASE &&
-            completedReleaseDrawable != null &&
-            drawable === completedReleaseDrawable
+            (drawable === completedReleaseDrawable ||
+                abortedReleaseDrawables.contains(drawable))
         ) {
             Log.d(
                 "ReleasePlay",
@@ -7110,6 +7134,16 @@ class MascotService : Service() {
      * v2.5.3 の pinSingleLayer を v3.0 でレイヤー番号ベースに一般化したもの。
      */
     private fun pinSettledLayer(layerIdx: Int) {
+        // v3.9.29 レビュー修正 (subtask 1314): レイヤーから外れた
+        // 打ち切り素材の記録を外す（2レイヤー分だけ保持し、参照を
+        // 溜めない）。レイヤー自体が無い（窓の除去直後など）場合も、
+        // ここで記録を落としてよい（表示されていない素材は再始動の
+        // 対象にならない）。
+        if (abortedReleaseDrawables.isNotEmpty()) {
+            val onLayers =
+                layerViews.mapNotNull { it?.drawable }.toSet()
+            abortedReleaseDrawables.retainAll(onLayers)
+        }
         val top = layerViews[layerIdx] ?: return
         settledLayerIdx = layerIdx
         top.animate().cancel()
@@ -7129,6 +7163,12 @@ class MascotService : Service() {
                     // の下で「最後に一瞬最初へループした」ように見える
                     // （v3.5 実機の離しモーション末尾の不具合）。見張り
                     // タイマーも張り直さない（進行は onAnimFinished 済み）。
+                } else if (abortedReleaseDrawables.contains(anim)) {
+                    // v3.9.29 レビュー修正 (subtask 1314): 打ち切った
+                    // リリース素材は再始動しない。止まったフレームの
+                    // まま保持し、新素材のフェードの下で先頭へ巻き戻る
+                    // のを防ぐ（Codex先生レビュー P2）。見張りタイマーも
+                    // 張り直さない（打ち切った再生の進行はもう無い）。
                 } else {
                     anim.start()
                     // v3.1: settled drawable を（再）開始したら見張りタイマーも張り直す
@@ -8639,8 +8679,8 @@ class MascotService : Service() {
      * もう一度始まる二度流しになる恐れがある。保留は tryConsume と
      * 同じく再生の前に消す（新しい再生の終了時に同じ到着をもう一度
      * 再生しないため）。旧素材を finishedDrawable へは記録しない
-     * （記録すると復帰後の pinSettledLayer が旧素材を start() して
-     * 巻き戻す。945）。新しい再生がデコード失敗・静止画フォール
+     * （自然終了の記録とは別物。打ち切り記録は abortedReleaseDrawables
+     * へ入れる。レビュー修正 subtask 1314）。新しい再生がデコード失敗・静止画フォール
      * バックになった場合は、playReleaseFromStart の既存経路が
      * recoverReleaseWithoutPlayback へ合流させる（942）。
      * 戻り値は打ち切って再生を開始したか。
@@ -8709,6 +8749,14 @@ class MascotService : Service() {
         if (oldDrawable != null) {
             disarmAnimWatchdogFor(oldDrawable)
             (oldDrawable as? AnimatedImageDrawable)?.stop()
+            // v3.9.29 レビュー修正 (subtask 1314): 打ち切った素材を
+            // 記録する。旧素材は現行レイヤーに残ったままのため、記録
+            // がないと新素材の適用時の pinSettledLayer が旧素材を
+            // start() して先頭から再始動する（Codex先生レビュー P2）。
+            // 失敗復帰で RELEASE を抜けた後に遅れて届く終了通知の
+            // 棄却にも同じ記録を使う（§5.2）。自然終了の記録
+            // （finishedDrawable）とは別に扱う。
+            abortedReleaseDrawables.add(oldDrawable)
         }
         return true
     }
@@ -9008,6 +9056,10 @@ class MascotService : Service() {
                 )
                 pinCurrentAnimLayer()
                 finishedDrawable = null
+                // v3.9.29 レビュー修正 (subtask 1314): 明示的な再生し
+                // 直しなので、打ち切り記録からも外す（このインスタンス
+                // は今の世代の再生として最初から再生する）。
+                abortedReleaseDrawables.remove(drawable)
                 (drawable as? AnimatedImageDrawable)?.stop()
                 // v3.9.20 (subtask 939): 停止した前回再生の終了通知が
                 // 非同期に届く場合、旧世代のコールバック経由なら世代
