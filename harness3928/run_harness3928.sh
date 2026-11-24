@@ -82,20 +82,64 @@ print('新規P2 suspend → updateSet の順序 OK')
   # 割り込みテストでは、黄が上段へ戻る回帰を検出できないため、ここで
   # resolveEffectKind／lowerGlowSet を直接検証する。黄が上段の when に
   # 残っていたら失敗する。
+  # v3.9.33 再レビュー修正（低）: 旧チェックは2か所に検出漏れがあった。
+  # (a) when ブロックの抽出が最初の } で切っていたため、分岐を { ... }
+  # と書くと後続の分岐が検査対象から漏れた。(b) 下段のチェックが文字列
+  # 検索だけだったため、黄の行をコメントアウトしても通った。コメントと
+  # 文字列リテラルを除いた上で、when はブレースを数えて対応する閉じ
+  # ブレースまで切り出し、下段は set.add(...) の実コードで確認する。
   python3 -c "
 import pathlib
 src = pathlib.Path('$SRC/MascotService.kt').read_text(encoding='utf-8')
+def strip_code(s):
+    out = []
+    n = len(s)
+    k = 0
+    while k < n:
+        if s.startswith('//', k):
+            j = s.find(chr(10), k)
+            k = n if j < 0 else j
+        elif s.startswith('/*', k):
+            j = s.find('*/', k + 2)
+            k = n if j < 0 else j + 2
+        elif s[k] == chr(34):
+            out.append(chr(34) + chr(34))
+            k += 1
+            while k < n:
+                if s[k] == chr(92):
+                    k += 2
+                elif s[k] == chr(34):
+                    k += 1
+                    break
+                else:
+                    k += 1
+        else:
+            out.append(s[k])
+            k += 1
+    return ''.join(out)
 i = src.index('private fun resolveEffectKind()')
-body = src[i:i + 4000]
+body = strip_code(src[i:i + 4000])
 j = body.index('val upper = when {')
-k = body.index('}', j)
-upper_block = body[j:k]
+start = body.index('{', j)
+depth = 0
+k = start
+while k < len(body):
+    if body[k] == '{':
+        depth += 1
+    elif body[k] == '}':
+        depth -= 1
+        if depth == 0:
+            break
+    k += 1
+assert depth == 0, 'upper when block brace mismatch'
+upper_block = body[j:k + 1]
 assert 'EFFECT_APPROVAL' in upper_block, 'upper tier lost EFFECT_APPROVAL'
 assert 'EFFECT_WAITING' not in upper_block, 'upper tier still contains EFFECT_WAITING (yellow must be lower tier)'
 print('低2 上段は承認待ち（赤）だけ OK')
 i2 = src.index('private fun lowerGlowSet()')
-body2 = src[i2:i2 + 1500]
+body2 = strip_code(src[i2:i2 + 1500])
 assert 'EFFECT_WAITING' in body2, 'lowerGlowSet lost EFFECT_WAITING'
+assert 'set.add(EFFECT_WAITING)' in body2, 'lowerGlowSet does not add EFFECT_WAITING'
 print('低2 下段に黄がある OK')
 "
 
