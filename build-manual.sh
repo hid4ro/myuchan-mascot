@@ -1,4 +1,5 @@
 #!/bin/bash
+# v3.9.33: versionCode 90。グロー競合の修正（subtask 1363）。作業中（緑）と対応待ち（黄）が同時に立つと、v3.9.28 の2段構成では上段の対応待ち（黄）だけが光り続け、作業中（緑）が一度も出なかった。修正：GlowSchedule.kt に KIND_WAITING=5 を追加し回転順を [青，緑，紫，黄] へ（黄なしのサイクルは v3.9.28 と同一、紫の頻度2倍は維持、4色時は 青・紫・緑・紫・黄・紫）。MascotService.kt は上段を承認待ち（赤）だけにし、対応待ちの立ち条件を lowerGlowSet() へ移した。色・スロット・300msフェード・対応待ちの立ち／消え条件・ブラウザ完了（水色）の最下位扱い・承認待ち（赤）の固定優先は変更なし。Codex先生の完成品レビューを通し合格済み（対象コミット c228198、ローカル c132d78 と対象3ファイルの sha256 が完全一致することを確認済み）。詳細は qc_glow_contention_1363_20261124.md。
 # v3.9.32: versionCode 89。v3.9.31 で差し替えたリリースモーション（第8陣 var8「立ち上がりのみ」）を、本人の実機判定「絵柄変わりすぎ」で却下されたため、元の v3.9.16 版へ完全復元（subtask 1358）。復元内容は3点のみ：①res の anim_drag_release.webp を release_var8_work/backup_pre_var8/ の控え（67フレーム・2,791ms、sha256 0c464625…）へ戻す②MascotService.kt の animDurationMs を 4,026L→2,791L、VISUAL_BOUNDS の anim_drag_release を [0.0821, 0.0000, 0.8577, 1.0000]→[0.1244, 0.0013, 0.9205, 1.0000] へ戻し、関連コメント（animDurationMs 頭・RELEASE_STALE_END_WINDOW_MS・DRAG_RELEASE_RES・VISUAL_BOUNDS 直上）も v3.9.31 以前の状態へ戻す③バージョン引き上げ。正規素材 animation_assets/mascot_drag_release_transparent.webp（種素材マスター）は無変更。今回は v3.9.16〜v3.9.30 でレビュー合格済みの状態への完全復元のため、Codex先生の完成品レビューは行わない（週間利用枠の残り約2%も理由）。詳細は qc_v3932.md。
 # v3.9.31 修正1（subtask 1352、Codex先生の完成品レビュー指摘2件の修正）：①animDurationMs の anim_drag_release を 2,791L→4,026L（見張りの余裕を設計どおり1,500msへ復旧）②VISUAL_BOUNDS の anim_drag_release を [0.1244, 0.0013, 0.9205, 1.0000]→[0.0821, 0.0000, 0.8577, 1.0000]（新素材の全97フレームを alpha>10 で実測し先生の値と一致確認）。あわせて RELEASE_STALE_END_WINDOW_MS と DRAG_RELEASE_RES のコメントの実尺表記を 4,026ms へ更新。バージョンは v3.9.31・versionCode 88 のまま。詳細は qc_v3931_fix1.md。
 # v3.9.31: versionCode 88。リリースモーションのバリエーション第8陣（subtask 1342）を差し替え。take1 [0,96]「立ち上がりのみ」（97フレーム・4,026ms・durations {41,42}）を res の anim_drag_release.webp へ入れた（旧67フレーム・2,791msの v3.9.16 版は release_var8_work/backup_pre_var8/ に保存）。正規素材 animation_assets/mascot_drag_release_transparent.webp は125フレーム・5,208msの種素材（マスター）で、res のトリム版とは別物のため今回は触らない（release_success_recipe_20261122.md の種素材／トリム版の区別どおり）。納品前に Codex先生の完成品レビューと実機確認を通す手順のため、本ビルド時点では未納品。
@@ -711,7 +712,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 89 --version-name 3.9.32
+  --version-code 90 --version-name 3.9.33
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -739,9 +740,9 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v3932.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/myuchan_mascot_v3933.apk" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v3932.apk"
-cp "$OUT/myuchan_mascot_v3932.apk" ~/workspace/your_files/myuchan_mascot_v3932.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v3932.apk
-echo "BUILD OK (v3.9.32)"
+$BT/apksigner verify "$OUT/myuchan_mascot_v3933.apk"
+cp "$OUT/myuchan_mascot_v3933.apk" ~/workspace/your_files/myuchan_mascot_v3933.apk
+ls -la ~/workspace/your_files/myuchan_mascot_v3933.apk
+echo "BUILD OK (v3.9.33)"
