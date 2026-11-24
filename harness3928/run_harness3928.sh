@@ -88,8 +88,14 @@ print('新規P2 suspend → updateSet の順序 OK')
   # 検索だけだったため、黄の行をコメントアウトしても通った。コメントと
   # 文字列リテラルを除いた上で、when はブレースを数えて対応する閉じ
   # ブレースまで切り出し、下段は set.add(...) の実コードで確認する。
+  # v3.9.33 再々レビュー修正（低）: 上記の抽出はさらに2か所に抜けがあった。
+  # (a) Kotlin の文字リテラル '}' 内の閉じブレースも数えてしまい、when を
+  # 途中で切り出す場合がある。文字リテラルも除去してから数える。
+  # (b) 下段の set.add(EFFECT_WAITING) が完全一致のため、空白を入れた
+  # 書き方で誤って失敗する。空白を許容する正規表現で探す。
   python3 -c "
 import pathlib
+import re
 src = pathlib.Path('$SRC/MascotService.kt').read_text(encoding='utf-8')
 def strip_code(s):
     out = []
@@ -109,6 +115,17 @@ def strip_code(s):
                 if s[k] == chr(92):
                     k += 2
                 elif s[k] == chr(34):
+                    k += 1
+                    break
+                else:
+                    k += 1
+        elif s[k] == chr(39):
+            out.append(chr(39) + chr(39))
+            k += 1
+            while k < n:
+                if s[k] == chr(92):
+                    k += 2
+                elif s[k] == chr(39):
                     k += 1
                     break
                 else:
@@ -139,7 +156,7 @@ print('低2 上段は承認待ち（赤）だけ OK')
 i2 = src.index('private fun lowerGlowSet()')
 body2 = strip_code(src[i2:i2 + 1500])
 assert 'EFFECT_WAITING' in body2, 'lowerGlowSet lost EFFECT_WAITING'
-assert 'set.add(EFFECT_WAITING)' in body2, 'lowerGlowSet does not add EFFECT_WAITING'
+assert re.search(r'set\.add\(\s*EFFECT_WAITING\s*\)', body2), 'lowerGlowSet does not add EFFECT_WAITING'
 print('低2 下段に黄がある OK')
 "
 
