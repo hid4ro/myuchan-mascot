@@ -3985,6 +3985,15 @@ class MascotService : Service() {
         pendingPool = emptyList()
         dragPhase = DragPhase.NONE
         stopDragTiltLoop()
+        // subtask 1581 工程3修正1 (P1-2): 窓の破棄では追加した拡大状態も
+        // 消す。ビューと currentAssetRes は破棄されるが、フラグと幾何状態
+        // だけが残ると、再表示後の最初のリリースで古い拡大枠が使われる。
+        // 保留中のホップは cancelReactHop（直前）で一緒に消している。
+        releaseExpandedActive = false
+        releaseExpandedOriginX = 0
+        releaseExpandedOriginY = 0
+        releaseExpandedFrameW = 0
+        releaseExpandedFrameH = 0
         rootView?.let {
             it.animate().cancel()
             try {
@@ -4994,12 +5003,267 @@ class MascotService : Service() {
     // 本体窓のジオメトリは吹き出しの表示・消去で一切変更しないため、本体の
     // 画面上座標は遷移中も含めて動かない（v2.6.1 の到達点は維持される）。
 
-    /** マスコットの画面上の左上（別窓の吹き出し・定型文パネルの配置計算用）。 */
+    /** マスコットの画面上の左上（別窓の吹き出し・定型文パネルの配置計算用）。
+     * subtask 1581 工程3: 拡大モード中は本体窓の実際の原点（拡大枠の
+     * 左上）を返す。論理座標（logicalX/Y）は通常枠の原点のままで、
+     * 拡大枠の原点は releaseExpandedOriginX/Y に保持する。 */
     private fun mascotScreenX(): Int =
-        if (positionInitialized) logicalX else (overlayParams?.x ?: 0)
+        if (releaseExpandedActive) releaseExpandedOriginX
+        else if (positionInitialized) logicalX else (overlayParams?.x ?: 0)
 
     private fun mascotScreenY(): Int =
-        if (positionInitialized) logicalY else (overlayParams?.y ?: 0)
+        if (releaseExpandedActive) releaseExpandedOriginY
+        else if (positionInitialized) logicalY else (overlayParams?.y ?: 0)
+
+    // ---------- subtask 1581 工程3: リリース①方式の拡大ジオメトリ ----------
+    //
+    // 座標系（単位はすべて px。s = FIT_CENTER 倍率）:
+    // - 通常枠: 780x779 の素材キャンバスが (offX, offY) を原点に s 倍で
+    //   描かれる。画面上の足元 = logical + off + (400, 699)·s。
+    // - 仮想キャンバス: 7本の変換後 union の全体外接
+    //   (RELEASE_VIRTUAL_LEFT/TOP/RIGHT/BOTTOM)。リリース素材は
+    //   仮想座標へ写してから描く。仮想座標 (vx, vy) の画面上の位置は
+    //   窓原点 + margin + (vx − U.left/top)·s。
+    // - 拡大枠の原点は、通常枠の足元と拡大枠の足元が画面上の同一位置に
+    //   来るよう決める: origin = logical + off − margin + U·(left/top)·s。
+    //   隅寄せは窓の枠ではなくキャラの描画位置（足元）で合わせる
+    //   （工程1の位置ずれの教訓: 表示窓がパッド分大きいのに隅寄せを
+    //   窓枠基準で計算すると、キャラが余白分だけ内側に残る）。
+    //
+    // レイヤーの行列（ScaleType.MATRIX＋imageMatrix。FIT_CENTER の
+    // 倍率 s を維持し、仮想キャンバスへ写す）:
+    // - リリース素材: scale(k·s)、tx = margin − U.left·s + 400·s − k·s·A.x、
+    //   ty = margin − U.top·s + 699·s − k·s·A.y
+    //   （p = A のとき view = margin − U·s + (400, 699)·s となり、
+    //   画面上では通常枠の足元と一致する）。
+    // - 非リリース素材（拡大中にフェードインしてくる待機素材）:
+    //   scale(s)、tx = margin − U.left·s、ty = margin − U.top·s
+    //   （キャンバス (400, 699) が同じ画面位置へ来る）。
+    // 両者の切り替えで足元が動かないため、拡大の出入りで跳ねない。
+
+    /** FIT_CENTER の倍率（artworkBoundsInFrame と同一の計算）。 */
+    private fun fitCenterScale(): Float {
+        val frameW = overlayWidthPx()
+        val frameH = overlayHeightPx()
+        return minOf(frameW / 780f, frameH / 779f)
+    }
+
+    /** FIT_CENTER のセンタリングオフセット（同上）。 */
+    private fun fitCenterOffsets(): Pair<Float, Float> {
+        val s = fitCenterScale()
+        val frameW = overlayWidthPx()
+        val frameH = overlayHeightPx()
+        return Pair((frameW - 780f * s) / 2f, (frameH - 779f * s) / 2f)
+    }
+
+    /** 拡大枠の余白（グロー12dp＋artworkOffset 分を吸収する 20dp）。 */
+    private fun releaseExpandMarginPx(): Int = dp(RELEASE_EXPAND_MARGIN_DP)
+
+    /** 現在の表示枠の寸法（拡大モード中は拡大枠、通常時は通常枠）。 */
+    private fun currentFrameWidthPx(): Int =
+        if (releaseExpandedActive) releaseExpandedFrameW else overlayWidthPx()
+
+    private fun currentFrameHeightPx(): Int =
+        if (releaseExpandedActive) releaseExpandedFrameH else overlayHeightPx()
+
+    /** 拡大枠の寸法と原点（Triple<幅, 高さ, Pair<原点x, 原点y>>）。 */
+    private fun releaseExpandedGeometry(): Triple<Int, Int, Pair<Int, Int>> {
+        val s = fitCenterScale()
+        val (offX, offY) = fitCenterOffsets()
+        val margin = releaseExpandMarginPx()
+        val frameW = kotlin.math.ceil(
+            (RELEASE_VIRTUAL_RIGHT - RELEASE_VIRTUAL_LEFT) * s + 2 * margin
+        ).toInt()
+        val frameH = kotlin.math.ceil(
+            (RELEASE_VIRTUAL_BOTTOM - RELEASE_VIRTUAL_TOP) * s + 2 * margin
+        ).toInt()
+        val originX = (logicalX + offX - margin + RELEASE_VIRTUAL_LEFT * s)
+            .roundToInt()
+        val originY = (logicalY + offY - margin + RELEASE_VIRTUAL_TOP * s)
+            .roundToInt()
+        return Triple(frameW, frameH, Pair(originX, originY))
+    }
+
+    /** 拡大モード中か。 */
+    private var releaseExpandedActive = false
+
+    /** 拡大枠の原点（画面座標）と寸法。拡大モード中だけ有効。 */
+    private var releaseExpandedOriginX = 0
+    private var releaseExpandedOriginY = 0
+    private var releaseExpandedFrameW = 0
+    private var releaseExpandedFrameH = 0
+
+    /**
+     * レイヤーへ描画行列を適用する（拡大モード中だけ。crossfadeToDrawable
+     * が Drawable の設定と同時に呼ぶ唯一の経路）。
+     * 通常モードでは何もしない（FIT_CENTER のまま。imageMatrix は
+     * scaleType が FIT_CENTER のとき無視されるが、拡大から戻るときに
+     * 単位行列へ戻してあるため残留はない）。
+     */
+    private fun applyLayerMatrix(layer: ImageView?, resId: Int) {
+        if (layer == null || !releaseExpandedActive) return
+        val s = fitCenterScale()
+        val margin = releaseExpandMarginPx().toFloat()
+        val ox = margin - RELEASE_VIRTUAL_LEFT * s
+        val oy = margin - RELEASE_VIRTUAL_TOP * s
+        val m = android.graphics.Matrix()
+        val spec = RELEASE_UNIFORM_SCALE[resId]
+        if (spec != null) {
+            // リリース素材: 仮想キャンバスへの一律拡大
+            val ks = spec.scale * s
+            m.setScale(ks, ks)
+            m.postTranslate(
+                ox + RELEASE_BASE_FOOT_X * s - ks * spec.anchorX,
+                oy + RELEASE_BASE_FOOT_Y * s - ks * spec.anchorY
+            )
+        } else {
+            // 非リリース素材: 仮想キャンバスへの等倍写像
+            m.setScale(s, s)
+            m.postTranslate(ox, oy)
+        }
+        layer.scaleType = ImageView.ScaleType.MATRIX
+        layer.imageMatrix = m
+    }
+
+    /**
+     * リリース再生ごとの追加変形の初期化（subtask 1581 工程3修正1、P2）。
+     * 窓の拡大開始とは別にする。enterReleaseExpanded の早期 return
+     * （既に拡大中）が、再ドラッグ後の次のリリースで揺れ・押下・解放の
+     * 変形リセットを飛ばしていた。ケース1〜3の全ての再生開始で呼ぶ
+     * （crossfadeToDrawable のリリース分岐と、playReleaseFromStart の
+     * ケース3分岐）。
+     * 進入時に追加変形を整理する: ドラッグの揺れ（バネ）・押下の潰れ／
+     * 反動・上部バウンス補正をリリース再生と重ねない。スタックと
+     * コンテナの変形を即時に素の状態へ戻す（90ms のクロスフェードの
+     * 下で目立たない）。
+     * subtask 1581 工程3修正2 (P2-1): ホップもここで止める。ホップは
+     * animWrap.scaleY/translationY に作用するため、スタックとコンテナ
+     * だけ戻しても、リリースより先に始まったホップが拡大中も描画を
+     * 変形し続ける。リリースの実再生直前に進行中のホップを止め、
+     * animWrap を素の状態へ戻す（stopInProgressHop。保留分は残す）。
+     */
+    private fun resetReleaseTransformState() {
+        stopInProgressHop()
+        stopDragTiltLoop()
+        mascotStack?.let { stack ->
+            stack.animate().cancel()
+            stack.clearAnimation()
+            stack.scaleX = 1f
+            stack.scaleY = 1f
+            stack.rotation = 0f
+            stack.translationY = 0f
+        }
+        artworkContainer?.let { container ->
+            container.scaleY = 1f
+            container.translationY = 0f
+        }
+    }
+
+    /**
+     * 拡大状態のジオメトリを一か所で反映する（subtask 1581 工程3修正1、
+     * P1-2）。窓（applyWindowGeometry 経由で窓＋wrap）・スタック・行列の
+     * 寸法は、ここを通して同じ拡大状態から決める。enter/exit/layoutMascot
+     * がそれぞれ別々に寸法を書くと、どれか一つだけが古いまま残る。
+     * - 拡大中: applyWindowGeometry が窓＋wrap の寸法・原点を決める
+     *   （拡大原点はその時点で最新の logicalX/Y から算出される。P1-1）。
+     *   その後でスタックを同じ拡大枠の寸法にし、行列を描き直す。
+     * - 通常時: スタックを通常枠の寸法に戻してから窓を反映する。
+     */
+    private fun syncReleaseExpandedLayout() {
+        if (releaseExpandedActive) {
+            applyWindowGeometry()
+            mascotStack?.layoutParams =
+                FrameLayout.LayoutParams(releaseExpandedFrameW, releaseExpandedFrameH)
+            refreshReleaseMatrices()
+        } else {
+            mascotStack?.layoutParams =
+                FrameLayout.LayoutParams(overlayWidthPx(), overlayHeightPx())
+            applyWindowGeometry()
+        }
+    }
+
+    /**
+     * 拡大モードへ入る。入るのは crossfadeToDrawable の、旧レイヤーの
+     * 固定が済んだ後・新素材の設定の前（旧レイヤーの行列も拡大写像へ
+     * 切り替えるため）。窓リサイズは syncReleaseExpandedLayout 経由で、
+     * 同じ処理の中で判定ビュー・小窓も追随する。
+     * 追加変形の初期化は resetReleaseTransformState が担う（P2）。
+     * 既に拡大モード中なら何もしない（窓の拡大開始と、再生ごとの初期化は
+     * 分けてあるため、早期 return が初期化を飛ばすことはない）。
+     * P1-3: 窓の原点・寸法と描画行列の切り替えは、同じ同期ブロックの
+     * 中で済ませる。WindowManager が新しいジオメトリを先に反映し、旧
+     * 描画バッファが数フレーム残る現象（v2.6.1 の実機記録）に対し、
+     * リサイズ後の最初の描画バッファが既に拡大行列を持つよう、両方を
+     * 次の vsync の前に済ませる。残る数フレームのずれは実機での
+     * フレーム送り確認が工程4の範囲（右下など画面に収まる位置で、進入
+     * 直前・直後と退出直前・直後を確認する）。再現する場合は、前回の
+     * 相談で挙げた固定寸法案を、透明余白による背面タッチの占有範囲と
+     * あわせて比較するのが妥当（Codexレビュー指摘）。
+     */
+    private fun enterReleaseExpanded() {
+        if (releaseExpandedActive) return
+        releaseExpandedActive = true
+        // 旧レイヤー（確定表示中）の行列も拡大写像へ切り替える
+        // （sync 内の refreshReleaseMatrices 経由）。入ってくる側は
+        // crossfadeToDrawable が Drawable と同時に適用する。
+        syncReleaseExpandedLayout()
+    }
+
+    /**
+     * 拡大モードから抜ける。抜けるのはフェード完了後（completeStateFade）
+     * か、フェードなしの即時固定（crossfadeToDrawable の animate=false
+     * 経路／pinCurrentAnimLayer）で、表示素材が非リリースに確定した後。
+     * 両レイヤーを通常の FIT_CENTER へ戻し、窓を通常サイズへ戻す。
+     * 通常枠での FIT_CENTER は、拡大枠での行列描画と画面上の位置・
+     * 大きさが一致するよう設計してあるため、切り替えで跳ねない。
+     * P1-3 の同期ブロックの考え方は入る時と同じ。
+     */
+    private fun exitReleaseExpanded() {
+        if (!releaseExpandedActive) return
+        releaseExpandedActive = false
+        for (layer in layerViews) {
+            layer?.let {
+                it.scaleType = ImageView.ScaleType.FIT_CENTER
+                it.imageMatrix = android.graphics.Matrix()
+            }
+        }
+        releaseExpandedOriginX = 0
+        releaseExpandedOriginY = 0
+        releaseExpandedFrameW = 0
+        releaseExpandedFrameH = 0
+        // subtask 1581 工程3修正1 (P1-2): スタックの寸法も通常枠へ戻す
+        // （sync 経由。窓だけ戻してスタックを拡大時のままにすると、待機
+        // 素材の FIT_CENTER が別の寸法を基準にしてしまう）。
+        syncReleaseExpandedLayout()
+        // subtask 1581 工程3修正1 (P2): 拡大中に保留したホップがあれば、
+        // 窓が通常サイズへ戻ったここで再生する。
+        consumePendingReleaseHop()
+    }
+
+    /** 表示素材が非リリースに確定していたら拡大モードを抜ける。 */
+    private fun maybeExitReleaseExpanded() {
+        if (releaseExpandedActive && currentAssetRes !in DRAG_RELEASE_POOL) {
+            exitReleaseExpanded()
+        }
+    }
+
+    /**
+     * 拡大モード中に表示枠の寸法（FIT_CENTER 倍率 s）が変わったとき、
+     * 両レイヤーの行列を新しい s で描き直す（layoutMascot 経由の
+     * サイズ変更用。crossfadeToDrawable 経由では設定時に適用済み）。
+     * フェード中は旧レイヤーが旧素材（fadingOutAssetRes）、新レイヤーが
+     * 新素材（currentAssetRes）なので、それぞれの素材で適用する。
+     */
+    private fun refreshReleaseMatrices() {
+        if (!releaseExpandedActive) return
+        val otherIdx = 1 - settledLayerIdx
+        if (stateFadeInProgress && fadingOutAssetRes != 0) {
+            layerViews[settledLayerIdx]?.let { applyLayerMatrix(it, fadingOutAssetRes) }
+            layerViews[otherIdx]?.let { applyLayerMatrix(it, currentAssetRes) }
+        } else {
+            layerViews[settledLayerIdx]?.let { applyLayerMatrix(it, currentAssetRes) }
+        }
+    }
 
     /**
      * v2.6.3: 論理座標を、本体窓の実際の画面上位置と突き合わせて修復する。
@@ -5052,14 +5316,33 @@ class MascotService : Service() {
      */
     private fun applyWindowGeometry() {
         val params = overlayParams ?: return
-        val frameW = overlayWidthPx()
-        val frameH = overlayHeightPx()
+        // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、拡大枠の
+        // 原点・寸法をその時点で最新の logicalX/Y から算出し直す。
+        // ドラッグや四隅へのスライドは logicalX/Y を更新するが、保存済みの
+        // 原点を更新する経路が無かったため、リリース再生中に掴み直すと
+        // 窓が元の場所に残り、拡大解除時に移動先へ跳んでいた。
+        // 原点はキャラの描画位置（足元）で合わせたもので、論理座標
+        // （logicalX/Y）は通常枠の原点のまま書き換えない。
+        if (releaseExpandedActive) {
+            val (expFrameW, expFrameH, expOrigin) = releaseExpandedGeometry()
+            releaseExpandedFrameW = expFrameW
+            releaseExpandedFrameH = expFrameH
+            releaseExpandedOriginX = expOrigin.first
+            releaseExpandedOriginY = expOrigin.second
+        }
+        // subtask 1581 工程3: 拡大モード中は拡大枠の寸法・原点を使う。
+        val frameW = if (releaseExpandedActive) releaseExpandedFrameW else overlayWidthPx()
+        val frameH = if (releaseExpandedActive) releaseExpandedFrameH else overlayHeightPx()
         val extraLeft = extraLeftPx()
         val extraTop = extraTopPx()
         val windowW = frameW + extraLeft
         val windowH = frameH + extraTop + extraBottomPx()
-        val x = if (positionInitialized) logicalX - extraLeft else params.x
-        val y = if (positionInitialized) logicalY - extraTop else params.y
+        val x = if (positionInitialized) {
+            if (releaseExpandedActive) releaseExpandedOriginX - extraLeft else logicalX - extraLeft
+        } else params.x
+        val y = if (positionInitialized) {
+            if (releaseExpandedActive) releaseExpandedOriginY - extraTop else logicalY - extraTop
+        } else params.y
         if (params.width != windowW || params.height != windowH ||
             params.x != x || params.y != y
         ) {
@@ -5191,16 +5474,54 @@ class MascotService : Service() {
 
     /** 正規化された輪郭を FIT_CENTER でオフセット適用前の窓内座標へ変換する。 */
     private fun artworkBoundsInFrame(bounds: FloatArray): RectF {
-        val frameW = overlayWidthPx()
-        val frameH = overlayHeightPx()
-        val scale = minOf(frameW / 780f, frameH / 779f)
+        val scale = fitCenterScale()
+        val (offX, offY) = fitCenterOffsets()
         val drawnW = 780f * scale
         val drawnH = 779f * scale
-        val offX = (frameW - drawnW) / 2f
-        val offY = (frameH - drawnH) / 2f
         return RectF(
             offX + bounds[0] * drawnW, offY + bounds[1] * drawnH,
             offX + bounds[2] * drawnW, offY + bounds[3] * drawnH
+        )
+    }
+
+    /**
+     * subtask 1581 工程3: 拡大枠内での描画矩形。仮想キャンバス座標の
+     * 矩形を、拡大枠内の座標へ写す（窓原点からのオフセットは呼び出し側
+     * が mascotScreenX/Y で付ける）。
+     * - リリース素材: RELEASE_UNIFORM_SCALE の変換後 union を使う。
+     * - 非リリース素材: VISUAL_BOUNDS（780x779 正規化）をキャンバス
+     *   座標へ戻してから写す。
+     * 両者とも、通常枠での FIT_CENTER 描画と画面上の位置・大きさが
+     * 一致する（足元 (400, 699) が同一位置へ来る設計）。
+     */
+    private fun artworkBoundsInExpandedFrame(resId: Int): RectF? {
+        val s = fitCenterScale()
+        val margin = releaseExpandMarginPx().toFloat()
+        val spec = RELEASE_UNIFORM_SCALE[resId]
+        val (left, top, right, bottom) = if (spec != null) {
+            floatArrayOf(spec.unionLeft, spec.unionTop, spec.unionRight, spec.unionBottom)
+        } else {
+            val b = VISUAL_BOUNDS[resId] ?: return null
+            floatArrayOf(b[0] * 780f, b[1] * 779f, b[2] * 780f, b[3] * 779f)
+        }
+        return RectF(
+            margin + (left - RELEASE_VIRTUAL_LEFT) * s,
+            margin + (top - RELEASE_VIRTUAL_TOP) * s,
+            margin + (right - RELEASE_VIRTUAL_LEFT) * s,
+            margin + (bottom - RELEASE_VIRTUAL_TOP) * s
+        )
+    }
+
+    /** キャンバス全体の拡大枠内矩形（尾アンカー用。CANVAS_FULL_BOUNDS 相当）。 */
+    private fun canvasRectInFrame(): RectF {
+        if (!releaseExpandedActive) return artworkBoundsInFrame(CANVAS_FULL_BOUNDS)
+        val s = fitCenterScale()
+        val margin = releaseExpandMarginPx().toFloat()
+        return RectF(
+            margin + (0f - RELEASE_VIRTUAL_LEFT) * s,
+            margin + (0f - RELEASE_VIRTUAL_TOP) * s,
+            margin + (780f - RELEASE_VIRTUAL_LEFT) * s,
+            margin + (779f - RELEASE_VIRTUAL_TOP) * s
         )
     }
 
@@ -5233,8 +5554,8 @@ class MascotService : Service() {
     private fun mascotVisualBoundsOnScreen(): RectF {
         return visualBoundsOnScreen(includePool = false) ?: RectF(
             mascotScreenX().toFloat(), mascotScreenY().toFloat(),
-            (mascotScreenX() + overlayWidthPx()).toFloat(),
-            (mascotScreenY() + overlayHeightPx()).toFloat()
+            (mascotScreenX() + currentFrameWidthPx()).toFloat(),
+            (mascotScreenY() + currentFrameHeightPx()).toFloat()
         )
     }
 
@@ -5270,8 +5591,15 @@ class MascotService : Service() {
     private fun visualBoundsOnScreen(includePool: Boolean): RectF? {
         var result: RectF? = null
         fun include(resId: Int) {
-            val bounds = VISUAL_BOUNDS[resId] ?: return
-            val r = artworkBoundsInFrame(bounds)
+            // subtask 1581 工程3: 拡大モード中は、描画矩形を拡大枠内の
+            // 座標で求める（VISUAL_BOUNDS は通常枠の正規化座標のため、
+            // そのままでは拡大後の描画位置と合わない）。
+            val r = if (releaseExpandedActive) {
+                artworkBoundsInExpandedFrame(resId)
+            } else {
+                val bounds = VISUAL_BOUNDS[resId] ?: return
+                artworkBoundsInFrame(bounds)
+            } ?: return
             val cur = result
             if (cur == null) {
                 result = r
@@ -5705,7 +6033,7 @@ class MascotService : Service() {
         // 尾がこの中心の真上／真下に来るよう、吹き出し自体を中心へ
         // 合わせる方式へ変更した（subtask 954、本人のやり直し指示。
         // 候補生成側のコメントと qc_bubble_reposition_954.md）。
-        val canvasRect = artworkBoundsInFrame(CANVAS_FULL_BOUNDS)
+        val canvasRect = canvasRectInFrame()
         canvasRect.offset(
             mascotScreenX() + artworkOffsetX,
             mascotScreenY() + artworkOffsetY
@@ -6747,6 +7075,25 @@ class MascotService : Service() {
         R.drawable.anim_drag_release_tuck2 -> 3_375L
         R.drawable.anim_drag_release_tail7 -> 2_667L
         R.drawable.anim_drag_release_flail6 -> 1_750L
+        // v3.9.35 (subtask 1555): リリースプール差し替えで追加した6本。
+        // 各素材の実尺は仕上げメモの ANMF 実測（生成版・編集版とも
+        // tuck2 81フレーム・3,375ms、tail7 64フレーム・2,667ms、
+        // 編集版 flail6 42フレーム・1,750ms、take5 64フレーム・
+        // 2,667ms）。上の3本（v3.9.34 版）はプールから外したが、
+        // リソースとこの実尺表は互換のため残す。
+        R.drawable.anim_drag_release_tuck2_gen -> 3_375L
+        R.drawable.anim_drag_release_tail7_gen -> 2_667L
+        R.drawable.anim_drag_release_tuck2_edit -> 3_375L
+        R.drawable.anim_drag_release_tail7_edit -> 2_667L
+        R.drawable.anim_drag_release_flail6_edit -> 1_750L
+        R.drawable.anim_drag_release_take5 -> 2_667L
+        // v3.9.36 (subtask 1581 工程3): ①方式で使う _pre 3本。
+        // 画素は union-fit のみで、尺は _gen 版・take5 版と同一
+        // （tuck2 81フレーム・3,375ms、tail7・take5 64フレーム・
+        // 2,667ms。再エンコード時のフレーム数で照合済み）。
+        R.drawable.anim_drag_release_tuck2_pre -> 3_375L
+        R.drawable.anim_drag_release_tail7_pre -> 2_667L
+        R.drawable.anim_drag_release_take5_pre -> 2_667L
         // v3.9.34 (subtask 1394): 対応待ち専用モーション（前足リーチ
         // takeA、133フレーム×41/42ms = 5,542ms）。
         R.drawable.anim_wait_reach -> 5_542L
@@ -7368,6 +7715,10 @@ class MascotService : Service() {
         // v3.5.7: フェードが畳まれたので、小窓のアンカー（描画矩形）は
         // 新素材だけの矩形へ戻す
         fadingOutAssetRes = 0
+        // subtask 1581 工程3: 表示素材が非リリースに確定したら、
+        // 拡大モードを抜ける（両レイヤーを FIT_CENTER へ戻し、窓を
+        // 通常サイズへ戻す。足元が一致する設計のため跳ねない）。
+        maybeExitReleaseExpanded()
         layoutAuxiliaryWindows("fadeEnd")
         prefetchNext()
     }
@@ -7436,8 +7787,23 @@ class MascotService : Service() {
         }
         val incomingIdx = 1 - settledLayerIdx
         val incoming = layerViews[incomingIdx] ?: return
+        // subtask 1581 工程3修正1 (P2): 入ってくる素材がリリース素材
+        // なら、再生ごとの追加変形の初期化をまず行い、拡大モードへ入る
+        // （入るのはここ＝旧レイヤーの固定が済んだ後。旧レイヤーの行列も
+        // 拡大写像へ切り替える）。初期化は拡大開始とは別で、既に拡大
+        // モード中でも毎回行う（再ドラッグ後の次のリリースで揺れ・押下・
+        // 解放の変形が残るのを防ぐ）。非リリース素材の場合はここでは
+        // 抜けず、フェード完了（completeStateFade）で抜ける。
+        if (resId in DRAG_RELEASE_POOL) {
+            resetReleaseTransformState()
+            enterReleaseExpanded()
+        }
         // 3) 新しい素材をもう一方のレイヤーへ載せる（この時点で表示素材として確定）
         incoming.setImageDrawable(drawable)
+        // subtask 1581 工程3: Drawable の設定と同時に描画行列を適用する
+        // （行列は Drawable と対で決まるため、設定と適用の間に描画が
+        // 入ると1フレームだけ FIT_CENTER で表示されてしまう）。
+        applyLayerMatrix(incoming, resId)
         // v3.5.7: フェードの間、小窓のアンカーは新旧素材の描画矩形の
         // 和集合を使うため、旧素材を退避する（畳むときに 0 へ戻る）
         fadingOutAssetRes = currentAssetRes
@@ -7449,6 +7815,9 @@ class MascotService : Service() {
         if (!animate) {
             fadingOutAssetRes = 0
             pinSettledLayer(incomingIdx)
+            // subtask 1581 工程3: フェードなしの即時固定でも、表示素材が
+            // 非リリースに確定したら拡大モードを抜ける。
+            maybeExitReleaseExpanded()
             layoutAuxiliaryWindows("assetSet")
             prefetchNext()
             return
@@ -7503,6 +7872,9 @@ class MascotService : Service() {
         // v3.5.7: フェードを畳んだので和集合アンカー用の旧素材も破棄する
         fadingOutAssetRes = 0
         pinSettledLayer(currentLayerIdx)
+        // subtask 1581 工程3: フェードを経ずに固定し直した場合も、
+        // 表示素材が非リリースなら拡大モードを抜ける。
+        maybeExitReleaseExpanded()
     }
 
     // ---------- v3.0: ブラウザアクション文の小窓 ----------
@@ -7815,10 +8187,37 @@ class MascotService : Service() {
         val h = overlayHeightPx()
         val newWidth = ((rect[2] - rect[0]) * w).toInt().coerceAtLeast(1)
         val newHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
-        val newLeft = extraLeftPx() + (rect[0] * w + artworkOffsetX)
-            .toInt().coerceIn(0, w - newWidth)
-        val newTop = extraTopPx() + (rect[1] * h + artworkOffsetY)
-            .toInt().coerceIn(0, h - newHeight)
+        // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、通常枠で従来
+        // どおりクランプした矩形を、拡大窓の座標へ平行移動する。
+        // キャンバス座標へ戻してから写し直す旧式では、丸めが通常時とずれる
+        // 余地があった。平行移動量は、同じキャンバス点の拡大枠内座標 −
+        // 通常枠内座標（= margin − U.left/top·s − offX/offY）。
+        // クランプの上限も拡大枠の寸法にする。
+        val (newLeft, newTop) = if (releaseExpandedActive) {
+            val s = fitCenterScale()
+            val (offX, offY) = fitCenterOffsets()
+            val margin = releaseExpandMarginPx()
+            val frameW = releaseExpandedFrameW
+            val frameH = releaseExpandedFrameH
+            // 通常枠での判定矩形（従来どおりのクランプ）
+            val baseLeft = (rect[0] * w + artworkOffsetX).toInt()
+                .coerceIn(0, w - newWidth)
+            val baseTop = (rect[1] * h + artworkOffsetY).toInt()
+                .coerceIn(0, h - newHeight)
+            val dx = (margin - RELEASE_VIRTUAL_LEFT * s - offX).toInt()
+            val dy = (margin - RELEASE_VIRTUAL_TOP * s - offY).toInt()
+            Pair(
+                (baseLeft + dx).coerceIn(0, frameW - newWidth),
+                (baseTop + dy).coerceIn(0, frameH - newHeight)
+            )
+        } else {
+            Pair(
+                (extraLeftPx() + (rect[0] * w + artworkOffsetX))
+                    .toInt().coerceIn(0, w - newWidth),
+                (extraTopPx() + (rect[1] * h + artworkOffsetY))
+                    .toInt().coerceIn(0, h - newHeight)
+            )
+        }
         val lp = (view.layoutParams as? FrameLayout.LayoutParams)
             ?: FrameLayout.LayoutParams(dp(48), dp(48))
         // v3.5.5: 矩形が前回と同一なら再設定をスキップする（ドラッグの全 MOVE で
@@ -7904,6 +8303,11 @@ class MascotService : Service() {
         if (overlayParams == null) return
         if (!positionInitialized) return // 未初期化時は触らない（初回配置は showOverlay 側）
         // v3.5.5: 目標座標は一時変数で計算し、クランプ済みの値だけを反映する
+        // subtask 1581 工程3修正1 (P1-1): 論理座標は常に通常枠の寸法で
+        // クランプする。拡大枠の寸法でクランプすると、下・右の隅では余白分
+        // だけ論理座標を内側へ押し戻してしまう。拡大枠の原点は
+        // applyWindowGeometry が logicalX/Y から算出するため、論理座標が
+        // 正しければ拡大枠も正しい位置に来る。
         val clampedX = logicalX.coerceIn(0, (screenWidthPx() - overlayWidthPx()).coerceAtLeast(0))
         val clampedY = logicalY.coerceIn(0, (screenHeightPx() - overlayHeightPx()).coerceAtLeast(0))
         logicalX = clampedX
@@ -7938,11 +8342,10 @@ class MascotService : Service() {
     }
 
     private fun layoutMascot(dpVal: Int) {
-        val stack = mascotStack ?: return
+        if (mascotStack == null) return
         val w = dp(dpVal)
         baseWidthPx = w
         baseHeightPx = mascotHeightPx(w)
-        stack.layoutParams = FrameLayout.LayoutParams(w, baseHeightPx)
         layoutMascotArtwork()
         touchView?.currentSizeDp = dpVal
         if (positionInitialized) {
@@ -7950,7 +8353,13 @@ class MascotService : Service() {
             logicalX = cp.first
             logicalY = cp.second
         }
-        applyWindowGeometry()
+        // subtask 1581 工程3修正1 (P1-2): 窓・スタック・行列の寸法反映は
+        // syncReleaseExpandedLayout へ一本化する。レイヤーはスタックの
+        // AT_MOST 制約で測られるため、スタックを拡大しないと行列の描画が
+        // スタックの矩形で切れてしまう（sync 内で拡大枠の寸法にする）。
+        // 論理座標が隅へ動いた後で呼ぶこと（拡大原点は論理座標に依存する）。
+        // 通常時はスタックを (w, baseHeightPx) へ戻す（sync 内で同値）。
+        syncReleaseExpandedLayout()
     }
 
     private fun applyMascotSize() {
@@ -8021,6 +8430,40 @@ class MascotService : Service() {
         }
     }
 
+    /** 拡大モード中に保留されたホップ（subtask 1581 工程3修正1、P2）。 */
+    private data class PendingReleaseHop(
+        val hop: ValueAnimator,
+        val durationMs: Long,
+        val browserCompletion: Boolean
+    )
+
+    private var pendingReleaseHop: PendingReleaseHop? = null
+
+    /** 保留したホップがあれば再生する（拡大終了時に呼ぶ）。 */
+    private fun consumePendingReleaseHop() {
+        val pending = pendingReleaseHop ?: return
+        pendingReleaseHop = null
+        // subtask 1581 工程3修正2 (P2-2): ブラウザ完了ホップは、保留中に
+        // 承認待ち等が発生していると古い完了表示を出してしまう。再生時点
+        // でも playBrowserCompletion() と同じ開始条件を通し、通らなければ
+        // 破棄する（反応ホップには開始条件がないのでそのまま再生する）。
+        if (pending.browserCompletion && !canPlayBrowserCompletion()) return
+        playHop(pending.hop, pending.durationMs, pending.browserCompletion)
+    }
+
+    /**
+     * ブラウザ完了ホップを出してよい状態か（subtask 1581 工程3修正2、
+     * P2-2）。受付時（playBrowserCompletion）と、保留したホップの消費時
+     * （consumePendingReleaseHop）の両方で同じ条件を通す。条件を二か所
+     * に直書きすると片方だけ古くなるため、ここに一本化する。
+     * v3.9.22 (subtask 987・989): 承認待ちだけでなくブラウザ対応必須が
+     * 残っている間も完了ホップは出さない（片方の解決で表示を落とさない
+     * ための共通判定）。
+     */
+    private fun canPlayBrowserCompletion(): Boolean =
+        isOverlayShown && !suppressed && !Prefs.isHidden(this) &&
+            !hasUrgentAttention() && glowView != null
+
     /** 通知が届いたときの反応: 呼吸を止めて短く跳ね、終わったら状態に合った呼吸へ戻る。 */
     private fun playReactHop() {
         if (browserCompletionPlaying) return
@@ -8028,17 +8471,21 @@ class MascotService : Service() {
     }
 
     private fun playBrowserCompletion() {
-        // v3.9.22 (subtask 987・989): 承認待ちだけでなくブラウザ
-        // 対応必須が残っている間も完了ホップは出さない（片方の解決で
-        // 表示を落とさないための共通判定）
-        if (!isOverlayShown || suppressed || Prefs.isHidden(this) ||
-            hasUrgentAttention() || glowView == null
-        ) return
+        if (!canPlayBrowserCompletion()) return
         playHop(ValueAnimator.ofFloat(0f, 1f), 500L, browserCompletion = true)
     }
 
     private fun playHop(hop: ValueAnimator, durationMs: Long, browserCompletion: Boolean = false) {
         val wrap = animWrap ?: return
+        // subtask 1581 工程3修正1 (P2): リリース拡大中はホップを保留する。
+        // ホップは animWrap.scaleY/translationY に作用し、拡大中の行列と
+        // 重なる。重ねる仕様は本人確認が必要なため、保留して拡大終了時に
+        // 再生する（最新の1件だけを保持する。古い保留は破棄する）。
+        // cancelReactHop を呼ばないこと（保留を消してしまうため）。
+        if (releaseExpandedActive) {
+            pendingReleaseHop = PendingReleaseHop(hop, durationMs, browserCompletion)
+            return
+        }
         cancelReactHop()
         stopBreathing()
         browserCompletionPlaying = browserCompletion
@@ -8100,13 +8547,42 @@ class MascotService : Service() {
         hop.start()
     }
 
-    private fun cancelReactHop() {
+    /**
+     * 進行中のホップだけを止める（保留分は残す。subtask 1581 工程3修正2、
+     * P2-1）。ホップは animWrap.scaleY/translationY を更新するため、
+     * リリース再生の直前に止めないと、固定行列の外側で縦倍率が変わり
+     * 着地位置も動く。resetReleaseTransformState から呼ぶ。
+     * hopAnimator を先に null へしてから cancel() するため、終了
+     * リスナーは何もしない（呼吸の再開は呼び出し側の流れに任せる）。
+     * ホップが動いていない場合は何もしない（呼吸は触らない）。
+     * subtask 1581 工程3修正3 (P2): 止めたホップがブラウザ完了用
+     * だった場合は、フラグを落として変形を戻した後にグローも再評価
+     * する。終了リスナーは hopAnimator の同一性チェックで抜けるため、
+     * 自然終了時の refreshEffect() が走らず、放っておくと水色グロー
+     * が残る。停止前に browserCompletionPlaying を保存し、停止後に
+     * refreshEffect() を呼ぶのは、removeOverlayViewAnimated() の前例
+     * と同じ形。refreshEffect() の先頭の分岐は browserCompletionPlaying
+     * が false の今は通らないため、ここからの再入はない。
+     */
+    private fun stopInProgressHop() {
         val hop = hopAnimator ?: return
+        val wasCompleting = browserCompletionPlaying
         hopAnimator = null
         browserCompletionPlaying = false
         hop.cancel()
+        // animWrap を素の状態へ戻す（ホップの dip 変形を残さない）。
         stopBreathing()
+        if (wasCompleting) refreshEffect()
+    }
 
+    private fun cancelReactHop() {
+        // subtask 1581 工程3修正1 (P2): 保留中のホップも一緒に消す
+        // （反応ホップが要らなくなった＝ドラッグ開始・窓の破棄など）。
+        // subtask 1581 工程3修正2 (P2-1): 進行中のホップの停止と保留分
+        // の破棄は呼び分けられるようにした。保留だけ残したい呼び出し
+        // 側は stopInProgressHop() を使うこと。
+        pendingReleaseHop = null
+        stopInProgressHop()
     }
 
     /** 上隅の跳ね・伸縮・傾きを合成し、耳が窓の上辺を越えるフレームだけ補正する。 */
@@ -8114,6 +8590,15 @@ class MascotService : Service() {
         val container = artworkContainer ?: return
         val wrap = animWrap ?: return
         val stack = mascotStack ?: return
+        // subtask 1581 工程3: 拡大モード中は上部バウンス補正をしない。
+        // artworkEnvelope は通常枠の座標で、拡大中のスタック寸法と
+        // 合わないため、補正量が誤って出る。enterReleaseExpanded で
+        // コンテナの変形は素の状態（scale 1・shift 0）へ戻してある。
+        if (releaseExpandedActive) {
+            container.scaleY = 1f
+            container.translationY = 0f
+            return
+        }
         val upper = cornerIsTop(currentCorner()) || cornerIsTop(slideFinalCorner) ||
             (dragPhase == DragPhase.DRAGGING && logicalY <= safeAreas().body.top)
         var scale = 1f
@@ -8166,6 +8651,11 @@ class MascotService : Service() {
         dragPhase = DragPhase.DRAGGING
         // v3.9.22 (subtask 1050): 掴み直したら到着リリースの保留は破棄する
         pendingArrivalRelease = null
+        // subtask 1581 工程3修正2 (P2-2): 掴み直したら保留中のホップも
+        // 破棄する（修正1のコメントに書いた仕様を明示的に実装する。
+        // 進行中のホップも止める）。古い保留を残すと、拡大終了時に
+        // 掴み直し前のホップが再生されてしまう。
+        cancelReactHop()
         // v3.6.1: 操作中は不透明へ戻す
         updateTopFade()
         // v3.5.9: 前回ドラッグのリリース速度が残っていたら捨てる（防御）
@@ -9114,6 +9604,19 @@ class MascotService : Service() {
         if (cornerSlideAnimator != null) return 1f
         if (pinchOrResizeActive) return 1f
         if (bubbleAttached || browserTextAttached) return 1f
+        // subtask 1581 工程3修正1 (P2): 拡大モード中は不透明を保つ。
+        // 描画矩形がクリップ全体の変換後 union（最終フレームよりずっと
+        // 上まで届く）で計算されるため、上隅のリリース中に通常の判定を
+        // すると、着地した最終フレーム自体は上端ゾーンの外でも半透明化へ
+        // 向かってしまう（Codexレビュー指摘）。
+        if (releaseExpandedActive) return 1f
+        // subtask 1581 工程3修正1 (P2): 着地直後のクロスフェード中は、
+        // 旧リリースレイヤーが退場するまでフェード判断を保留する。
+        // 拡大を抜けた直後でも、旧レイヤーの退場が済むまでは描画矩形が
+        // クリップ全体の変換後 union のままのため、同じく着地後だけ
+        // 薄くなる場合がある。フェード完了で旧レイヤーは退場し、描画矩形
+        // は待機素材のものへ戻るため、保留はその250ms間だけ。
+        if (stateFadeInProgress && fadingOutAssetRes in DRAG_RELEASE_POOL) return 1f
         val zonePx = realScreenSize().y * TOP_FADE_ZONE_FRACTION
         return if (mascotVisualBoundsOnScreen().top <= zonePx) TOP_FADE_ALPHA else 1f
     }
@@ -9318,6 +9821,13 @@ class MascotService : Service() {
                         " at=${SystemClock.uptimeMillis()}"
                 )
                 pinCurrentAnimLayer()
+                // subtask 1581 工程3修正1 (P2): 同一インスタンスの
+                // 再始動（ケース3）は crossfadeToDrawable を通らないため、
+                // ここで再生ごとの変形初期化と拡大モードへの進入を行う。
+                // 前のリリースで窓が拡大したまま再ドラッグした場合、
+                // 初期化を飛ばすと揺れ・押下・解放の変形が残る。
+                resetReleaseTransformState()
+                enterReleaseExpanded()
                 finishedDrawable = null
                 // v3.9.29 レビュー修正 (subtask 1314): 明示的な再生し
                 // 直しなので、打ち切り記録からも外す（このインスタンス
@@ -11930,6 +12440,28 @@ class MascotService : Service() {
             R.drawable.anim_drag_release_tuck2 to floatArrayOf(0.1897f, 0.0077f, 0.8090f, 0.9923f),
             R.drawable.anim_drag_release_tail7 to floatArrayOf(0.1077f, 0.0000f, 0.8474f, 1.0000f),
             R.drawable.anim_drag_release_flail6 to floatArrayOf(0.1487f, 0.0077f, 0.7769f, 0.9884f),
+            // v3.9.35 (subtask 1555): プール差し替えで追加した6本。値は
+            // 各仕上げ WebP 本体から alpha>10 の union で実測。6本とも
+            // 最終フレームの外接矩形は基本ポーズ (184, 22, 616, 699) に
+            // 一致する（生成版は subtask 1554 のアンカー合わせ仕上げ、
+            // 編集版は subtask 1552 の終盤補正、take5 は subtask 1555
+            // で通常工程＋アンカー補正をして仕上げた）。
+            R.drawable.anim_drag_release_tuck2_gen to floatArrayOf(0.1654f, 0.0077f, 0.8346f, 0.9923f),
+            R.drawable.anim_drag_release_tail7_gen to floatArrayOf(0.1769f, 0.0077f, 0.8231f, 0.9923f),
+            R.drawable.anim_drag_release_tuck2_edit to floatArrayOf(0.1897f, 0.0077f, 0.8090f, 0.9923f),
+            R.drawable.anim_drag_release_tail7_edit to floatArrayOf(0.1077f, 0.0000f, 0.8474f, 1.0000f),
+            R.drawable.anim_drag_release_flail6_edit to floatArrayOf(0.1487f, 0.0077f, 0.7897f, 0.9872f),
+            R.drawable.anim_drag_release_take5 to floatArrayOf(0.2359f, 0.0077f, 0.7910f, 0.9923f),
+            // v3.9.36 (subtask 1581 工程3): ①方式で使う _pre 3本。値は
+            // 再エンコード済み WebP 本体から alpha>10 の union で実測
+            // （subtask_1581_step3_encode_pre_report.json）。
+            // tuck2_pre・tail7_pre は union-fit の union と一致し、
+            // _gen 版と同一の値。take5_pre は WebP ロッシーのため
+            // メタデータの union (200.6, 6.0, 579.4, 773.0) と 1px
+            // だけ違い、実ファイルの実測 (201, 6, 579, 773) を採用する。
+            R.drawable.anim_drag_release_tuck2_pre to floatArrayOf(0.1654f, 0.0077f, 0.8346f, 0.9923f),
+            R.drawable.anim_drag_release_tail7_pre to floatArrayOf(0.1769f, 0.0077f, 0.8231f, 0.9923f),
+            R.drawable.anim_drag_release_take5_pre to floatArrayOf(0.2577f, 0.0077f, 0.7423f, 0.9923f),
             // v3.9.16: 旧・到着素材の等速化に合わせて実測した値
             // （耳・見回し・くんくんは作り直し、しっぽ・前足は試作851採用）
             // v3.9.17: 到着再生の廃止に伴い、アイドルプールの短尺
@@ -12161,12 +12693,104 @@ class MascotService : Service() {
          * （先読み・ケース1/2/3・見張りの尺・描画矩形はすべてその選択に
          * 追随する。DRAG_RELEASE_RES は既定素材・フォールバック用の
          * 参照として残す）。
+         * v3.9.35 (subtask 1555): 本人の実機指摘（着地後の最終フレームの
+         * 大きさが基本ポーズと合っていない）を受けてプールを7本へ
+         * 差し替えた。従来の anim_drag_release はそのまま残し、
+         * v3.9.34 の3本は、最終フレームの外接矩形を基本ポーズ
+         * (184, 22, 616, 699) に一致させた後継へ置き換える：生成版
+         * tuck2・tail7（成功レシピで生成し直し、subtask 1554 で
+         * アンカー合わせ仕上げ）、編集版 tuck2・tail7・flail6
+         * （v3.9.34 版の終盤へ幾何補正、subtask 1552）。加えて
+         * リリース別バリエーション take5（生成 f0〜f63 の逆再生
+         * 64フレーム、通常工程＋アンカー補正で仕上げ）を追加する。
+         * v3.9.34 の3本は再生対象から外すだけで、リソース自体は
+         * 互換のため残す。
+         * v3.9.36 (subtask 1581 工程3): ①方式（表示側一律拡大）へ
+         * 移行し、プールを「編集前」素材へ差し替えた。_gen・_edit・
+         * take5 の仕上げ済み版は、終盤40%へ幾何補正が掛かっている
+         * ため行列を掛けると二重補正になる。代わりに使うのは、
+         * v3.9.34 版 WebP（_edit 枠の編集前ソース）と、PNG マスター
+         * を union-fit のみで再エンコードした _pre 3本
+         * （anim_drag_release_{tuck2,tail7,take5}_pre）。
+         * 仕上げ済み版のリソースと VISUAL_BOUNDS・animDurationMs の
+         * エントリは互換のため残す（再生対象からは外す）。
          */
         private val DRAG_RELEASE_POOL: List<Int> = listOf(
             DRAG_RELEASE_RES,
+            R.drawable.anim_drag_release_tuck2_pre,
+            R.drawable.anim_drag_release_tail7_pre,
             R.drawable.anim_drag_release_tuck2,
             R.drawable.anim_drag_release_tail7,
-            R.drawable.anim_drag_release_flail6
+            R.drawable.anim_drag_release_flail6,
+            R.drawable.anim_drag_release_take5_pre
+        )
+
+        // ---------- subtask 1581 工程3: リリース①方式（表示側一律拡大） ----------
+        //
+        // 設計は design_consult_release_uniform_scale_20261126.md
+        // （Codex先生の設計相談）。再生レイヤーごとに固定の描画行列
+        // （ScaleType.MATRIX＋imageMatrix）を適用する。倍率とアンカーは
+        // 工程2の実測（subtask_1581_step2_metadata.json）で、素材登録時に
+        // 自動計測した値の生成済み定数表として持つ。
+        //
+        // 変換: 素材座標 p → 仮想キャンバス座標 C + k×(p − A)。
+        //   k = 677 / 最終フレーム外接矩形の高さ
+        //   A = 最終フレーム外接矩形の (中心x, 下端)
+        //   C = (400, 699) … 基本ポーズの足元（待機ポーズの足元と同一位置）
+        // これにより全7本の変換後最終フレームは高さ 677・下端 699・
+        // 中心x 400 に揃い、着地後の待機ポーズと大きさが一致する。
+        //
+        // 注意: この表の k・アンカーは「編集前」素材に対する値。
+        // 現在のプール WebP（v3.9.34 版＋_pre 再エンコード版）にだけ
+        // 掛けること。仕上げ済み版（_gen・_edit・take5）には掛けては
+        // いけない（二重補正になる）。プールは上記のとおり編集前素材
+        // へ差し替えてある。
+        //
+        // 仮想キャンバス（全7本の変換後 union の全体外接）は
+        // x −2.5〜820.3、y −397.7〜785.0（幅 822.8 × 高さ 1182.7）。
+        // リリース再生中は表示窓をこの範囲＋余白へ広げる。
+        // 余白はグロー（12dp）＋artworkOffset 分を吸収する 20dp。
+        private const val RELEASE_VIRTUAL_LEFT = -2.5f
+        private const val RELEASE_VIRTUAL_TOP = -397.7f
+        private const val RELEASE_VIRTUAL_RIGHT = 820.3f
+        private const val RELEASE_VIRTUAL_BOTTOM = 785.0f
+        private const val RELEASE_EXPAND_MARGIN_DP = 20
+        private const val RELEASE_BASE_FOOT_X = 400f
+        private const val RELEASE_BASE_FOOT_Y = 699f
+
+        /** 1枠分の行列パラメータ。union は変換後の全フレーム外接矩形。 */
+        private data class ReleaseUniformScale(
+            val scale: Float,
+            val anchorX: Float,
+            val anchorY: Float,
+            val unionLeft: Float,
+            val unionTop: Float,
+            val unionRight: Float,
+            val unionBottom: Float
+        )
+
+        private val RELEASE_UNIFORM_SCALE: Map<Int, ReleaseUniformScale> = mapOf(
+            R.drawable.anim_drag_release to ReleaseUniformScale(
+                1.011958f, 398.5f, 694.0f, 94.9f, -2.3f, 723.3f, 785.0f
+            ),
+            R.drawable.anim_drag_release_tuck2_pre to ReleaseUniformScale(
+                1.139505f, 371.6f, 701.0f, 123.5f, -93.0f, 718.5f, 781.0f
+            ),
+            R.drawable.anim_drag_release_tail7_pre to ReleaseUniformScale(
+                1.448187f, 380.5f, 739.1f, 49.5f, -362.6f, 778.0f, 748.1f
+            ),
+            R.drawable.anim_drag_release_tuck2 to ReleaseUniformScale(
+                1.084936f, 409.0f, 736.0f, 116.8f, -93.0f, 640.9f, 739.1f
+            ),
+            R.drawable.anim_drag_release_tail7 to ReleaseUniformScale(
+                1.340594f, 347.5f, 777.0f, 46.8f, -342.6f, 820.3f, 701.7f
+            ),
+            R.drawable.anim_drag_release_flail6 to ReleaseUniformScale(
+                1.437367f, 396.0f, 769.0f, -2.5f, -397.7f, 701.8f, 700.4f
+            ),
+            R.drawable.anim_drag_release_take5_pre to ReleaseUniformScale(
+                1.302080f, 394.1f, 771.2f, 147.9f, -297.3f, 641.3f, 701.4f
+            )
         )
 
         /** v3.5.1: ゆらゆら揺れの最大角（度）。掴まれている間だけ付ける

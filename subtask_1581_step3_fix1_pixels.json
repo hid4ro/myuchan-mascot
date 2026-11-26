@@ -1,0 +1,498 @@
+{
+ "threshold_px": 2.0,
+ "verdict": "PASS",
+ "failed": [],
+ "conclusion": "全7本とも最終矩形の偏差は±2px以内で、表のkで変換した最終フレームも 677・699・400 の±2px以内。定数表は画素実測ベースでも妥当のため、値は寄せず維持する。",
+ "results": {
+  "anim_drag_release": {
+   "slot": "anim_drag_release",
+   "file": "anim_drag_release.webp",
+   "sha256": "0c464625bc4874144c81f4c37dde2116dab46e1842f1acce7e83d0b60a7822ba",
+   "frames": 67,
+   "canvas": [
+    780,
+    779
+   ],
+   "pixel_final_bbox": [
+    185,
+    25,
+    612,
+    694
+   ],
+   "pixel_final_size": [
+    427,
+    669
+   ],
+   "pixel_k": 1.0119581464872944,
+   "pixel_anchor": [
+    398.5,
+    694.0
+   ],
+   "pixel_union_bbox": [
+    97,
+    1,
+    718,
+    779
+   ],
+   "meta_final_bbox": [
+    185,
+    25,
+    612,
+    694
+   ],
+   "meta_k": 1.0119581464872944,
+   "meta_anchor": [
+    398.5,
+    694.0
+   ],
+   "meta_union_bbox": [
+    97,
+    1,
+    718,
+    779
+   ],
+   "delta_final_bbox": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "delta_k": 0.0,
+   "delta_anchor": [
+    0.0,
+    0.0
+   ],
+   "table_k": 1.011958,
+   "table_anchor": [
+    398.5,
+    694.0
+   ],
+   "transformed_with_table_k": {
+    "height": 676.9999019999999,
+    "bottom": 699.0,
+    "center_x": 400.0
+   },
+   "within_2px": true
+  },
+  "anim_drag_release_tuck2_pre": {
+   "slot": "anim_drag_release_tuck2_gen",
+   "file": "anim_drag_release_tuck2_pre.webp",
+   "sha256": "ea4c0dcb30e3a2fed773042102102a016822032721a2a60d451910a4e09d3b09",
+   "frames": 81,
+   "canvas": [
+    780,
+    779
+   ],
+   "pixel_final_bbox": [
+    182,
+    107,
+    561,
+    701
+   ],
+   "pixel_final_size": [
+    379,
+    594
+   ],
+   "pixel_k": 1.1397306397306397,
+   "pixel_anchor": [
+    371.5,
+    701.0
+   ],
+   "pixel_union_bbox": [
+    129,
+    6,
+    651,
+    773
+   ],
+   "meta_final_bbox": [
+    181.57608695652175,
+    106.92105263157895,
+    561.5657894736842,
+    701.0389016018306
+   ],
+   "meta_k": 1.139504563233377,
+   "meta_anchor": [
+    371.6,
+    701.0
+   ],
+   "meta_union_bbox": [
+    128.9,
+    6.0,
+    651.1,
+    773.0
+   ],
+   "delta_final_bbox": [
+    0.423913043478251,
+    0.07894736842105488,
+    -0.5657894736841627,
+    -0.03890160183061653
+   ],
+   "delta_k": 0.000226076497262806,
+   "delta_anchor": [
+    -0.10000000000002274,
+    0.0
+   ],
+   "table_k": 1.139505,
+   "table_anchor": [
+    371.6,
+    701.0
+   ],
+   "transformed_with_table_k": {
+    "height": 676.86597,
+    "bottom": 699.0,
+    "center_x": 399.88604949999996
+   },
+   "within_2px": true
+  },
+  "anim_drag_release_tail7_pre": {
+   "slot": "anim_drag_release_tail7_gen",
+   "file": "anim_drag_release_tail7_pre.webp",
+   "sha256": "d2c4eab0faff136f9d061937cb8fa750cc711f5db94fc2432f9b25d2a321e546",
+   "frames": 64,
+   "canvas": [
+    780,
+    779
+   ],
+   "pixel_final_bbox": [
+    230,
+    272,
+    531,
+    739
+   ],
+   "pixel_final_size": [
+    301,
+    467
+   ],
+   "pixel_k": 1.4496788008565311,
+   "pixel_anchor": [
+    380.5,
+    739.0
+   ],
+   "pixel_union_bbox": [
+    138,
+    6,
+    642,
+    773
+   ],
+   "meta_final_bbox": [
+    230.31175836030204,
+    271.59546925566343,
+    530.6580366774542,
+    739.076591154261
+   ],
+   "meta_k": 1.4481868214281595,
+   "meta_anchor": [
+    380.5,
+    739.1
+   ],
+   "meta_union_bbox": [
+    138.5,
+    6.0,
+    641.5,
+    773.0
+   ],
+   "delta_final_bbox": [
+    -0.3117583603020364,
+    0.40453074433656866,
+    0.3419633225457801,
+    -0.07659115426099561
+   ],
+   "delta_k": 0.001491979428371648,
+   "delta_anchor": [
+    0.0,
+    -0.10000000000002274
+   ],
+   "table_k": 1.448187,
+   "table_anchor": [
+    380.5,
+    739.1
+   ],
+   "transformed_with_table_k": {
+    "height": 676.303329,
+    "bottom": 698.8551812999999,
+    "center_x": 400.0
+   },
+   "within_2px": true
+  },
+  "anim_drag_release_tuck2": {
+   "slot": "anim_drag_release_tuck2_edit",
+   "file": "anim_drag_release_tuck2.webp",
+   "sha256": "7edd60dc60f1a5d02b1f6e5cec67a28954b603f734946ff4b2b314dfa4d183bb",
+   "frames": 81,
+   "canvas": [
+    780,
+    779
+   ],
+   "pixel_final_bbox": [
+    209,
+    112,
+    609,
+    736
+   ],
+   "pixel_final_size": [
+    400,
+    624
+   ],
+   "pixel_k": 1.0849358974358974,
+   "pixel_anchor": [
+    409.0,
+    736.0
+   ],
+   "pixel_union_bbox": [
+    148,
+    6,
+    631,
+    773
+   ],
+   "meta_final_bbox": [
+    209,
+    112,
+    609,
+    736
+   ],
+   "meta_k": 1.0849358974358974,
+   "meta_anchor": [
+    409.0,
+    736.0
+   ],
+   "meta_union_bbox": [
+    148,
+    6,
+    631,
+    773
+   ],
+   "delta_final_bbox": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "delta_k": 0.0,
+   "delta_anchor": [
+    0.0,
+    0.0
+   ],
+   "table_k": 1.084936,
+   "table_anchor": [
+    409.0,
+    736.0
+   ],
+   "transformed_with_table_k": {
+    "height": 677.000064,
+    "bottom": 699.0,
+    "center_x": 400.0
+   },
+   "within_2px": true
+  },
+  "anim_drag_release_tail7": {
+   "slot": "anim_drag_release_tail7_edit",
+   "file": "anim_drag_release_tail7.webp",
+   "sha256": "f0238443f15116b96589d965ceeaca0cdd03b3851c3113fa9a616b217108cd55",
+   "frames": 64,
+   "canvas": [
+    780,
+    779
+   ],
+   "pixel_final_bbox": [
+    185,
+    272,
+    510,
+    777
+   ],
+   "pixel_final_size": [
+    325,
+    505
+   ],
+   "pixel_k": 1.3405940594059407,
+   "pixel_anchor": [
+    347.5,
+    777.0
+   ],
+   "pixel_union_bbox": [
+    84,
+    0,
+    661,
+    779
+   ],
+   "meta_final_bbox": [
+    185,
+    272,
+    510,
+    777
+   ],
+   "meta_k": 1.3405940594059407,
+   "meta_anchor": [
+    347.5,
+    777.0
+   ],
+   "meta_union_bbox": [
+    84,
+    0,
+    661,
+    779
+   ],
+   "delta_final_bbox": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "delta_k": 0.0,
+   "delta_anchor": [
+    0.0,
+    0.0
+   ],
+   "table_k": 1.340594,
+   "table_anchor": [
+    347.5,
+    777.0
+   ],
+   "transformed_with_table_k": {
+    "height": 676.9999700000001,
+    "bottom": 699.0,
+    "center_x": 400.0
+   },
+   "within_2px": true
+  },
+  "anim_drag_release_flail6": {
+   "slot": "anim_drag_release_flail6_edit",
+   "file": "anim_drag_release_flail6.webp",
+   "sha256": "013e4b9ad0ed1018ce638aa4e2f2423b15b8eb7888e942ac3fc9cc628b91d830",
+   "frames": 42,
+   "canvas": [
+    780,
+    779
+   ],
+   "pixel_final_bbox": [
+    245,
+    298,
+    547,
+    769
+   ],
+   "pixel_final_size": [
+    302,
+    471
+   ],
+   "pixel_k": 1.4373673036093417,
+   "pixel_anchor": [
+    396.0,
+    769.0
+   ],
+   "pixel_union_bbox": [
+    116,
+    6,
+    606,
+    770
+   ],
+   "meta_final_bbox": [
+    245,
+    298,
+    547,
+    769
+   ],
+   "meta_k": 1.4373673036093417,
+   "meta_anchor": [
+    396.0,
+    769.0
+   ],
+   "meta_union_bbox": [
+    116,
+    6,
+    606,
+    770
+   ],
+   "delta_final_bbox": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "delta_k": 0.0,
+   "delta_anchor": [
+    0.0,
+    0.0
+   ],
+   "table_k": 1.437367,
+   "table_anchor": [
+    396.0,
+    769.0
+   ],
+   "transformed_with_table_k": {
+    "height": 676.999857,
+    "bottom": 699.0,
+    "center_x": 400.0
+   },
+   "within_2px": true
+  },
+  "anim_drag_release_take5_pre": {
+   "slot": "anim_drag_release_take5",
+   "file": "anim_drag_release_take5_pre.webp",
+   "sha256": "8591da4ee6bbec2af8bda0aec741e9cab1c6536d8eb4c036a7ee6ec4a9a8d525",
+   "frames": 64,
+   "canvas": [
+    780,
+    779
+   ],
+   "pixel_final_bbox": [
+    227,
+    252,
+    562,
+    771
+   ],
+   "pixel_final_size": [
+    335,
+    519
+   ],
+   "pixel_k": 1.3044315992292872,
+   "pixel_anchor": [
+    394.5,
+    771.0
+   ],
+   "pixel_union_bbox": [
+    201,
+    6,
+    579,
+    773
+   ],
+   "meta_final_bbox": [
+    226.3671875,
+    251.21875,
+    561.9296875,
+    771.15625
+   ],
+   "meta_k": 1.3020795768722202,
+   "meta_anchor": [
+    394.1,
+    771.2
+   ],
+   "meta_union_bbox": [
+    200.6,
+    6.0,
+    579.4,
+    773.0
+   ],
+   "delta_final_bbox": [
+    0.6328125,
+    0.78125,
+    0.0703125,
+    -0.15625
+   ],
+   "delta_k": 0.0023520223570669962,
+   "delta_anchor": [
+    0.39999999999997726,
+    -0.20000000000004547
+   ],
+   "table_k": 1.30208,
+   "table_anchor": [
+    394.1,
+    771.2
+   ],
+   "transformed_with_table_k": {
+    "height": 675.7795199999999,
+    "bottom": 698.7395839999999,
+    "center_x": 400.520832
+   },
+   "within_2px": true
+  }
+ }
+}

@@ -1,0 +1,110 @@
+{
+  "tuck2": {
+    "file": "anim_drag_release_tuck2_pre.webp",
+    "bytes": 2772274,
+    "frames": 81,
+    "total_ms": 3375,
+    "union_fit_scale": 0.8775743707093822,
+    "union_fit_offset": [
+      -50.10354691075514,
+      6.0
+    ],
+    "last_frame_encoded_bbox": [
+      182,
+      107,
+      561,
+      701
+    ],
+    "last_frame_meta_bbox": [
+      182,
+      107,
+      562,
+      701
+    ],
+    "union_encoded_bbox": [
+      129,
+      6,
+      651,
+      773
+    ],
+    "union_meta_bbox": [
+      129,
+      6,
+      651,
+      773
+    ],
+    "metadata_slot": "anim_drag_release_tuck2_gen"
+  },
+  "tail7": {
+    "file": "anim_drag_release_tail7_pre.webp",
+    "bytes": 1571024,
+    "frames": 64,
+    "total_ms": 2667,
+    "union_fit_scale": 0.8274002157497303,
+    "union_fit_offset": [
+      -17.90830636461706,
+      -21.3042071197411
+    ],
+    "last_frame_encoded_bbox": [
+      230,
+      272,
+      531,
+      739
+    ],
+    "last_frame_meta_bbox": [
+      230,
+      272,
+      531,
+      739
+    ],
+    "union_encoded_bbox": [
+      138,
+      6,
+      642,
+      773
+    ],
+    "union_meta_bbox": [
+      138,
+      6,
+      642,
+      773
+    ],
+    "metadata_slot": "anim_drag_release_tail7_gen"
+  },
+  "take5": {
+    "file": "anim_drag_release_take5_pre.webp",
+    "bytes": 1745646,
+    "frames": 64,
+    "total_ms": 2667,
+    "union_fit_scale": 0.921875,
+    "union_fit_offset": [
+      -49.2734375,
+      -75.125
+    ],
+    "last_frame_encoded_bbox": [
+      227,
+      252,
+      562,
+      771
+    ],
+    "last_frame_meta_bbox": [
+      226,
+      251,
+      562,
+      771
+    ],
+    "union_encoded_bbox": [
+      201,
+      6,
+      579,
+      773
+    ],
+    "union_meta_bbox": [
+      201,
+      6,
+      579,
+      773
+    ],
+    "metadata_slot": "anim_drag_release_take5"
+  }
+}
