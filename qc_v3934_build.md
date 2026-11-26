@@ -217,3 +217,64 @@ Codex 完成品レビュー第3回（中パワー、記録 codex_review_v3934_r3
 - 署名証明書フィンガープリント（SHA-256）:
   152ff838d5f3548f74e6ce42e793a012bee715db9fc3a20af198b0547c5eaffc
   → v3.9.33 の APK 実ファイルと完全一致を確認した。
+
+## レビュー第4回指摘の修正（2026-11-26）
+
+Codex 完成品レビュー第4回（中パワー、記録 codex_review_v3934_r4_20261126.md）
+の判定「リリース再生の修正は合格、納品物としては要修正」（新規 P2×1・
+P3×1）への対応。バージョンは 3.9.34 / 91 のまま据え置き。コード側の
+修正は第4回で合格済みのため、今回は納品の裏付け2件のみ。
+
+- 指摘 [P3] 空白を含むチェックアウトパスではビルドが止まる:
+  build-manual.sh のツール実行パス（aapt2 compile／link／dump badging、
+  kotlinc、d8、zipalign、apksigner sign／verify）を全て引用符で囲み、
+  JAVA_HOME・PATH の代入も引用した。harness3934 のビルド側チェックに
+  「未引用の $BT／kotlinc 実行が残っていないこと」の確認3件を追加。
+  実証は下記 [P2] の再ビルドそのもので行った（空白を含むパス
+  「~/workspace/mascot build r4」でビルドが最後まで通った）。
+- 指摘 [P2] 納品記録のビルド元を照合できない:
+  従来の記録 cb1c7806 はローカルにだけ存在するコミットで、push-snapshot
+  がそのツリー内容を新しいコミット（15196e8c）として作り直す方式の
+  ため、cb1c7806 という SHA 自体は GitHub 上に存在せず、先生の環境
+  から取得・照合できなかった。今回は先生の処方どおり、取得可能な
+  リモートコミットから再ビルドして、そのコミットと APK の SHA-256 を
+  ここに記録する。
+  - 手順: [P3] 修正をローカルコミット e8ec58c とし、push-snapshot で
+    リモート先頭 3779973485bf1b2dfbc1817f0b96827653feaa7a（親 15196e8c）
+    を作成。変更2ファイル（build-manual.sh・harness3934）の blob SHA
+    がローカルコミットと一致することを確認した。
+  - このコミットのツリー全体を GitHub API で取得した（git/trees の
+    再帰一覧は truncated=false で 417 blob・477,395,679 bytes、tarball
+    も同じコミットからダウンロード）。展開先は空白を含むパス
+    「~/workspace/mascot build r4」とし、展開した全417ファイルの
+    git blob SHA がツリー一覧と完全一致（417/417、不一致・欠落・
+    余分なファイルなし）することを確認してからビルドした。
+  - 素材はツリー内の版固定バンドル assets-bundle/v3.9.34/
+    drawable-nodpi/（62件、mascot_still.png を含む）から
+    app/app/src/main/res/drawable-nodpi/ へ配置し、ビルドスクリプトの
+    マニフェスト照合（ハッシュ62件＋ファイル一覧）が通過した。
+  - toolchain と debug.keystore はリポジトリのツリーに含まれない
+    ビルド環境側のもので、ローカル環境のものをリンク／コピーして
+    使った（キーストアの SHA-256 はローカル正本と一致：
+    30ebdcbf2fea1c94e44704587a75bf1d90b941712298207389ecb0afb7bbce66）。
+
+### 検証結果
+
+- harness3934: 全件 PASS（構造＋シナリオ、ビルド側チェックは新規の
+  [P3] 引用チェック3件を含む）。回帰の harness3928 も全件 PASS
+  （グロー回転 134/134、文面検知 22/22）。
+- 再ビルド: 空白を含むパスのチェックアウトで build-manual.sh が
+  exit 0（BUILD OK (v3.9.34)）。ビルド起点はそのチェックアウト自身の
+  ディレクトリとして解決され、素材マニフェスト照合 OK（62件）＋
+  ファイル一覧照合 OK、aapt2 dump badging で versionCode='91' /
+  versionName='3.9.34' を確認し設定との照合も通過。apksigner verify
+  通過。コンパイル警告は従来からの deprecation 警告と未使用引数のみ。
+- ビルド元コミット（GitHub のブランチ subtask-1461 から取得可能）:
+  3779973485bf1b2dfbc1817f0b96827653feaa7a
+  （このコミットのツリー内容でビルドした。ツリーの blob 照合は上記）
+- 新 APK: ~/workspace/your_files/myuchan_mascot_v3934.apk
+  （471,304,075 bytes、第4回指摘対応後の再ビルド品で差し替え）。
+  SHA-256: f80875e39dbf8065d21a90e61e809ecd1b95e2bd77ede94177b3279f1b53399e
+- 署名証明書フィンガープリント（SHA-256）:
+  152ff838d5f3548f74e6ce42e793a012bee715db9fc3a20af198b0547c5eaffc
+  → v3.9.33 の APK 実ファイルと完全一致を確認した。
