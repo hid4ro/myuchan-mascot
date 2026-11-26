@@ -1,5 +1,9 @@
 #!/bin/bash
-# v3.9.34 レビュー第1回修正（subtask 1515）と第2回修正の検証ハーネス。
+# v3.9.34 レビュー第1回修正（subtask 1515）と第2回・第3回修正の検証ハーネス。
+# 第3回では、第2回指摘3の残存（デコード完了前に消費済みの抽選が
+# 再利用される）について、先生の指定ケース「先読みの完了を遅らせた
+# まま2回続けて離す」をシナリオGとして追加し、ビルド側では
+# build-manual.sh の起点相対化（運用助言）もチェックする。
 # 対象は Android ランタイム（View／AnimatedImageDrawable／Handler）に
 # 依存する MascotService 内のロジックのため、harness3929 と同じく
 # 切り出し単体テストではなく構造チェック（grep＋順序の Python 照合）で
@@ -122,7 +126,7 @@ check('ケース3の条件に抽選と表示中の一致が含まれる',
       play.index('currentAssetRes in DRAG_RELEASE_POOL'))
 check('ケース3の後に先読み待ち（ケース2）が残っている（不一致時はそちらへ進む）',
       play.index('currentAssetRes in DRAG_RELEASE_POOL') <
-      play.index('if (releaseDecodeInFlight) {'))
+      play.index('if (releaseDecodeInFlight && !inflightConsumed) {'))
 
 def use_case3(avoid_same, current_in_pool, inflight_selected, current):
     # playReleaseFromStart のケース3条件そのまま
@@ -257,6 +261,45 @@ check('シナリオE変形: 消費されていない選択 → キャッシュ�
 check('シナリオE変形: 消費記録なし → キャッシュする',
       cache_decision(1001, 0) == 'CACHE')
 
+# --- 第3回指摘（第2回指摘3の残存）: 消費済みの抽選はデコード完了前も再利用しない ---
+check('先読みの選択がケース3で消費済みかを判定する（inflightConsumed）',
+      'inflightSelectedRes == releaseCase3ConsumedRes' in play and
+      'val inflightConsumed =' in play)
+check('ケース3の条件から消費済みの選択を外す',
+      '!inflightConsumed' in play and
+      play.index('val inflightConsumed =') <
+      play.index('currentAssetRes in DRAG_RELEASE_POOL'))
+check('ケース2の先読み待ちも消費済みの選択を対象から外す',
+      'if (releaseDecodeInFlight && !inflightConsumed) {' in play)
+
+def second_release_path(inflight_selected, consumed, current, current_in_pool,
+                        avoid_same=False):
+    # playReleaseFromStart の判定規則（第3回修正後）: 先読みの選択が
+    # ケース3で消費済みなら、その抽選はケース3にもケース2の先読み
+    # 待ちにも使わず、直接デコードで新しく抽選し直す。消費されて
+    # いなければ従来どおり（表示中と一致すればケース3、別素材なら
+    # ケース2の先読み待ち、先読みがなければケース3）。
+    inflight_consumed = (inflight_selected != 0 and
+                         inflight_selected == consumed)
+    if (not avoid_same and not inflight_consumed and current_in_pool and
+            (inflight_selected == 0 or inflight_selected == current)):
+        return 'CASE3'
+    if inflight_selected != 0 and not inflight_consumed:
+        return 'CASE2_WAIT'
+    return 'CASE2_FRESH_DRAW'
+
+# 先生の指定ケース: 先読みの完了を遅らせたまま2回続けて離す。1回目は
+# 先読み（表示中と一致）をケース3で消費し、デコード完了前に2回目を
+# 離すと、消費済みの抽選は再利用されず新規抽選になる。
+check('シナリオG: 消費済みの先読みが進行中に再び離す → ケース3も先読み待ちも使わず新規抽選',
+      second_release_path(1001, 1001, 1001, True) == 'CASE2_FRESH_DRAW')
+check('シナリオG変形: 消費されていない先読みが表示中と一致 → 従来どおりケース3',
+      second_release_path(1001, 0, 1001, True) == 'CASE3')
+check('シナリオG変形: 消費されていない先読みが別素材 → 従来どおりケース2の先読み待ち',
+      second_release_path(2002, 0, 1001, True) == 'CASE2_WAIT')
+check('シナリオG変形: 先読みなし → 従来どおりケース3',
+      second_release_path(0, 0, 1001, True) == 'CASE3')
+
 print('構造チェック全件 OK')
 PYEOF
 
@@ -277,6 +320,20 @@ PYEOF
   grep -q 'assets-manifest.sha256' build-manual.sh && echo "PASS: build-manual.sh が素材マニフェストを照合する"
   grep -q 'MANIFEST_FILES' build-manual.sh && echo "PASS: build-manual.sh がマニフェストのファイル一覧を組み立てる（第2回指摘5）"
   grep -q 'ACTUAL_FILES' build-manual.sh && echo "PASS: build-manual.sh が drawable-nodpi の実ファイル一覧と突き合わせる（第2回指摘5）"
+  grep -q 'SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)' build-manual.sh && echo "PASS: build-manual.sh が起点をスクリプト自身のディレクトリにする（第3回運用助言）"
+  grep -q '^ROOT=$SCRIPT_DIR$' build-manual.sh && echo "PASS: build-manual.sh の ROOT がスクリプト起点"
+  if grep -q '^ROOT=~/workspace/mascot-apk' build-manual.sh; then
+    echo "FAIL: build-manual.sh に固定パスの ROOT が残っている"; exit 1
+  fi
+  echo "PASS: build-manual.sh に固定パスの ROOT がない"
+  if grep -q '^TC=~/workspace/mascot-apk' build-manual.sh; then
+    echo "FAIL: build-manual.sh に固定パスの TC が残っている"; exit 1
+  fi
+  echo "PASS: build-manual.sh に固定パスの TC がない"
+  if grep -q '^PROJ=~/workspace/mascot-apk' build-manual.sh; then
+    echo "FAIL: build-manual.sh に固定パスの PROJ が残っている"; exit 1
+  fi
+  echo "PASS: build-manual.sh に固定パスの PROJ がない"
   grep -q 'dump badging' build-manual.sh && echo "PASS: build-manual.sh が badging 照合をする"
   [ "$(wc -l < assets-manifest.sha256)" -eq 62 ] && echo "PASS: マニフェストは62件"
   sha256sum -c --quiet assets-manifest.sha256 && echo "PASS: マニフェスト照合（実ファイル全件一致）"

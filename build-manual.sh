@@ -1,4 +1,13 @@
 #!/bin/bash
+# v3.9.34 レビュー第3回修正（Codex先生の完成品レビュー第3回・要修正への対応。versionCode 91 のまま）:
+# 残存指摘 [P2]（第2回指摘3の後半分）: ケース3で消費した先読みの抽選が、デコード完了前に再び離すと
+# 再利用されていた（ケース3の判定が消費記録を見ず、ケース2も消費済みの先読みを待てた）。消費済みの
+# 選択をケース3・ケース2の両方で再利用の対象から外し、次の再生では直接デコードで新しく抽選し直す。
+# あわせて運用助言への対応: ソース・マニフェスト・版設定・ツールチェーン・キーストアの起点を固定の
+# ~/workspace/mascot-apk から、このスクリプト自身のディレクトリ（SCRIPT_DIR＝リポジトリルート）へ
+# 変更した。別のチェックアウトから実行しても、そのチェックアウトの内容でビルド・照合される。
+# ビルドしたコミット SHA は qc_v3934_build.md の納品記録に明記する。検証は harness3934（構造チェック＋
+# シナリオG＋ビルド側チェック）と harness3928 の回帰で実施。詳細は qc_v3934_build.md の追記を参照。
 # v3.9.34 レビュー第1回修正（subtask 1515、Codex先生の完成品レビュー第1回・要修正への対応。versionCode 91 のまま）:
 # 指摘1 [P2] 対応待ち takeA の古い保留の消費を封じた。文面検知の開始（noteWaitingResponse）と失効
 # （waitingClearRunnable）でも refreshAnimState でモーションを再評価し、保留の消費時（onAnimFinished）
@@ -712,17 +721,21 @@
 #   ※ 鍵を失うと上書きインストールできなくなるので、debug.keystore は絶対に消さないこと。
 # - （v2当時）成果物は ~/workspace/your_files/myuchan_mascot_v2.apk（v1 ファイルは残す）
 set -e
-export JAVA_HOME=~/workspace/mascot-apk/toolchain/jdk-17.0.21+9
+# v3.9.34 レビュー第3回の運用助言への対応: 起点は固定パスではなく
+# このスクリプト自身のディレクトリ（リポジトリルート）にする。
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=$SCRIPT_DIR
+TC=$ROOT/toolchain
+export JAVA_HOME=$TC/jdk-17.0.21+9
 export PATH=$JAVA_HOME/bin:$PATH
-TC=~/workspace/mascot-apk/toolchain
 SDK=$TC/android-sdk
 BT=$SDK/build-tools/34.0.0
 ANDROID_JAR=$SDK/platforms/android-34/android.jar
-PROJ=~/workspace/mascot-apk/app
+PROJ=$ROOT/app
 OUT=$PROJ/manual-build
 SRC=$PROJ/app/src/main
-KEYSTORE=~/workspace/mascot-apk/debug.keystore
-ROOT=~/workspace/mascot-apk
+KEYSTORE=$ROOT/debug.keystore
+echo "ビルド起点（スクリプトのディレクトリ）: $ROOT"
 
 # バージョンの参照元は version.properties に一本化（subtask 1515、指摘5）。
 # build.gradle.kts も同じファイルを読む。読めなければビルドを止める。

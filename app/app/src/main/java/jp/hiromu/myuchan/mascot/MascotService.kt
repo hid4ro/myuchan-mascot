@@ -526,7 +526,10 @@ class MascotService : Service() {
      *  残すと、次のドラッグ開始がキャッシュありで抽選を省略し、同じ
      *  素材が続けて選ばれてしまう。消費した選択をここへ記録し、
      *  prefetchReleaseDrawable の完了時に一致する結果はキャッシュへ
-     *  入れない。0 は「消費なし」。 */
+     *  入れない。0 は「消費なし」。
+     *  v3.9.34 レビュー第3回修正（第2回指摘3の残存）: デコード完了前に
+     *  再び離した場合の再利用も、playReleaseFromStart がこの記録と
+     *  照合して防ぐ（ケース3・ケース2の両方で対象から外す）。 */
     private var releaseCase3ConsumedRes: Int = 0
     /** v3.5.2: 離し素材の先行デコード中か（多重起動防止）。 */
     private var releaseDecodeInFlight = false
@@ -9278,7 +9281,19 @@ class MascotService : Service() {
         // 下のケース2（先読み待ち）で選択済み素材のデコード結果を使う。
         val inflightSelectedRes =
             if (releaseDecodeInFlight) releasePrefetchRes else 0
-        if (!avoidSameInstanceRestart && currentAssetRes in DRAG_RELEASE_POOL &&
+        // v3.9.34 レビュー第3回修正（第2回指摘3の残存）: 先読みの選択が
+        // ケース3で消費済みの場合は、その抽選を再利用しない。デコード
+        // 完了前にもう一度掴んで離すと、従来はケース3の判定が消費の
+        // 記録を見ないため同じ抽選をもう一度使い、ケース2も消費済みの
+        // 先読みを待ってその選択を今回の再生に使えた。消費済みの選択は
+        // ケース3・ケース2の両方で再利用の対象から外し、下のケース2の
+        // 直接デコードで新しく抽選し直す（先読みのデコード結果は完了時
+        // に消費済みとして破棄されるため、再生へは回らない）。
+        val inflightConsumed =
+            inflightSelectedRes != 0 &&
+                inflightSelectedRes == releaseCase3ConsumedRes
+        if (!avoidSameInstanceRestart && !inflightConsumed &&
+            currentAssetRes in DRAG_RELEASE_POOL &&
             (inflightSelectedRes == 0 ||
                 inflightSelectedRes == currentAssetRes)
         ) {
@@ -9402,7 +9417,11 @@ class MascotService : Service() {
         // のみで、世代固有の解釈は持たない）か、別の再生の待ちへ
         // 世代照合つきで渡るため、この再生の画面を書き換える
         // ことはない。
-        if (releaseDecodeInFlight) {
+        // v3.9.34 レビュー第3回修正（第2回指摘3の残存）: 先読みの選択が
+        // ケース3で消費済みの場合は、そのデコードを待たない（結果は
+        // 消費済みとして破棄され、今回の再生には使わない）。下の直接
+        // デコードで新しく抽選し直す。
+        if (releaseDecodeInFlight && !inflightConsumed) {
             Log.d(
                 "ReleasePlay",
                 "case2 waits for in-flight prefetch gen=$releasePlayGeneration"
