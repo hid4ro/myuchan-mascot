@@ -1,4 +1,47 @@
 #!/bin/bash
+# v3.9.34 レビュー第4回修正（Codex先生の完成品レビュー第4回・納品物としては要修正への対応。versionCode 91 のまま）:
+# 指摘 [P3] 空白を含むチェックアウトパスではビルドが止まる: aapt2・kotlinc・d8・zipalign・apksigner の
+# 実行ファイルパスが未引用で、パスに空白があると単語分割されて exit 127 になっていた。全てのツール
+# 実行パスを引用符で囲み、JAVA_HOME・PATH の代入も引用した。あわせて harness3934 のビルド側チェックに
+# 「未引用の $BT／kotlinc 実行が残っていないこと」を追加した。検証は、空白を含むパスへ取得可能な
+# リモートツリーを展開しての実ビルド（下記の [P2] 対応と同一のビルド）で実施。
+# 指摘 [P2] 納品記録のビルド元を照合できない: 従来の記録 cb1c7806 はローカルコミットで、push-snapshot が
+# ツリーを新しいコミットとして作り直すため、その SHA 自体は GitHub に存在しなかった。今回は取得可能な
+# リモート先頭（ブランチ subtask-1461）のツリーを GitHub API で取得・展開し、ビルド入力の blob SHA を
+# ツリー一覧と照合してから再ビルドした。ビルド元コミットと新 APK の SHA-256 は qc_v3934_build.md の
+# 納品記録に明記する。詳細は qc_v3934_build.md の追記を参照。
+# v3.9.34 レビュー第3回修正（Codex先生の完成品レビュー第3回・要修正への対応。versionCode 91 のまま）:
+# 残存指摘 [P2]（第2回指摘3の後半分）: ケース3で消費した先読みの抽選が、デコード完了前に再び離すと
+# 再利用されていた（ケース3の判定が消費記録を見ず、ケース2も消費済みの先読みを待てた）。消費済みの
+# 選択をケース3・ケース2の両方で再利用の対象から外し、次の再生では直接デコードで新しく抽選し直す。
+# あわせて運用助言への対応: ソース・マニフェスト・版設定・ツールチェーン・キーストアの起点を固定の
+# ~/workspace/mascot-apk から、このスクリプト自身のディレクトリ（SCRIPT_DIR＝リポジトリルート）へ
+# 変更した。別のチェックアウトから実行しても、そのチェックアウトの内容でビルド・照合される。
+# ビルドしたコミット SHA は qc_v3934_build.md の納品記録に明記する。検証は harness3934（構造チェック＋
+# シナリオG＋ビルド側チェック）と harness3928 の回帰で実施。詳細は qc_v3934_build.md の追記を参照。
+# v3.9.34 レビュー第1回修正（subtask 1515、Codex先生の完成品レビュー第1回・要修正への対応。versionCode 91 のまま）:
+# 指摘1 [P2] 対応待ち takeA の古い保留の消費を封じた。文面検知の開始（noteWaitingResponse）と失効
+# （waitingClearRunnable）でも refreshAnimState でモーションを再評価し、保留の消費時（onAnimFinished）
+# は最新の再解決と一致する行き先だけを消費、非同期デコードの反映時（showAsset）も最新の解決プールに
+# 含まれない素材は反映せず破棄する。指摘2 [P2] すばやい再ドラッグ: 先読み進行中は今回の抽選
+# （releasePrefetchRes）が表示中の素材と一致する時だけケース3を使い、別素材ならケース2の先読み待ちで
+# 選択済み素材を使う。指摘3 [P2] リリース再生中は通常ローテーション用の先読み（prefetchNext）を抑止。
+# 指摘4 [P2] 納品再現性: drawable-nodpi の全素材（62件）の配置先パス＋SHA-256 を assets-manifest.sha256
+# としてコミットし、ビルド冒頭で照合して不一致なら失敗させる。素材一式は版固定バンドルとして
+# assets-bundle/v3.9.34/ へ push 済み（ブランチ subtask-1461）。指摘5 [P3] バージョン参照元の一本化:
+# version.properties を新設し、本スクリプトと build.gradle.kts の両方が読む。ビルド後に aapt2 dump
+# badging の値が設定と一致するか照合する。検証は harness3934（構造チェック＋シナリオ検証）と
+# harness3928 の回帰で実施。詳細は qc_v3934_build.md の追記を参照。
+# v3.9.34: versionCode 91。リリースプール4本化＋タイピング入替＋待機2本追加（subtask 1461）。
+# リリース：現行 anim_drag_release にタック滞空 take2（81フレーム・3,375ms）、⑤尻尾 take7 本人カット版
+# （64フレーム・2,667ms）、②バタバタ take6 usercut 版（42フレーム・1,750ms）を追加し、再生のたびに
+# 1本をランダムに選ぶ（releasePlayRes。先読み・ケース1/2/3・見張りの尺・描画矩形は選択に追随）。
+# タイピング：anim_browser_typing を引き直し take2（240フレーム・10,000ms）へ差し替え（旧版はヘッドホン
+# 写り込みで没。リソース名はそのまま）。待機：伸び take1（220フレーム・9,167ms）とちょいちょい take2
+# （230フレーム・9,583ms）を追加し16本体制（伸び take2 は控え）。対応待ちモーション takeA（subtask 1394）
+# とグロー脈打ち最小値 100（subtask 1441）は HEAD に既に入っている。subtask 1473（ブラウザ「対応が必要」
+# で赤グローにならない件）は未着手のため未対応、subtask 1437（吹き出しの尾の向き）は確認待ちで触らず。
+# 詳細は qc_v3934_build.md。納品前に Codex先生の完成品レビューと実機確認を通す手順のため、本ビルド時点では未納品。
 # v3.9.33: versionCode 90。グロー競合の修正（subtask 1363）。作業中（緑）と対応待ち（黄）が同時に立つと、v3.9.28 の2段構成では上段の対応待ち（黄）だけが光り続け、作業中（緑）が一度も出なかった。修正：GlowSchedule.kt に KIND_WAITING=5 を追加し回転順を [青，緑，紫，黄] へ（黄なしのサイクルは v3.9.28 と同一、紫の頻度2倍は維持、4色時は 青・紫・緑・紫・黄・紫）。MascotService.kt は上段を承認待ち（赤）だけにし、対応待ちの立ち条件を lowerGlowSet() へ移した。色・スロット・300msフェード・対応待ちの立ち／消え条件・ブラウザ完了（水色）の最下位扱い・承認待ち（赤）の固定優先は変更なし。Codex先生の完成品レビューを通し合格済み（対象コミット c228198、ローカル c132d78 と対象3ファイルの sha256 が完全一致することを確認済み）。詳細は qc_glow_contention_1363_20261124.md。
 # v3.9.32: versionCode 89。v3.9.31 で差し替えたリリースモーション（第8陣 var8「立ち上がりのみ」）を、本人の実機判定「絵柄変わりすぎ」で却下されたため、元の v3.9.16 版へ完全復元（subtask 1358）。復元内容は3点のみ：①res の anim_drag_release.webp を release_var8_work/backup_pre_var8/ の控え（67フレーム・2,791ms、sha256 0c464625…）へ戻す②MascotService.kt の animDurationMs を 4,026L→2,791L、VISUAL_BOUNDS の anim_drag_release を [0.0821, 0.0000, 0.8577, 1.0000]→[0.1244, 0.0013, 0.9205, 1.0000] へ戻し、関連コメント（animDurationMs 頭・RELEASE_STALE_END_WINDOW_MS・DRAG_RELEASE_RES・VISUAL_BOUNDS 直上）も v3.9.31 以前の状態へ戻す③バージョン引き上げ。正規素材 animation_assets/mascot_drag_release_transparent.webp（種素材マスター）は無変更。今回は v3.9.16〜v3.9.30 でレビュー合格済みの状態への完全復元のため、Codex先生の完成品レビューは行わない（週間利用枠の残り約2%も理由）。詳細は qc_v3932.md。
 # v3.9.31 修正1（subtask 1352、Codex先生の完成品レビュー指摘2件の修正）：①animDurationMs の anim_drag_release を 2,791L→4,026L（見張りの余裕を設計どおり1,500msへ復旧）②VISUAL_BOUNDS の anim_drag_release を [0.1244, 0.0013, 0.9205, 1.0000]→[0.0821, 0.0000, 0.8577, 1.0000]（新素材の全97フレームを alpha>10 で実測し先生の値と一致確認）。あわせて RELEASE_STALE_END_WINDOW_MS と DRAG_RELEASE_RES のコメントの実尺表記を 4,026ms へ更新。バージョンは v3.9.31・versionCode 88 のまま。詳細は qc_v3931_fix1.md。
@@ -689,16 +732,64 @@
 #   ※ 鍵を失うと上書きインストールできなくなるので、debug.keystore は絶対に消さないこと。
 # - （v2当時）成果物は ~/workspace/your_files/myuchan_mascot_v2.apk（v1 ファイルは残す）
 set -e
-export JAVA_HOME=~/workspace/mascot-apk/toolchain/jdk-17.0.21+9
-export PATH=$JAVA_HOME/bin:$PATH
-TC=~/workspace/mascot-apk/toolchain
+# v3.9.34 レビュー第3回の運用助言への対応: 起点は固定パスではなく
+# このスクリプト自身のディレクトリ（リポジトリルート）にする。
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=$SCRIPT_DIR
+TC=$ROOT/toolchain
+export JAVA_HOME="$TC/jdk-17.0.21+9"
+export PATH="$JAVA_HOME/bin:$PATH"
 SDK=$TC/android-sdk
 BT=$SDK/build-tools/34.0.0
 ANDROID_JAR=$SDK/platforms/android-34/android.jar
-PROJ=~/workspace/mascot-apk/app
+PROJ=$ROOT/app
 OUT=$PROJ/manual-build
 SRC=$PROJ/app/src/main
-KEYSTORE=~/workspace/mascot-apk/debug.keystore
+KEYSTORE=$ROOT/debug.keystore
+echo "ビルド起点（スクリプトのディレクトリ）: $ROOT"
+
+# バージョンの参照元は version.properties に一本化（subtask 1515、指摘5）。
+# build.gradle.kts も同じファイルを読む。読めなければビルドを止める。
+VERSION_PROPS=$ROOT/version.properties
+VERSION_CODE=$(grep -E '^versionCode=' "$VERSION_PROPS" | cut -d= -f2)
+VERSION_NAME=$(grep -E '^versionName=' "$VERSION_PROPS" | cut -d= -f2)
+if [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ]; then
+  echo "ERROR: $VERSION_PROPS から versionCode / versionName を読めませんでした。" >&2
+  exit 1
+fi
+VERSION_TAG=v$(echo "$VERSION_NAME" | tr -d '.')
+OUT_APK_NAME=myuchan_mascot_${VERSION_TAG}.apk
+echo "ビルド対象バージョン: versionCode=$VERSION_CODE versionName=$VERSION_NAME ($OUT_APK_NAME)"
+
+# 素材マニフェスト照合（subtask 1515、指摘4）: drawable-nodpi の全素材が
+# マニフェスト（配置先パス＋SHA-256 の一覧、リポジトリにコミット済み）と
+# 一致しなければビルドを止める。素材の実体は Git 管理外のため、この照合が
+# 「どの素材でビルドしたか」の再現性の担保になる。素材一式は版固定バンドル
+# として assets-bundle/v3.9.34/（ブランチ subtask-1461）にも置いてある。
+MANIFEST=$ROOT/assets-manifest.sha256
+if [ ! -f "$MANIFEST" ]; then
+  echo "ERROR: 素材マニフェスト $MANIFEST がありません。" >&2
+  exit 1
+fi
+if ! (cd "$ROOT" && sha256sum -c --quiet "$MANIFEST"); then
+  echo "ERROR: 素材がマニフェスト（assets-manifest.sha256）と一致しません。不一致の内訳:" >&2
+  (cd "$ROOT" && sha256sum -c "$MANIFEST") 2>&1 | grep -v ': OK$' >&2 || true
+  exit 1
+fi
+echo "素材マニフェスト照合 OK（$(grep -c . "$MANIFEST") 件）"
+# ファイル一覧の照合（レビュー第2回指摘5）: ハッシュ照合だけでは、
+# マニフェストに無い余分なファイルが drawable-nodpi に残っていても
+# 検出できない（AAPT2 は res 全体を読むため、作業環境に残った素材が
+# APK へ入り得る）。実ファイルの一覧がマニフェストの一覧と完全一致
+# することも確認する。
+MANIFEST_FILES=$(awk '{print $2}' "$MANIFEST" | LC_ALL=C sort)
+ACTUAL_FILES=$(cd "$ROOT" && find app/app/src/main/res/drawable-nodpi -type f | LC_ALL=C sort)
+if [ "$MANIFEST_FILES" != "$ACTUAL_FILES" ]; then
+  echo "ERROR: drawable-nodpi のファイル一覧がマニフェストと一致しません。差分（< マニフェスト / > 実ファイル）:" >&2
+  diff <(printf '%s\n' "$MANIFEST_FILES") <(printf '%s\n' "$ACTUAL_FILES") >&2 || true
+  exit 1
+fi
+echo "素材ファイル一覧照合 OK（マニフェストと完全一致）"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/rclasses"
@@ -708,14 +799,14 @@ mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/rclasses"
 # オーバーレイ扱いだと values の文字列リソースが「既存リソースの上書きでない」と
 # 弾かれるため（v2.4 で strings.xml を追加したことで顕在化）。ベースのリソースは
 # この res だけなので、通常入力で等価にリンクできる。
-$BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
-$BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
+"$BT/aapt2" compile --dir "$SRC/res" -o "$OUT/res.zip"
+"$BT/aapt2" link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 90 --version-name 3.9.33
+  --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
-$TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
+"$TC/kotlinc/bin/kotlinc" "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
   "$OUT/gen/jp/hiromu/myuchan/mascot/R.java" \
   -cp "$ANDROID_JAR" -include-runtime -d "$OUT/app-classes.jar"
 
@@ -727,22 +818,37 @@ javac -encoding UTF-8 -cp "$ANDROID_JAR" -d "$OUT/rclasses" "$OUT/gen/jp/hiromu/
 (cd "$OUT/rclasses" && jar uf "$OUT/app-classes.jar" .)
 
 # 4. dex化
-$BT/d8 --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "$OUT/app-classes.jar"
+"$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "$OUT/app-classes.jar"
 
 # 5. APKへdexを組み込み、整列、デバッグ署名（恒久鍵を使用）
 cp "$OUT/app-unsigned.apk" "$OUT/app-with-dex.apk"
 (cd "$OUT/dex" && jar uf "$OUT/app-with-dex.apk" classes.dex)
-$BT/zipalign -f 4 "$OUT/app-with-dex.apk" "$OUT/app-aligned.apk"
+"$BT/zipalign" -f 4 "$OUT/app-with-dex.apk" "$OUT/app-aligned.apk"
 if [ ! -f "$KEYSTORE" ]; then
   echo "ERROR: 恒久キーストア $KEYSTORE がありません。" >&2
   echo "v1と署名が変わり上書きインストールできなくなるため、ビルドを中止します。" >&2
   echo "manual-build/debug.keystore が残っていれば、それを上記パスへコピーしてください。" >&2
   exit 1
 fi
-$BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v3933.apk" "$OUT/app-aligned.apk"
+"$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
+  --key-pass pass:android --out "$OUT/$OUT_APK_NAME" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v3933.apk"
-cp "$OUT/myuchan_mascot_v3933.apk" ~/workspace/your_files/myuchan_mascot_v3933.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v3933.apk
-echo "BUILD OK (v3.9.33)"
+"$BT/apksigner" verify "$OUT/$OUT_APK_NAME"
+
+# バージョン照合（subtask 1515、指摘5）: 成果物の badging が
+# version.properties の設定と一致しなければ、納品物として扱わない。
+BADGING=$("$BT/aapt2" dump badging "$OUT/$OUT_APK_NAME" | head -1)
+echo "badging: $BADGING"
+if ! echo "$BADGING" | grep -q "versionCode='$VERSION_CODE'"; then
+  echo "ERROR: 成果物の versionCode が設定（$VERSION_CODE）と一致しません。" >&2
+  exit 1
+fi
+if ! echo "$BADGING" | grep -q "versionName='$VERSION_NAME'"; then
+  echo "ERROR: 成果物の versionName が設定（$VERSION_NAME）と一致しません。" >&2
+  exit 1
+fi
+echo "バージョン照合 OK（versionCode=$VERSION_CODE / versionName=$VERSION_NAME）"
+
+cp "$OUT/$OUT_APK_NAME" ~/workspace/your_files/$OUT_APK_NAME
+ls -la ~/workspace/your_files/$OUT_APK_NAME
+echo "BUILD OK (v$VERSION_NAME)"
