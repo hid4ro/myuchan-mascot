@@ -753,6 +753,19 @@ if ! (cd "$ROOT" && sha256sum -c --quiet "$MANIFEST"); then
   exit 1
 fi
 echo "素材マニフェスト照合 OK（$(grep -c . "$MANIFEST") 件）"
+# ファイル一覧の照合（レビュー第2回指摘5）: ハッシュ照合だけでは、
+# マニフェストに無い余分なファイルが drawable-nodpi に残っていても
+# 検出できない（AAPT2 は res 全体を読むため、作業環境に残った素材が
+# APK へ入り得る）。実ファイルの一覧がマニフェストの一覧と完全一致
+# することも確認する。
+MANIFEST_FILES=$(awk '{print $2}' "$MANIFEST" | LC_ALL=C sort)
+ACTUAL_FILES=$(cd "$ROOT" && find app/app/src/main/res/drawable-nodpi -type f | LC_ALL=C sort)
+if [ "$MANIFEST_FILES" != "$ACTUAL_FILES" ]; then
+  echo "ERROR: drawable-nodpi のファイル一覧がマニフェストと一致しません。差分（< マニフェスト / > 実ファイル）:" >&2
+  diff <(printf '%s\n' "$MANIFEST_FILES") <(printf '%s\n' "$ACTUAL_FILES") >&2 || true
+  exit 1
+fi
+echo "素材ファイル一覧照合 OK（マニフェストと完全一致）"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/rclasses"

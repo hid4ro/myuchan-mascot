@@ -1,5 +1,5 @@
 #!/bin/bash
-# v3.9.34 レビュー第1回修正（subtask 1515）の検証ハーネス。
+# v3.9.34 レビュー第1回修正（subtask 1515）と第2回修正の検証ハーネス。
 # 対象は Android ランタイム（View／AnimatedImageDrawable／Handler）に
 # 依存する MascotService 内のロジックのため、harness3929 と同じく
 # 切り出し単体テストではなく構造チェック（grep＋順序の Python 照合）で
@@ -139,14 +139,123 @@ check('シナリオB変形: 到着経由（avoidSameInstanceRestart）ではケ�
       use_case3(True, True, 1001, 1001) is False)
 
 # --- 指摘3: リリース再生中は通常ローテーション用の先読みを抑止すること ---
+# 第2回指摘4で処方が変わり、抑止条件は dragPhase ではなくプールキーで
+# 判定する（掴み直しで DRAGGING になってもプールがリリースの間は抑止）。
 prefetch = extract(
     'private fun prefetchNext()',
     'private fun requestDecode(',
 )
-check('prefetchNext がリリース再生中は先読みしない',
-      'if (dragPhase == DragPhase.RELEASE) return' in prefetch and
-      prefetch.index('if (dragPhase == DragPhase.RELEASE) return') <
+check('prefetchNext がリリースプール表示中は先読みしない（条件はプールキー）',
+      'if (animPoolKey == POOL_KEY_DRAG_RELEASE) return' in prefetch and
+      prefetch.index('if (animPoolKey == POOL_KEY_DRAG_RELEASE) return') <
       prefetch.index('val candidates = pool.filter'))
+check('prefetchNext に旧条件（dragPhase == RELEASE）が残っていない',
+      'if (dragPhase == DragPhase.RELEASE) return' not in prefetch)
+
+def prefetch_suppressed(drag_phase, pool_key):
+    # prefetchNext の抑止規則（第2回指摘4）: プールがリリースの間は
+    # dragPhase によらず抑止し、それ以外では抑止しない
+    return pool_key == 'DRAG_RELEASE'
+
+check('シナリオF: リリース再生中（RELEASE／リリースプール） → 抑止',
+      prefetch_suppressed('RELEASE', 'DRAG_RELEASE') is True)
+check('シナリオF変形: 掴み直し中（DRAGGING）でもプールがリリースなら抑止',
+      prefetch_suppressed('DRAGGING', 'DRAG_RELEASE') is True)
+check('シナリオF変形: 通常プールでは抑止しない',
+      prefetch_suppressed('NONE', 'IDLE') is False)
+check('シナリオF変形: ドラッグ中でも通常プールなら抑止しない',
+      prefetch_suppressed('DRAGGING', 'IDLE') is False)
+
+# --- 第2回指摘1: 破棄経路で終了済みリリースを再始動しないこと ---
+# show は上で抽出済み（showAsset 全体）。
+check('破棄経路が終了済みリリース（completedReleaseDrawable）を識別する',
+      'current === completedReleaseDrawable' in show)
+check('破棄経路が打ち切り素材（abortedReleaseDrawables）も識別する',
+      'abortedReleaseDrawables.contains(current)' in show)
+check('終了済み／打ち切りリリースの場合は再始動せず最新プールへ切り替える',
+      'switchAnimPool(latestKey, latestPool)' in show and
+      show.index('current === completedReleaseDrawable') <
+      show.index('switchAnimPool(latestKey, latestPool)') <
+      show.index('armAnimWatchdog(current, currentAssetRes)'))
+
+def discard_action(current_is_completed, current_is_aborted):
+    # showAsset 破棄経路の判定規則: 画面に残る素材が終了済み／打ち切り
+    # のリリースなら再始動せず最新プールへの切替を進め、それ以外は
+    # 表示中素材を再生し直して終了処理（保留消費）を回す
+    if current_is_completed or current_is_aborted:
+        return 'SWITCH_TO_LATEST'
+    return 'RESTART_CURRENT'
+
+check('シナリオC: takeA破棄＋画面は終了済みリリース → 最新プールへ切替（停止しない）',
+      discard_action(True, False) == 'SWITCH_TO_LATEST')
+check('シナリオC変形: 打ち切りリリースが画面に残る場合も切替を進める',
+      discard_action(False, True) == 'SWITCH_TO_LATEST')
+check('シナリオC変形: 通常素材が表示中 → 従来どおり再生し直す',
+      discard_action(False, False) == 'RESTART_CURRENT')
+
+# --- 第2回指摘2: 遅延クロスフェードは適用時点でも最新プールを照合 ---
+arrival = extract(
+    'private fun finishSlideToCorner()',
+    'private fun reevaluatePendingArrivalReleaseOnUrgentCleared()',
+)
+check('遅延クロスフェードの適用で専用リリースを識別する',
+      'dc.resId !in DRAG_RELEASE_POOL' in arrival)
+check('専用リリースは従来どおり世代判定のみ（dc.gen の照合が残る）',
+      'if (dc.gen != animGen)' in arrival)
+check('状態モーションは適用時点でも最新プールを照合する',
+      'val (latestKey, latestPool) = resolveAnimPool()' in arrival and
+      'dc.resId !in latestPool' in arrival)
+check('最新プールに無い状態モーションは破棄して切替を進める',
+      'switchAnimPool(latestKey, latestPool)' in arrival and
+      arrival.index('dc.resId !in latestPool') <
+      arrival.index('switchAnimPool(latestKey, latestPool)'))
+
+def deferred_apply(is_dedicated_release, gen_ok, res_in_latest_pool):
+    # finishSlideToCorner の適用規則: 世代不一致は破棄。専用リリースは
+    # 世代判定のみで適用する。状態モーションは最新プールに含まれない
+    # ものを破棄し、最新プールへの切替を進める
+    if not gen_ok:
+        return 'DISCARD'
+    if is_dedicated_release:
+        return 'APPLY'
+    return 'APPLY' if res_in_latest_pool else 'DISCARD_AND_SWITCH'
+
+check('シナリオD: 状態モーション（takeA）＋世代一致＋対応待ち終了後 → 破棄して切替',
+      deferred_apply(False, True, False) == 'DISCARD_AND_SWITCH')
+check('シナリオD変形: 状態モーション＋最新プールに在る → 適用',
+      deferred_apply(False, True, True) == 'APPLY')
+check('シナリオD変形: 専用リリース＋世代一致 → 最新プール照合なしで適用',
+      deferred_apply(True, True, False) == 'APPLY')
+check('シナリオD変形: 世代不一致 → 破棄',
+      deferred_apply(False, False, True) == 'DISCARD')
+
+# --- 第2回指摘3: ケース3で消費した抽選をキャッシュへ持ち越さない ---
+check('ケース3で消費した選択の記録フィールドがある',
+      'private var releaseCase3ConsumedRes' in src)
+# play は上で抽出済み（playReleaseFromStart 全体）。
+check('ケース3が先読みの選択を消費として記録する',
+      'releaseCase3ConsumedRes = inflightSelectedRes' in play)
+prefrel = extract(
+    'private fun prefetchReleaseDrawable()',
+    'private fun onDragFinished(',
+)
+check('先読み完了時に消費済みの選択はキャッシュへ残さない',
+      'res == releaseCase3ConsumedRes' in prefrel and
+      'releaseCase3ConsumedRes = 0' in prefrel)
+
+def cache_decision(decode_res, consumed_res):
+    # 先読み完了時の規則: ケース3で消費済みの選択と一致するデコード
+    # 結果はキャッシュへ残さない（次のドラッグでは抽選し直す）
+    if consumed_res != 0 and decode_res == consumed_res:
+        return 'DROP'
+    return 'CACHE'
+
+check('シナリオE: ケース3消費済みの選択のデコード結果 → キャッシュに残さない',
+      cache_decision(1001, 1001) == 'DROP')
+check('シナリオE変形: 消費されていない選択 → キャッシュする',
+      cache_decision(2002, 1001) == 'CACHE')
+check('シナリオE変形: 消費記録なし → キャッシュする',
+      cache_decision(1001, 0) == 'CACHE')
 
 print('構造チェック全件 OK')
 PYEOF
@@ -166,6 +275,8 @@ PYEOF
   fi
   echo "PASS: build-manual.sh に versionCode の直書きがない"
   grep -q 'assets-manifest.sha256' build-manual.sh && echo "PASS: build-manual.sh が素材マニフェストを照合する"
+  grep -q 'MANIFEST_FILES' build-manual.sh && echo "PASS: build-manual.sh がマニフェストのファイル一覧を組み立てる（第2回指摘5）"
+  grep -q 'ACTUAL_FILES' build-manual.sh && echo "PASS: build-manual.sh が drawable-nodpi の実ファイル一覧と突き合わせる（第2回指摘5）"
   grep -q 'dump badging' build-manual.sh && echo "PASS: build-manual.sh が badging 照合をする"
   [ "$(wc -l < assets-manifest.sha256)" -eq 62 ] && echo "PASS: マニフェストは62件"
   sha256sum -c --quiet assets-manifest.sha256 && echo "PASS: マニフェスト照合（実ファイル全件一致）"

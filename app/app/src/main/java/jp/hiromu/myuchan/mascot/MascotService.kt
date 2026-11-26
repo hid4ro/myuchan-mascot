@@ -519,6 +519,15 @@ class MascotService : Service() {
      *  到着側の待ち（releasePrefetchWaiters）が再生に使う素材をここから
      *  決める。次の先読みで上書きされる。 */
     private var releasePrefetchRes: Int = 0
+    /** v3.9.34 レビュー第2回修正（指摘3）: ケース3で消費した先読みの
+     *  選択（リソースID）。先読みが表示中と同じ素材を選び、ケース3が
+     *  その抽選を使って表示中インスタンスを再始動した場合、その抽選は
+     *  再生に使われている。先読みのデコード結果をそのままキャッシュへ
+     *  残すと、次のドラッグ開始がキャッシュありで抽選を省略し、同じ
+     *  素材が続けて選ばれてしまう。消費した選択をここへ記録し、
+     *  prefetchReleaseDrawable の完了時に一致する結果はキャッシュへ
+     *  入れない。0 は「消費なし」。 */
+    private var releaseCase3ConsumedRes: Int = 0
     /** v3.5.2: 離し素材の先行デコード中か（多重起動防止）。 */
     private var releaseDecodeInFlight = false
     /** v3.5.5: 離しモーション再生の世代番号（playReleaseFromStart のたびに進める）。
@@ -6515,7 +6524,25 @@ class MascotService : Service() {
                         " at=${SystemClock.uptimeMillis()}"
                 )
                 val current = layerViews[currentLayerIdx]?.drawable
-                if (current is AnimatedImageDrawable) {
+                // v3.9.34 レビュー第2回修正（指摘1）: 画面に残る素材が
+                // 終了済み／打ち切りのリリース素材の場合は、再生し直し
+                // てはいけない。その素材の終了通知と見張りタイマーは
+                // onAnimFinished の冒頭ガードでどちらも棄却されるため、
+                // 再始動しても通常待機への切替が進まずモーションが
+                // 止まる（例: リリース終了直後、takeA のデコード完了
+                // 前に対応待ちが解けたケース）。この経路では再始動せず、
+                // 最新の状態プールへの切替を進める。
+                if (current === completedReleaseDrawable ||
+                    (current != null && abortedReleaseDrawables.contains(current))
+                ) {
+                    Log.d(
+                        "AnimState",
+                        "discard path: completed release on layer;" +
+                            " switch to latest pool=$latestKey" +
+                            " at=${SystemClock.uptimeMillis()}"
+                    )
+                    switchAnimPool(latestKey, latestPool)
+                } else if (current is AnimatedImageDrawable) {
                     finishedDrawable = null
                     abortedReleaseDrawables.remove(current)
                     current.start()
@@ -6541,7 +6568,13 @@ class MascotService : Service() {
         // に破棄されるため、次に必要な素材のデコードを遅らせる
         // 経路になっていた。復帰後のプール切替は dragPhase が下りて
         // から走るため、そちらの先読みは従来どおり行われる。
-        if (dragPhase == DragPhase.RELEASE) return
+        // v3.9.34 レビュー第2回修正（指摘4）: 抑止条件を dragPhase から
+        // プールキーへ変える。掴み直しで DRAGGING へ変わってもプールは
+        // リリースのままのため、旧条件ではフェード完了時に不要な先読み
+        // が再びキューへ入っていた。プールがリリースである間は
+        // dragPhase によらず抑止する。復帰時は completeReleaseToStatePool
+        // がプールを切り替えてから表示するため、その先読みは従来どおり。
+        if (animPoolKey == POOL_KEY_DRAG_RELEASE) return
         val pool = animPool
         if (pool.size <= 1 || pendingDrawable != null) return
         val candidates = pool.filter { it != currentAssetRes }
@@ -8184,11 +8217,29 @@ class MascotService : Service() {
         releaseDecodeInFlight = true
         requestDecode(res, { drawable ->
             releaseDecodeInFlight = false
+            // v3.9.34 レビュー第2回修正（指摘3）: このデコードがケース3
+            // で消費済みの選択と一致する場合は、結果をキャッシュへ残さ
+            // ない（抽選は再生に使われているため、次のドラッグでは
+            // 抽選し直す）。記録はこのデコードの完了で役目を終えるため、
+            // 成否によらずここで下ろす。待ち側（ケース2）へ渡す経路は
+            // そのまま再生に使うため対象外とし、記録だけ下ろす。
+            val consumedByCase3 = res == releaseCase3ConsumedRes
+            releaseCase3ConsumedRes = 0
             // v3.9.27 レビュー修正（subtask 1264、継続P2）: 到着側が
             // このデコードを待っている場合は、結果をそちらへ渡す
             // （キャッシュには入れない。到着側が再生に使うため）。
             if (releasePrefetchWaiters.isNotEmpty()) {
                 drainReleasePrefetchWaiters(drawable)
+                return@requestDecode
+            }
+            if (consumedByCase3) {
+                (drawable as? AnimatedImageDrawable)?.stop()
+                Log.d(
+                    "ReleasePlay",
+                    "prefetch result dropped: selection consumed by case3" +
+                        " res=$res" +
+                        " at=${SystemClock.uptimeMillis()}"
+                )
                 return@requestDecode
             }
             // v3.9.20 (subtask 942): 静止画フォールバックはキャッシュ
@@ -8212,6 +8263,9 @@ class MascotService : Service() {
             // releaseDecodeInFlight が立ったままになり、以後の先読みが
             // 止まってしまうため、失敗通知で必ず戻す
             releaseDecodeInFlight = false
+            // v3.9.34 レビュー第2回修正（指摘3）: 消費記録はこのデコード
+            // の成否によらず下ろす（成功側と同じ）
+            releaseCase3ConsumedRes = 0
             // v3.9.27 レビュー修正（subtask 1264）: 待っている到着側
             // へも失敗（null）を伝える
             drainReleasePrefetchWaiters(null)
@@ -8551,6 +8605,37 @@ class MascotService : Service() {
                     "skip deferred crossfade: stale gen ${dc.gen} != $animGen" +
                         " res=${dc.resId}"
                 )
+            } else if (dc.resId !in DRAG_RELEASE_POOL) {
+                // v3.9.34 レビュー第2回修正（指摘2）: 状態モーションは
+                // 実際に表示する時点でも最新のプールを照合する。スライド
+                // 中は状態の行き先が保留の更新だけで済むため世代が進まず、
+                // 世代照合だけでは古い行き先の素材（例: 対応待ち中に
+                // デコードが完了した takeA）が、対応待ち終了後の到着で
+                // そのまま表示されていた。最新プールに含まれない素材は
+                // 破棄し、切替を最新プールへ進める。専用リリースは従来
+                // どおり世代判定のみで上の分岐へ回す（この else if には
+                // 入らない）。
+                val (latestKey, latestPool) = resolveAnimPool()
+                if (dc.resId !in latestPool) {
+                    (dc.drawable as? AnimatedImageDrawable)?.stop()
+                    Log.d(
+                        "ArrivalRelease",
+                        "skip deferred crossfade: not in latest pool" +
+                            " res=${dc.resId} latest=$latestKey" +
+                            " current=$animPoolKey"
+                    )
+                    // リリース再生中に状態切替は走らないため通常は
+                    // dragPhase は NONE。万一 RELEASE の間は切替を
+                    // 進めず、破棄だけに留める（復帰処理が終了時点の
+                    // 状態で再解決する）。
+                    if (dragPhase != DragPhase.RELEASE &&
+                        latestKey != animPoolKey
+                    ) {
+                        switchAnimPool(latestKey, latestPool)
+                    }
+                } else {
+                    crossfadeToDrawable(dc.drawable, dc.resId, dc.animate, dc.fadeMs)
+                }
             } else {
                 crossfadeToDrawable(dc.drawable, dc.resId, dc.animate, dc.fadeMs)
             }
@@ -9198,6 +9283,14 @@ class MascotService : Service() {
                 inflightSelectedRes == currentAssetRes)
         ) {
             // ケース3: 表示中インスタンスの明示リスタート
+            // v3.9.34 レビュー第2回修正（指摘3）: 先読みの抽選が表示中と
+            // 一致してケース3に入った場合、その抽選はこの再生で消費
+            // されたものとして記録する。先読みのデコード結果が後から
+            // 完了しても、キャッシュへ残して次のリリースへ持ち越さない
+            // （prefetchReleaseDrawable の完了側で照合する）。
+            if (inflightSelectedRes != 0) {
+                releaseCase3ConsumedRes = inflightSelectedRes
+            }
             val drawable = layerViews[currentLayerIdx]?.drawable
             if (drawable != null) {
                 // subtask 931: ここは同一インスタンスの先頭からの再生し直し。
