@@ -1,4 +1,17 @@
 #!/bin/bash
+# v3.9.34 レビュー第1回修正（subtask 1515、Codex先生の完成品レビュー第1回・要修正への対応。versionCode 91 のまま）:
+# 指摘1 [P2] 対応待ち takeA の古い保留の消費を封じた。文面検知の開始（noteWaitingResponse）と失効
+# （waitingClearRunnable）でも refreshAnimState でモーションを再評価し、保留の消費時（onAnimFinished）
+# は最新の再解決と一致する行き先だけを消費、非同期デコードの反映時（showAsset）も最新の解決プールに
+# 含まれない素材は反映せず破棄する。指摘2 [P2] すばやい再ドラッグ: 先読み進行中は今回の抽選
+# （releasePrefetchRes）が表示中の素材と一致する時だけケース3を使い、別素材ならケース2の先読み待ちで
+# 選択済み素材を使う。指摘3 [P2] リリース再生中は通常ローテーション用の先読み（prefetchNext）を抑止。
+# 指摘4 [P2] 納品再現性: drawable-nodpi の全素材（62件）の配置先パス＋SHA-256 を assets-manifest.sha256
+# としてコミットし、ビルド冒頭で照合して不一致なら失敗させる。素材一式は版固定バンドルとして
+# assets-bundle/v3.9.34/ へ push 済み（ブランチ subtask-1461）。指摘5 [P3] バージョン参照元の一本化:
+# version.properties を新設し、本スクリプトと build.gradle.kts の両方が読む。ビルド後に aapt2 dump
+# badging の値が設定と一致するか照合する。検証は harness3934（構造チェック＋シナリオ検証）と
+# harness3928 の回帰で実施。詳細は qc_v3934_build.md の追記を参照。
 # v3.9.34: versionCode 91。リリースプール4本化＋タイピング入替＋待機2本追加（subtask 1461）。
 # リリース：現行 anim_drag_release にタック滞空 take2（81フレーム・3,375ms）、⑤尻尾 take7 本人カット版
 # （64フレーム・2,667ms）、②バタバタ take6 usercut 版（42フレーム・1,750ms）を追加し、再生のたびに
@@ -709,6 +722,37 @@ PROJ=~/workspace/mascot-apk/app
 OUT=$PROJ/manual-build
 SRC=$PROJ/app/src/main
 KEYSTORE=~/workspace/mascot-apk/debug.keystore
+ROOT=~/workspace/mascot-apk
+
+# バージョンの参照元は version.properties に一本化（subtask 1515、指摘5）。
+# build.gradle.kts も同じファイルを読む。読めなければビルドを止める。
+VERSION_PROPS=$ROOT/version.properties
+VERSION_CODE=$(grep -E '^versionCode=' "$VERSION_PROPS" | cut -d= -f2)
+VERSION_NAME=$(grep -E '^versionName=' "$VERSION_PROPS" | cut -d= -f2)
+if [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ]; then
+  echo "ERROR: $VERSION_PROPS から versionCode / versionName を読めませんでした。" >&2
+  exit 1
+fi
+VERSION_TAG=v$(echo "$VERSION_NAME" | tr -d '.')
+OUT_APK_NAME=myuchan_mascot_${VERSION_TAG}.apk
+echo "ビルド対象バージョン: versionCode=$VERSION_CODE versionName=$VERSION_NAME ($OUT_APK_NAME)"
+
+# 素材マニフェスト照合（subtask 1515、指摘4）: drawable-nodpi の全素材が
+# マニフェスト（配置先パス＋SHA-256 の一覧、リポジトリにコミット済み）と
+# 一致しなければビルドを止める。素材の実体は Git 管理外のため、この照合が
+# 「どの素材でビルドしたか」の再現性の担保になる。素材一式は版固定バンドル
+# として assets-bundle/v3.9.34/（ブランチ subtask-1461）にも置いてある。
+MANIFEST=$ROOT/assets-manifest.sha256
+if [ ! -f "$MANIFEST" ]; then
+  echo "ERROR: 素材マニフェスト $MANIFEST がありません。" >&2
+  exit 1
+fi
+if ! (cd "$ROOT" && sha256sum -c --quiet "$MANIFEST"); then
+  echo "ERROR: 素材がマニフェスト（assets-manifest.sha256）と一致しません。不一致の内訳:" >&2
+  (cd "$ROOT" && sha256sum -c "$MANIFEST") 2>&1 | grep -v ': OK$' >&2 || true
+  exit 1
+fi
+echo "素材マニフェスト照合 OK（$(grep -c . "$MANIFEST") 件）"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/rclasses"
@@ -722,7 +766,7 @@ $BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
 $BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 91 --version-name 3.9.34
+  --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
 $TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
@@ -750,9 +794,24 @@ if [ ! -f "$KEYSTORE" ]; then
   exit 1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/myuchan_mascot_v3934.apk" "$OUT/app-aligned.apk"
+  --key-pass pass:android --out "$OUT/$OUT_APK_NAME" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/myuchan_mascot_v3934.apk"
-cp "$OUT/myuchan_mascot_v3934.apk" ~/workspace/your_files/myuchan_mascot_v3934.apk
-ls -la ~/workspace/your_files/myuchan_mascot_v3934.apk
-echo "BUILD OK (v3.9.34)"
+$BT/apksigner verify "$OUT/$OUT_APK_NAME"
+
+# バージョン照合（subtask 1515、指摘5）: 成果物の badging が
+# version.properties の設定と一致しなければ、納品物として扱わない。
+BADGING=$($BT/aapt2 dump badging "$OUT/$OUT_APK_NAME" | head -1)
+echo "badging: $BADGING"
+if ! echo "$BADGING" | grep -q "versionCode='$VERSION_CODE'"; then
+  echo "ERROR: 成果物の versionCode が設定（$VERSION_CODE）と一致しません。" >&2
+  exit 1
+fi
+if ! echo "$BADGING" | grep -q "versionName='$VERSION_NAME'"; then
+  echo "ERROR: 成果物の versionName が設定（$VERSION_NAME）と一致しません。" >&2
+  exit 1
+fi
+echo "バージョン照合 OK（versionCode=$VERSION_CODE / versionName=$VERSION_NAME）"
+
+cp "$OUT/$OUT_APK_NAME" ~/workspace/your_files/$OUT_APK_NAME
+ls -la ~/workspace/your_files/$OUT_APK_NAME
+echo "BUILD OK (v$VERSION_NAME)"

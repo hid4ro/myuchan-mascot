@@ -60,3 +60,57 @@
 - コンパイル警告は従来からの deprecation 警告（Notification.Builder.addAction）と未使用引数
   （title）のみで、新規エラーなし。
 - ローカルコミット：subtask-1461 ブランチへ（push なし）。Codexレビュー・納品はこの後の段階。
+
+## レビュー第1回指摘の修正（subtask 1515、2026-11-26）
+
+Codex 完成品レビュー第1回（ウルトラ、記録 codex_review_v3934_r1_20261126.md）の
+判定「要修正」への対応。バージョンは 3.9.34 / 91 のまま据え置き。
+
+- 指摘1 [P2] 対応待ち takeA の古い保留の消費:
+  - 文面検知の開始（noteWaitingResponse）と失効（waitingClearRunnable）でも
+    refreshAnimState を呼び、モーションの行き先をその場で再評価するようにした
+    （従来は失効時にグローだけ更新していた）。
+  - 保留の消費時（onAnimFinished）に最新の状態で再解決し、保留の行き先が
+    最新の解決と一致する場合だけその行き先へ切り替え、一致しない場合は保留を
+    最新の解決へ置き換えてから消費する。失効直前の保留消費と、本文付き
+    #対応待ち で MESSAGE 即時切替後に長い吹き出し表示中へ takeA が割り込む
+    経路の両方を塞いだ。
+  - 非同期デコードの反映時（showAsset）にも最新の解決プールを照合し、
+    含まれない素材は反映せず破棄する（表示中素材を再生し直して終了処理を
+    再び回し、その時点の保留を消費させる）。
+- 指摘2 [P2] すばやい再ドラッグ: 先読み進行中は、今回の抽選
+  （releasePrefetchRes）が表示中の素材と一致する場合にだけケース3を使い、
+  別素材が選ばれている場合はケース2の先読み待ちで選択済み素材のデコード
+  結果を使うようにした。
+- 指摘3 [P2] リリース再生中は通常ローテーション用の先読み
+  （prefetchNext、フェード完了時）を抑止した。
+- 指摘4 [P2] 納品再現性: drawable-nodpi の全素材62件について、配置先パスと
+  SHA-256 の一覧を assets-manifest.sha256 としてリポジトリにコミットした。
+  build-manual.sh の冒頭にマニフェスト照合を追加し、不一致ならビルドを
+  失敗させる。素材一式は版固定の非公開バンドルとして、ブランチ
+  subtask-1461 の assets-bundle/v3.9.34/（drawable-nodpi/ 配下62件＋
+  マニフェスト自身）へ push-snapshot で配置した。push 結果: 新コミット
+  3a3785513d5b65f644086341ccf573202254a121（親 4a3675be）、63ファイル。
+  リモートツリーの blob SHA をローカル実ファイルから計算した git blob
+  SHA と全件照合し、63/63 一致を確認した。
+- 指摘5 [P3] バージョン参照元の一本化: version.properties を新設し、
+  build-manual.sh と app/app/build.gradle.kts の両方がそれを読む形にした。
+  build-manual.sh はビルド後に aapt2 dump badging の versionCode /
+  versionName が設定と一致するか照合する。
+
+### 検証結果
+
+- 切り出しハーネス harness3934（新規）: 構造チェック21件＋シナリオ検証
+  （失効直前の保留消費／再ドラッグの判定規則）＋ビルド側チェック11件、
+  全件 PASS。回帰の harness3928 も全件 PASS（グロー回転 134/134、
+  文面検知 22/22、優先順位の構造チェック含む）。
+- 再ビルド: build-manual.sh が exit 0（BUILD OK (v3.9.34)）。素材マニフェスト
+  照合 OK（62件）、aapt2 dump badging で versionCode='91' /
+  versionName='3.9.34' を確認し、設定との照合も通過。apksigner verify 通過。
+  コンパイル警告は従来からの deprecation 警告と未使用引数のみ。
+- 新 APK: ~/workspace/your_files/myuchan_mascot_v3934.apk
+  （471,304,075 bytes、レビュー修正後の再ビルド品で差し替え）。
+  SHA-256: effd435cbd5c8f7ea049cd15ffabe79359fd7cb9767cea619c4df48135ed03ea
+- 署名証明書フィンガープリント（SHA-256）:
+  152ff838d5f3548f74e6ce42e793a012bee715db9fc3a20af198b0547c5eaffc
+  → v3.9.33 の APK と完全一致を確認した（上書きインストール可能）。

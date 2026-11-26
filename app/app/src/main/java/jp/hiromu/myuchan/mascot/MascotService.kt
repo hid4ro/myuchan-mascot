@@ -3377,6 +3377,12 @@ class MascotService : Service() {
         ) {
             waitingResponseActive = false
             refreshEffect()
+            // v3.9.34 レビュー修正 (subtask 1515、指摘1): 失効時にも
+            // モーションを再評価する。従来はグローだけ更新していた
+            // ため、失効直前に記録された対応待ちプールへの保留が
+            // 残り、黄が消えた後に takeA が始まっていた（先生の
+            // JVM 再現）。再評価で保留は最新の行き先へ更新される。
+            refreshAnimState()
         }
     }
 
@@ -3388,6 +3394,10 @@ class MascotService : Service() {
         handler.removeCallbacks(waitingClearRunnable)
         handler.postDelayed(waitingClearRunnable, STATUS_TIMEOUT_MS)
         refreshEffect()
+        // v3.9.34 レビュー修正 (subtask 1515、指摘1): 開始時にも
+        // モーションを再評価し、対応待ちプールへの行き先をその場で
+        // 保留へ反映する（失効側と対称にする）。
+        refreshAnimState()
     }
 
     // ---------- v3.8: 状態エフェクト（仕様書 §57） ----------
@@ -6486,6 +6496,33 @@ class MascotService : Service() {
                 return@requestDecode
             }
             if (rootView == null || resId == currentAssetRes) return@requestDecode
+            // v3.9.34 レビュー修正 (subtask 1515、指摘1): 非同期デコード
+            // の反映時にも最新の状態を照合する。デコード中に状態が
+            // 変わり、行き先が保留の更新だけで済んだ場合は世代が進ま
+            // ないため、上の世代照合だけでは古い行き先の素材がその
+            // まま表示されてしまう（例: 対応待ちプールへ切り替え中の
+            // デコード完了直前に対応待ちが失効したケース）。最新の
+            // 解決プールに含まれない素材は反映せず破棄し、表示中の
+            // 素材を再生し直して終了処理を再び回すことで、その時点の
+            // 保留（最新の行き先）を onAnimFinished に消費させる。
+            val (latestKey, latestPool) = resolveAnimPool()
+            if (resId !in latestPool) {
+                (drawable as? AnimatedImageDrawable)?.stop()
+                Log.d(
+                    "AnimState",
+                    "stale decode discarded res=$resId latest=$latestKey" +
+                        " current=$animPoolKey" +
+                        " at=${SystemClock.uptimeMillis()}"
+                )
+                val current = layerViews[currentLayerIdx]?.drawable
+                if (current is AnimatedImageDrawable) {
+                    finishedDrawable = null
+                    abortedReleaseDrawables.remove(current)
+                    current.start()
+                    armAnimWatchdog(current, currentAssetRes)
+                }
+                return@requestDecode
+            }
             crossfadeToDrawable(drawable, resId, animate, fadeMs)
         })
     }
@@ -6497,6 +6534,14 @@ class MascotService : Service() {
      */
     private fun prefetchNext() {
         if (rootView == null) return
+        // v3.9.34 レビュー修正 (subtask 1515、指摘3): リリース再生中は
+        // 通常ローテーション用の先読みを抑止する。プール4本化後は
+        // フェード完了時の先読みが別のリリース素材を単一デコード
+        // キューへ積むが、その候補は状態復帰や次の専用リリース開始時
+        // に破棄されるため、次に必要な素材のデコードを遅らせる
+        // 経路になっていた。復帰後のプール切替は dragPhase が下りて
+        // から走るため、そちらの先読みは従来どおり行われる。
+        if (dragPhase == DragPhase.RELEASE) return
         val pool = animPool
         if (pool.size <= 1 || pendingDrawable != null) return
         val candidates = pool.filter { it != currentAssetRes }
@@ -6928,6 +6973,23 @@ class MascotService : Service() {
                 pendingPoolKey = null
                 pendingPool = emptyList()
                 pendingKey = null
+            }
+            // v3.9.34 レビュー修正 (subtask 1515、指摘1): 保留の消費時
+            // にも最新の状態で再解決し、保留の行き先が最新の解決と
+            // 一致する場合だけその行き先へ切り替える。一致しない
+            // 場合は保留を最新の解決へ置き換えてから消費する。
+            // 従来は、文面ベース対応待ちの失効（グローだけ更新）や、
+            // 本文付き #対応待ち での MESSAGE 即時切替の後も古い
+            // WAITING 保留が残り、素材終了時にそのまま消費されて、
+            // 対応待ちが終わった後や長い吹き出しの表示中に takeA が
+            // 始まっていた（先生の JVM 再現2件）。
+            if (pendingKey != null) {
+                val (freshKey, freshPool) = resolveAnimPool()
+                if (freshKey != pendingKey) {
+                    pendingKey = freshKey
+                    pendingPoolKey = freshKey
+                    pendingPool = freshPool
+                }
             }
             if (pendingKey != null) {
                 val pool = pendingPool
@@ -9122,7 +9184,19 @@ class MascotService : Service() {
         // ケース3の対象は「表示中の素材がリリースプールのいずれか」とする
         // （従来の anim_drag_release 単独判定から拡大）。再生素材は
         // 表示中のもの（releasePlayRes = currentAssetRes）で固定する。
-        if (!avoidSameInstanceRestart && currentAssetRes in DRAG_RELEASE_POOL) {
+        // v3.9.34 レビュー修正 (subtask 1515、指摘2): 先読みが進行中の
+        // 場合は、今回の抽選（releasePrefetchRes）が表示中の素材と
+        // 一致する時だけケース3を使う。前のリリース表示中に再ドラッグ
+        // して先読みが終わる前に離すと、従来はケース3が先読み待ちより
+        // 先に実行され、先読みが別素材を選んでいても表示中の素材を
+        // 再始動していた。別素材が選ばれている場合はケース3へ入らず、
+        // 下のケース2（先読み待ち）で選択済み素材のデコード結果を使う。
+        val inflightSelectedRes =
+            if (releaseDecodeInFlight) releasePrefetchRes else 0
+        if (!avoidSameInstanceRestart && currentAssetRes in DRAG_RELEASE_POOL &&
+            (inflightSelectedRes == 0 ||
+                inflightSelectedRes == currentAssetRes)
+        ) {
             // ケース3: 表示中インスタンスの明示リスタート
             val drawable = layerViews[currentLayerIdx]?.drawable
             if (drawable != null) {
