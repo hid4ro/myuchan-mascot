@@ -504,6 +504,21 @@ class MascotService : Service() {
      *  先読みしておき、離した瞬間はデコード済みのものを即クロスフェード
      *  する。消費したら null に戻し、次のドラッグ開始で再び先読みする。 */
     private var releaseDrawableCache: android.graphics.drawable.Drawable? = null
+    /** v3.9.34 (subtask 1461): releaseDrawableCache が保持する素材の
+     *  リソースID。リリースプールが複数本になったため、キャッシュは
+     *  保持している素材と同じ resId の要求にだけ使う（別素材への流用を
+     *  防ぐ）。0 は「キャッシュなし」。 */
+    private var releaseDrawableCacheRes: Int = 0
+    /** v3.9.34 (subtask 1461): 現在の離し再生で選んだ素材のリソースID。
+     *  再生のたびに DRAG_RELEASE_POOL から1本をランダムに選び、今回の
+     *  再生の間はこれで固定する（先読み・ケース1/2/3・見張りの尺・
+     *  描画矩形の参照先をすべてこの値に統一する）。 */
+    private var releasePlayRes: Int = DRAG_RELEASE_RES
+    /** v3.9.34 (subtask 1461): 先行デコード中（releaseDecodeInFlight）の
+     *  素材のリソースID。prefetchReleaseDrawable が選んだ時点で記録し、
+     *  到着側の待ち（releasePrefetchWaiters）が再生に使う素材をここから
+     *  決める。次の先読みで上書きされる。 */
+    private var releasePrefetchRes: Int = 0
     /** v3.5.2: 離し素材の先行デコード中か（多重起動防止）。 */
     private var releaseDecodeInFlight = false
     /** v3.5.5: 離しモーション再生の世代番号（playReleaseFromStart のたびに進める）。
@@ -1288,6 +1303,12 @@ class MascotService : Service() {
     /** v3.9.22: 承認待ちとブラウザ対応必須の合算判定（表示系の共通判定）。 */
     private fun hasUrgentAttention(): Boolean =
         approvalRequestIds.isNotEmpty() || browserActionRequests.isNotEmpty()
+
+    /** v3.9.34 (subtask 1394): 対応待ちの合算判定（表示系の共通判定）。
+     *  lowerGlowSet の EFFECT_WAITING と同じ立ち条件：文面ベース
+     *  （タイムアウト付き）かタグ経路（ID集合）のどちらかが立つ。 */
+    private fun isWaitingActive(): Boolean =
+        waitingResponseActive || waitingTagIds.isNotEmpty()
 
     /** v3.9.22: 要求IDが承認・ブラウザ対応必須のどちらかで未解決か。 */
     private fun isUrgentRequestActive(id: String): Boolean =
@@ -3601,6 +3622,9 @@ class MascotService : Service() {
             // フェードアウトさせる（targetAlpha=0 として扱う）。
             else -> glowFromColor
         }
+        // v3.9.34 (subtask 1441): 脈打ちの最小値だけ 205→100 へ下げる
+        // （最大 255 は維持）。振幅 50→155 で、豆粒サイズでも脈打ちが
+        // 判別できるようにする。周期・色・半径は不変。
         val wave = 0.5 - 0.5 * kotlin.math.cos(phase * 2.0 * Math.PI)
         val targetAlpha = when (effectKind) {
             // v3.9.25: 消灯先は alpha 0（遷移で旧色のまま薄くなる）。
@@ -3613,7 +3637,7 @@ class MascotService : Service() {
             // 引き上げる（下限でも色が判別できる濃さ、ピークは
             // 不透明）。あわせて MascotGlowLayout 側でハローを3回
             // 重ねて密度を上げ、半径も 12dp へ広げる。
-            EFFECT_APPROVAL -> (205 + 50 * wave).toInt()
+            EFFECT_APPROVAL -> (100 + 155 * wave).toInt()
             // subtask 953: 未読（紫）も承認と同じ濃さの帯へ引き上げる。
             // 紫 CE93D8 は全種で最も淡く彩度が低く、
             // 従来の 65〜95 帯では RenderEffect 側の減衰（ぼかした
@@ -3625,7 +3649,7 @@ class MascotService : Service() {
             // v3.9.22 (subtask 987): 色を濃くした上で alpha 帯も
             // 110〜160 へ引き上げる（半径は 6dp のまま）。
             // v3.9.23 (subtask 1192): 他種別と同様に 205〜255 帯へ。
-            EFFECT_UNREAD -> (205 + 50 * wave).toInt()
+            EFFECT_UNREAD -> (100 + 155 * wave).toInt()
             // v3.9.22 レビュー修正（subtask 1076、P3）: ブラウザ完了
             // グローだけは両端を透明へ補間する。phase はホップ側で
             // sin 波形（0→1→0）に変換済みのため、160 * phase で
@@ -3639,7 +3663,7 @@ class MascotService : Service() {
             // v3.9.22 追補: ブラウザ（青）・作業中（赤）・対応待ち
             // （黄）も未読と同じ 110〜160 帯へ（旧: 65〜95 帯）。
             // v3.9.23 (subtask 1192): 全種別 205〜255 帯へ。
-            else -> (205 + 50 * wave).toInt()
+            else -> (100 + 155 * wave).toInt()
         }
         // v3.9.22 追補: 半径も全種別 6dp へ統一（旧: 承認・完了・
         // 未読だけ 6dp、他は 5dp）。
@@ -6250,9 +6274,10 @@ class MascotService : Service() {
 
     // ---------- v3.0: アニメーションエンジン ----------
     //
-    // 【状態とプール】表示状態は6つで、優先順位は
+    // 【状態とプール】表示状態は7つで、優先順位は
     // 承認待ち ＞ ブラウザ操作中 ＞ タグ付き通知種別 ＞ 作業中 ＞
-    // 通常メッセージ ＞ 待機（v3.8.1 で承認待ちを追加。仕様書 §58）。
+    // 通常メッセージ ＞ 対応待ち ＞ 待機（v3.8.1 で承認待ちを追加。
+    // v3.9.34 で対応待ちを追加。仕様書 §58）。
     // resolveAnimPool が各状態フラグ（browserActive / bubbleAnimActive /
     // bubbleCategoryRes / workingActive）から現在のプールを一元的に決める。
     // 上位状態が来たら即時にプールを切り替え、下位へ戻るときもプール単位で
@@ -6297,6 +6322,11 @@ class MascotService : Service() {
             }
             workingActive -> POOL_KEY_WORKING to WORKING_POOL
             bubbleAnimActive -> POOL_KEY_MESSAGE to MESSAGE_POOL
+            // v3.9.34 (subtask 1394): 対応待ちは待機の代わりに専用
+            // モーション（前足リーチ takeA）を出す。承認・ブラウザ・
+            // 種別・作業中・通常メッセージが立つ間はそちらが優先され、
+            // ここへは来ない。リリースプールには入れない。
+            isWaitingActive() -> POOL_KEY_WAITING to WAITING_POOL
             else -> POOL_KEY_IDLE to IDLE_POOL
         }
     }
@@ -6433,10 +6463,15 @@ class MascotService : Service() {
         }
         // v3.5.2: 離し素材はドラッグ開始時に先行デコードしてある。
         // 残っていればデコード待ちなしで即座にクロスフェードする。
-        if (resId == DRAG_RELEASE_RES) {
+        // v3.9.34 (subtask 1461): 先読みキャッシュは保持している素材と
+        // 同じ resId の要求にだけ使う（リリースプールが複数本になった
+        // ため、別素材の要求に流用しない。保持素材は
+        // releaseDrawableCacheRes で記録する）。
+        if (releaseDrawableCache != null && resId == releaseDrawableCacheRes) {
             val cached = releaseDrawableCache
             if (cached != null) {
                 releaseDrawableCache = null
+                releaseDrawableCacheRes = 0
                 crossfadeToDrawable(cached, resId, animate, fadeMs)
                 return
             }
@@ -6624,6 +6659,25 @@ class MascotService : Service() {
         // （逆再生になっていない・大きさが変わった）により
         // v3.9.16 版へ復元した（2026-11-22、subtask 930）。
         R.drawable.anim_drag_release -> 2_791L
+        // v3.9.34 (subtask 1461): リリースプールへ追加した3本。
+        // 各素材の実尺は仕上げメモの ANMF 実測（tuck2 81フレーム・
+        // 3,375ms、tail7 本人カット版 64フレーム・2,667ms、flail6
+        // usercut 版 42フレーム・1,750ms）。
+        R.drawable.anim_drag_release_tuck2 -> 3_375L
+        R.drawable.anim_drag_release_tail7 -> 2_667L
+        R.drawable.anim_drag_release_flail6 -> 1_750L
+        // v3.9.34 (subtask 1394): 対応待ち専用モーション（前足リーチ
+        // takeA、133フレーム×41/42ms = 5,542ms）。
+        R.drawable.anim_wait_reach -> 5_542L
+        // v3.9.34 (subtask 1412): 待機プールへ追加した前足2本。
+        // 各素材の実尺は仕上げメモの ANMF 実測（伸び take1 220フレーム・
+        // 9,167ms、ちょいちょい take2 230フレーム・9,583ms）。
+        R.drawable.anim_idle_frontpaw_stretch -> 9_167L
+        R.drawable.anim_idle_frontpaw_choichoi -> 9_583L
+        // v3.9.34 (subtask 1407): タイピング引き直し take2（240フレーム・
+        // 10,000ms）へ差し替え。旧版は下の 19,754ms 区分だったが、新版は
+        // 10,000ms のためここへ分離する。
+        R.drawable.anim_browser_typing -> 10_000L
         // v3.9.17: 旧・到着後ワンショット素材5本は、到着再生の廃止に伴い
         // アイドルプールの短尺バリエーションへ振り分けた（subtask 922）。
         // 由来と作り方は v3.9.16 の等速化（subtask 901）のまま:
@@ -6656,7 +6710,7 @@ class MascotService : Service() {
         R.drawable.anim_cat_visit, R.drawable.anim_cat_visit2,
         R.drawable.anim_cat_spot, R.drawable.anim_cat_browser,
         R.drawable.anim_browser_wait, R.drawable.anim_browser_tap,
-        R.drawable.anim_browser_scroll, R.drawable.anim_browser_typing,
+        R.drawable.anim_browser_scroll,
         R.drawable.anim_browser_read, R.drawable.anim_browser_swipe -> 19_754L
         else -> 19_800L
     }
@@ -8054,13 +8108,19 @@ class MascotService : Service() {
         for (waiter in waiters) waiter(drawable)
     }
 
-    /** v3.5.2: 離し素材の先行デコード（未保持・デコード中でなければ開始）。 */
+    /** v3.5.2: 離し素材の先行デコード（未保持・デコード中でなければ開始）。
+     *  v3.9.34 (subtask 1461): リリースプールから今回の1本をランダムに
+     *  選び、その素材を先読みする。選んだ素材は releasePrefetchRes に
+     *  記録し、キャッシュへ入れる時に releaseDrawableCacheRes へ引き継ぐ
+     *  （再生側はこの記録で尺・描画矩形を引く）。 */
     private fun prefetchReleaseDrawable() {
         if (!assetsAnimated) return
         if (releaseDrawableCache != null || releaseDecodeInFlight) return
-        if (DRAG_RELEASE_RES == 0) return
+        if (DRAG_RELEASE_POOL.isEmpty()) return
+        val res = DRAG_RELEASE_POOL.random()
+        releasePrefetchRes = res
         releaseDecodeInFlight = true
-        requestDecode(DRAG_RELEASE_RES, { drawable ->
+        requestDecode(res, { drawable ->
             releaseDecodeInFlight = false
             // v3.9.27 レビュー修正（subtask 1264、継続P2）: 到着側が
             // このデコードを待っている場合は、結果をそちらへ渡す
@@ -8081,6 +8141,7 @@ class MascotService : Service() {
             // 手元に無い状態になっていた。レビュー §6.2 ケース3）。
             if (releaseDrawableCache == null) {
                 releaseDrawableCache = drawable
+                releaseDrawableCacheRes = res
             } else {
                 (drawable as? AnimatedImageDrawable)?.stop()
             }
@@ -8119,7 +8180,7 @@ class MascotService : Service() {
         pendingPoolKey = null
         pendingPool = emptyList()
         if (wasDragging &&
-            DRAG_RELEASE_RES != 0 && assetsAnimated && rootView != null
+            DRAG_RELEASE_POOL.isNotEmpty() && assetsAnimated && rootView != null
         ) {
             // v3.5.5: 通常切替経路（switchAnimPool）ではなく専用経路へ。
             // 通常経路は同一素材だと showAsset の早期リターンで start() しか
@@ -9005,6 +9066,11 @@ class MascotService : Service() {
         if (animWrap != null) startBreathing()
         val cached = releaseDrawableCache
         releaseDrawableCache = null
+        // v3.9.34 (subtask 1461): キャッシュが保持していた素材を今回の
+        // 再生素材にする（保持素材は releaseDrawableCacheRes で記録して
+        // ある）。消費したら記録も 0 へ戻す。
+        val cachedRes = releaseDrawableCacheRes
+        releaseDrawableCacheRes = 0
         if (cached != null && cached !is AnimatedImageDrawable) {
             // v3.9.20 (subtask 942): 先読み結果が静止画フォールバック
             // だった場合、その素材では終了通知が来ず RELEASE が残る。
@@ -9035,6 +9101,7 @@ class MascotService : Service() {
             // コールバックを現行世代で登録し直す（先行デコード時点の
             // コールバックは古い世代を捕捉しているため、そのままだと
             // 本物の終了まで世代不一致で弾かれてしまう）。
+            releasePlayRes = cachedRes
             releasePlayDrawable = cached
             releasePlayDrawableGen = releasePlayGeneration
             registerAnimEndCallback(cached, releasePlayGeneration)
@@ -9042,7 +9109,7 @@ class MascotService : Service() {
             // 旧素材の保持印（finishedDrawable）はここでは消さない。
             // crossfadeToDrawable が旧レイヤーの固定を終えてから解除
             // する（先に消すと固定処理が旧素材を start() して巻き戻る）。
-            crossfadeToDrawable(cached, DRAG_RELEASE_RES, true, RELEASE_FADE_MS)
+            crossfadeToDrawable(cached, releasePlayRes, true, RELEASE_FADE_MS)
             return
         }
         // v3.9.22 レビュー修正（subtask 1076）: 到着リリース経由
@@ -9051,7 +9118,11 @@ class MascotService : Service() {
         // 独立した到着が連続した場合に、表示中の旧インスタンスの
         // 巻き戻しで二度流しになる経路を塞ぐ。ドラッグ経路は従来
         // どおりケース3を使う。
-        if (!avoidSameInstanceRestart && currentAssetRes == DRAG_RELEASE_RES) {
+        // v3.9.34 (subtask 1461): リリースプールが複数本になったため、
+        // ケース3の対象は「表示中の素材がリリースプールのいずれか」とする
+        // （従来の anim_drag_release 単独判定から拡大）。再生素材は
+        // 表示中のもの（releasePlayRes = currentAssetRes）で固定する。
+        if (!avoidSameInstanceRestart && currentAssetRes in DRAG_RELEASE_POOL) {
             // ケース3: 表示中インスタンスの明示リスタート
             val drawable = layerViews[currentLayerIdx]?.drawable
             if (drawable != null) {
@@ -9078,12 +9149,13 @@ class MascotService : Service() {
                 // 備えは、onAnimFinished 側の再開直後シールド
                 // （RELEASE_STALE_END_WINDOW_MS）。
                 registerAnimEndCallback(drawable, releasePlayGeneration)
+                releasePlayRes = currentAssetRes
                 releasePlayDrawable = drawable
                 releasePlayDrawableGen = releasePlayGeneration
                 releasePlaySameInstanceRestart = true
                 releasePlayStartedAtMs = SystemClock.uptimeMillis()
                 (drawable as? AnimatedImageDrawable)?.start()
-                armAnimWatchdog(drawable, DRAG_RELEASE_RES)
+                armAnimWatchdog(drawable, releasePlayRes)
                 return
             }
         }
@@ -9125,7 +9197,10 @@ class MascotService : Service() {
             // 旧素材の保持印（finishedDrawable）はここでは消さない。
             // crossfadeToDrawable が旧レイヤーの固定を終えてから解除
             // する（ケース1と対称）。
-            crossfadeToDrawable(drawable, DRAG_RELEASE_RES, true, RELEASE_FADE_MS)
+            // v3.9.34 (subtask 1461): 今回の再生素材は releasePlayRes
+            // （先読み待ちなら先読みが選んだ素材、直接デコードなら
+            // この再生で選んだ素材）。尺・描画矩形もこの値で引く。
+            crossfadeToDrawable(drawable, releasePlayRes, true, RELEASE_FADE_MS)
         }
         fun applyCase2Failure() {
             // v3.9.20 (subtask 942): デコード失敗（アニメーション・
@@ -9165,6 +9240,15 @@ class MascotService : Service() {
                 "ReleasePlay",
                 "case2 waits for in-flight prefetch gen=$releasePlayGeneration"
             )
+            // v3.9.34 (subtask 1461): 先読みが選んだ素材を今回の再生素材
+            // にする（先読みの選択は releasePrefetchRes に記録してある。
+            // 0 の場合は従来の既定素材へフォールバックするが、inFlight が
+            // 立っている場合は先読みが必ず選んでいるため通常は起きない）。
+            releasePlayRes = if (releasePrefetchRes != 0) {
+                releasePrefetchRes
+            } else {
+                DRAG_RELEASE_RES
+            }
             var prefetchWaitSettled = false
             val prefetchWaiter: (android.graphics.drawable.Drawable?) -> Unit =
                 { drawable ->
@@ -9221,7 +9305,12 @@ class MascotService : Service() {
             )
             applyCase2Failure()
         }, RELEASE_DECODE_WAIT_TIMEOUT_MS)
-        requestDecode(DRAG_RELEASE_RES, { drawable ->
+        // v3.9.34 (subtask 1461): 先読みがない場合はこの再生でプールから
+        // 1本をランダムに選び、その素材を直接デコードする。選んだ素材は
+        // releasePlayRes に記録し、applyCase2Drawable が尺・描画矩形を
+        // 引く参照先にする。
+        releasePlayRes = DRAG_RELEASE_POOL.random()
+        requestDecode(releasePlayRes, { drawable ->
             if (case2Settled) {
                 (drawable as? AnimatedImageDrawable)?.stop()
                 return@requestDecode
@@ -11627,7 +11716,10 @@ class MascotService : Service() {
             R.drawable.anim_browser_scroll to floatArrayOf(0.2244f, 0.0128f, 0.9026f, 0.8986f),
             R.drawable.anim_browser_swipe to floatArrayOf(0.1590f, 0.0244f, 0.9038f, 0.9615f),
             R.drawable.anim_browser_tap to floatArrayOf(0.2077f, 0.0167f, 0.9038f, 0.9525f),
-            R.drawable.anim_browser_typing to floatArrayOf(0.1385f, 0.0257f, 0.7987f, 0.9063f),
+            // v3.9.34 (subtask 1407): タイピング引き直し take2 へ差し替え
+            // （240フレーム・10,000ms。旧版は 238フレーム・ヘッドホン写り込み
+            // ありで没）。値は仕上げ WebP 本体から alpha>10 の union で実測。
+            R.drawable.anim_browser_typing to floatArrayOf(0.1833f, 0.0064f, 0.8154f, 0.9923f),
             R.drawable.anim_browser_wait to floatArrayOf(0.0821f, 0.0231f, 0.9500f, 0.9178f),
             R.drawable.anim_browser_wait2 to floatArrayOf(0.1859f, 0.0282f, 0.9577f, 0.9294f),
             R.drawable.anim_cat_battery to floatArrayOf(0.0872f, 0.0270f, 0.8026f, 0.9012f),
@@ -11646,6 +11738,12 @@ class MascotService : Service() {
             R.drawable.anim_drag_grab to floatArrayOf(0.2141f, 0.0077f, 0.8654f, 0.9795f),
             R.drawable.anim_drag_move to floatArrayOf(0.1205f, 0.0077f, 0.8795f, 0.9923f),
             R.drawable.anim_drag_release to floatArrayOf(0.1244f, 0.0013f, 0.9205f, 1.0000f),
+            // v3.9.34 (subtask 1461): リリースプールへ追加した3本。値は各
+            // 仕上げ WebP 本体から alpha>10 の union で実測（tuck2 81フレーム・
+            // tail7 本人カット版 64フレーム・flail6 usercut 版 42フレーム）。
+            R.drawable.anim_drag_release_tuck2 to floatArrayOf(0.1897f, 0.0077f, 0.8090f, 0.9923f),
+            R.drawable.anim_drag_release_tail7 to floatArrayOf(0.1077f, 0.0000f, 0.8474f, 1.0000f),
+            R.drawable.anim_drag_release_flail6 to floatArrayOf(0.1487f, 0.0077f, 0.7769f, 0.9884f),
             // v3.9.16: 旧・到着素材の等速化に合わせて実測した値
             // （耳・見回し・くんくんは作り直し、しっぽ・前足は試作851採用）
             // v3.9.17: 到着再生の廃止に伴い、アイドルプールの短尺
@@ -11660,6 +11758,11 @@ class MascotService : Service() {
             R.drawable.anim_idle_look to floatArrayOf(0.1974f, 0.0282f, 0.8090f, 0.9101f),
             R.drawable.anim_idle_main to floatArrayOf(0.1667f, 0.0257f, 0.9372f, 0.9743f),
             R.drawable.anim_idle_paw to floatArrayOf(0.2141f, 0.0180f, 0.7936f, 0.8973f),
+            // v3.9.34 (subtask 1412): 待機プールへ追加した前足2本。値は各
+            // 仕上げ WebP 本体から alpha>10 の union で実測（伸び take1
+            // 220フレーム・ちょいちょい take2 230フレーム）。
+            R.drawable.anim_idle_frontpaw_stretch to floatArrayOf(0.1654f, 0.0167f, 0.8026f, 0.9166f),
+            R.drawable.anim_idle_frontpaw_choichoi to floatArrayOf(0.2179f, 0.0167f, 0.7962f, 0.8973f),
             R.drawable.anim_idle_sniff to floatArrayOf(0.1051f, 0.0270f, 0.7962f, 0.8986f),
             R.drawable.anim_idle_tailsway to floatArrayOf(0.2141f, 0.0282f, 0.9692f, 0.9974f),
             R.drawable.anim_idle_tailtap to floatArrayOf(0.2256f, 0.0205f, 0.8295f, 0.9448f),
@@ -11682,6 +11785,10 @@ class MascotService : Service() {
             R.drawable.anim_work_tailgaze to floatArrayOf(0.0500f, 0.0270f, 0.9321f, 0.8986f),
             R.drawable.anim_work_tap to floatArrayOf(0.2244f, 0.0180f, 0.8077f, 0.9114f),
             R.drawable.anim_work_think to floatArrayOf(0.0872f, 0.0270f, 0.9462f, 0.8986f),
+            // v3.9.34 (subtask 1394): 対応待ち専用モーションの union 実測
+            // （takeA1394_work/unified 全133フレーム。耳の上端 y=19px が
+            // 最小余白で、ARTWORK_MOTION_BOUNDS の極値は変わらない）
+            R.drawable.anim_wait_reach to floatArrayOf(0.1692f, 0.0244f, 0.7974f, 0.8986f),
         )
 
         private val ARTWORK_MOTION_BOUNDS = floatArrayOf(
@@ -11700,6 +11807,7 @@ class MascotService : Service() {
         /** v3.8.1: 承認待ちプールのキー（仕様書 §58）。 */
         private const val POOL_KEY_APPROVAL = "APPROVAL"
         private const val POOL_KEY_IDLE = "IDLE"
+        private const val POOL_KEY_WAITING = "WAITING"
         private const val POOL_KEY_WORKING = "WORKING"
         private const val POOL_KEY_MESSAGE = "MESSAGE"
         private const val POOL_KEY_BROWSER = "BROWSER"
@@ -11727,7 +11835,12 @@ class MascotService : Service() {
             R.drawable.anim_idle_tailsway,
             R.drawable.anim_idle_tailsway2,
             R.drawable.anim_idle_sniff,
-            R.drawable.anim_idle_sniff2
+            R.drawable.anim_idle_sniff2,
+            // v3.9.34 (subtask 1412): 前足2本を追加し、16本体制にした。
+            // 伸び take1（220フレーム・9,167ms）と片足ちょいちょい take2
+            // （230フレーム・9,583ms）。伸び take2 は控えのため入れない。
+            R.drawable.anim_idle_frontpaw_stretch,
+            R.drawable.anim_idle_frontpaw_choichoi
         )
 
         /** v3.0: 作業中プール。v3.5: 9本体制へ拡張（タイピング引き直しが
@@ -11758,6 +11871,18 @@ class MascotService : Service() {
         )
 
         /**
+         * v3.9.34 (subtask 1394): 対応待ちプール。対応待ちの間だけ本体へ
+         * 出す固有モーションで、前足リーチ takeA（座ったまま前足を伸ばす。
+         * 2026-11-24 に本人が対応待ち専用への転用を決定）を 1 本だけ
+         * 入れる。リリースモーション（着地）のプールには入れない。
+         * 切替は従来の保留方式（作業中プールと同じ）で、表示中素材の
+         * 終了時点で切り替わる。尺は animDurationMs の 5,542ms 区分。
+         */
+        private val WAITING_POOL: List<Int> = listOf(
+            R.drawable.anim_wait_reach
+        )
+
+        /**
          * v3.0: 通常メッセージプール（3本）。吹き出し表示中に回す。
          * v3.5.7: 本人の採用判定（2026-11-16）で新規6本（頷き・首かしげ・
          * 耳ピク＋キョロキョロ・しっぽ＋顔上げ・前足ちょいちょい・
@@ -11782,6 +11907,9 @@ class MascotService : Service() {
          * v3.5.7: 候補 cand2（タイピング）を本人の採用判定（2026-11-16）で
          * 追加し、6本体制にした。ヘッドホンが2フレーム目以降に出現する
          * ことと、終盤に約4秒の連続閉眼があることは、承知の上での採用。
+         * v3.9.34 (subtask 1407): タイピングを引き直し take2（240フレーム・
+         * 10,000ms）へ差し替え。ヘッドホンは写っていない。リソース名は
+         * anim_browser_typing のまま（差し替えのみでプール構成は不変）。
          * v3.5.8: 候補 cand3r（読み進める）・cand4r（前足で払う）を本人の
          * 採用判定（2026-11-16）で追加し、8本体制にした。両素材とも
          * フリンジ再検討ステップ2のブロブ修復済み版（blobfix）で同梱する。
@@ -11837,7 +11965,23 @@ class MascotService : Service() {
          */
         private val DRAG_RELEASE_RES: Int = R.drawable.anim_drag_release
 
-        private val DRAG_RELEASE_POOL: List<Int> = listOf(DRAG_RELEASE_RES)
+        /**
+         * v3.9.34 (subtask 1461): リリースプールを4本体制にした。現行の
+         * anim_drag_release（67フレーム・2,791ms）に加え、タック滞空
+         * take2（81フレーム・3,375ms）、⑤尻尾 take7 本人カット版
+         * （64フレーム・2,667ms）、②バタバタ take6 usercut 版
+         * （42フレーム・1,750ms）を追加する。再生のたびにこの中から
+         * 1本をランダムに選び、releasePlayRes に固定してから再生する
+         * （先読み・ケース1/2/3・見張りの尺・描画矩形はすべてその選択に
+         * 追随する。DRAG_RELEASE_RES は既定素材・フォールバック用の
+         * 参照として残す）。
+         */
+        private val DRAG_RELEASE_POOL: List<Int> = listOf(
+            DRAG_RELEASE_RES,
+            R.drawable.anim_drag_release_tuck2,
+            R.drawable.anim_drag_release_tail7,
+            R.drawable.anim_drag_release_flail6
+        )
 
         /** v3.5.1: ゆらゆら揺れの最大角（度）。掴まれている間だけ付ける
          *  小さな揺れなので、旧・速度連動の傾き（±12度）よりずっと小さくする。 */
