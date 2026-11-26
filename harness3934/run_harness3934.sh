@@ -335,6 +335,18 @@ PYEOF
   fi
   echo "PASS: build-manual.sh に固定パスの PROJ がない"
   grep -q 'dump badging' build-manual.sh && echo "PASS: build-manual.sh が badging 照合をする"
+  if grep -q '^\$BT/' build-manual.sh; then
+    echo "FAIL: build-manual.sh に未引用の \$BT 実行が残っている（第4回指摘P3）"; exit 1
+  fi
+  echo "PASS: build-manual.sh に未引用の \$BT 実行がない（第4回指摘P3）"
+  if grep -q '^\$TC/kotlinc' build-manual.sh; then
+    echo "FAIL: build-manual.sh に未引用の kotlinc 実行が残っている（第4回指摘P3）"; exit 1
+  fi
+  echo "PASS: build-manual.sh に未引用の kotlinc 実行がない（第4回指摘P3）"
+  if grep -q 'BADGING=\$(\$BT/' build-manual.sh; then
+    echo "FAIL: build-manual.sh の badging 取得に未引用の \$BT 実行が残っている（第4回指摘P3）"; exit 1
+  fi
+  echo "PASS: build-manual.sh の badging 取得も引用済み（第4回指摘P3）"
   [ "$(wc -l < assets-manifest.sha256)" -eq 62 ] && echo "PASS: マニフェストは62件"
   sha256sum -c --quiet assets-manifest.sha256 && echo "PASS: マニフェスト照合（実ファイル全件一致）"
 

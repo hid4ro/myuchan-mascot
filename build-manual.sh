@@ -1,4 +1,15 @@
 #!/bin/bash
+# v3.9.34 レビュー第4回修正（Codex先生の完成品レビュー第4回・納品物としては要修正への対応。versionCode 91 のまま）:
+# 指摘 [P3] 空白を含むチェックアウトパスではビルドが止まる: aapt2・kotlinc・d8・zipalign・apksigner の
+# 実行ファイルパスが未引用で、パスに空白があると単語分割されて exit 127 になっていた。全てのツール
+# 実行パスを引用符で囲み、JAVA_HOME・PATH の代入も引用した。あわせて harness3934 のビルド側チェックに
+# 「未引用の $BT／kotlinc 実行が残っていないこと」を追加した。検証は、空白を含むパスへ取得可能な
+# リモートツリーを展開しての実ビルド（下記の [P2] 対応と同一のビルド）で実施。
+# 指摘 [P2] 納品記録のビルド元を照合できない: 従来の記録 cb1c7806 はローカルコミットで、push-snapshot が
+# ツリーを新しいコミットとして作り直すため、その SHA 自体は GitHub に存在しなかった。今回は取得可能な
+# リモート先頭（ブランチ subtask-1461）のツリーを GitHub API で取得・展開し、ビルド入力の blob SHA を
+# ツリー一覧と照合してから再ビルドした。ビルド元コミットと新 APK の SHA-256 は qc_v3934_build.md の
+# 納品記録に明記する。詳細は qc_v3934_build.md の追記を参照。
 # v3.9.34 レビュー第3回修正（Codex先生の完成品レビュー第3回・要修正への対応。versionCode 91 のまま）:
 # 残存指摘 [P2]（第2回指摘3の後半分）: ケース3で消費した先読みの抽選が、デコード完了前に再び離すと
 # 再利用されていた（ケース3の判定が消費記録を見ず、ケース2も消費済みの先読みを待てた）。消費済みの
@@ -726,8 +737,8 @@ set -e
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 ROOT=$SCRIPT_DIR
 TC=$ROOT/toolchain
-export JAVA_HOME=$TC/jdk-17.0.21+9
-export PATH=$JAVA_HOME/bin:$PATH
+export JAVA_HOME="$TC/jdk-17.0.21+9"
+export PATH="$JAVA_HOME/bin:$PATH"
 SDK=$TC/android-sdk
 BT=$SDK/build-tools/34.0.0
 ANDROID_JAR=$SDK/platforms/android-34/android.jar
@@ -788,14 +799,14 @@ mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/rclasses"
 # オーバーレイ扱いだと values の文字列リソースが「既存リソースの上書きでない」と
 # 弾かれるため（v2.4 で strings.xml を追加したことで顕在化）。ベースのリソースは
 # この res だけなので、通常入力で等価にリンクできる。
-$BT/aapt2 compile --dir "$SRC/res" -o "$OUT/res.zip"
-$BT/aapt2 link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
+"$BT/aapt2" compile --dir "$SRC/res" -o "$OUT/res.zip"
+"$BT/aapt2" link -o "$OUT/app-unsigned.apk" -I "$ANDROID_JAR" \
   --manifest "$SRC/AndroidManifest.xml" "$OUT/res.zip" \
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
 
 # 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
-$TC/kotlinc/bin/kotlinc "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
+"$TC/kotlinc/bin/kotlinc" "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
   "$OUT/gen/jp/hiromu/myuchan/mascot/R.java" \
   -cp "$ANDROID_JAR" -include-runtime -d "$OUT/app-classes.jar"
 
@@ -807,26 +818,26 @@ javac -encoding UTF-8 -cp "$ANDROID_JAR" -d "$OUT/rclasses" "$OUT/gen/jp/hiromu/
 (cd "$OUT/rclasses" && jar uf "$OUT/app-classes.jar" .)
 
 # 4. dex化
-$BT/d8 --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "$OUT/app-classes.jar"
+"$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "$OUT/app-classes.jar"
 
 # 5. APKへdexを組み込み、整列、デバッグ署名（恒久鍵を使用）
 cp "$OUT/app-unsigned.apk" "$OUT/app-with-dex.apk"
 (cd "$OUT/dex" && jar uf "$OUT/app-with-dex.apk" classes.dex)
-$BT/zipalign -f 4 "$OUT/app-with-dex.apk" "$OUT/app-aligned.apk"
+"$BT/zipalign" -f 4 "$OUT/app-with-dex.apk" "$OUT/app-aligned.apk"
 if [ ! -f "$KEYSTORE" ]; then
   echo "ERROR: 恒久キーストア $KEYSTORE がありません。" >&2
   echo "v1と署名が変わり上書きインストールできなくなるため、ビルドを中止します。" >&2
   echo "manual-build/debug.keystore が残っていれば、それを上記パスへコピーしてください。" >&2
   exit 1
 fi
-$BT/apksigner sign --ks "$KEYSTORE" --ks-pass pass:android \
+"$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
   --key-pass pass:android --out "$OUT/$OUT_APK_NAME" "$OUT/app-aligned.apk"
 
-$BT/apksigner verify "$OUT/$OUT_APK_NAME"
+"$BT/apksigner" verify "$OUT/$OUT_APK_NAME"
 
 # バージョン照合（subtask 1515、指摘5）: 成果物の badging が
 # version.properties の設定と一致しなければ、納品物として扱わない。
-BADGING=$($BT/aapt2 dump badging "$OUT/$OUT_APK_NAME" | head -1)
+BADGING=$("$BT/aapt2" dump badging "$OUT/$OUT_APK_NAME" | head -1)
 echo "badging: $BADGING"
 if ! echo "$BADGING" | grep -q "versionCode='$VERSION_CODE'"; then
   echo "ERROR: 成果物の versionCode が設定（$VERSION_CODE）と一致しません。" >&2
