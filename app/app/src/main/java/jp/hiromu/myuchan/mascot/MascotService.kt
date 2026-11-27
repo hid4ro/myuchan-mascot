@@ -5257,7 +5257,10 @@ class MascotService : Service() {
      * タップは本体へ届き、旧バッファの残像は 2% で目には見えない。
      * 仕様: マスク中のタップは本体へ届く（通常の掴み直し・タップと
      * 同じ扱い）。背面アプリへ抜けることはない。マスクは通常 1〜3
-     * フレーム（最大 300ms）で終わる。
+     * フレームで終わる。300ms は保険による初回復帰の予定時刻で、
+     * 「最大 300ms」ではない。更新に失敗し続けた場合の最後の回復試行
+     * はマスク開始から約 1.6 秒後（再試行 50ms×6 回＋回復ラウンドの
+     * 1000ms 遅延再試行。fix4 で Codex レビューの運用指摘を受けて訂正）。
      */
     private fun beginResizeAlphaMask() {
         val params = overlayParams ?: return
@@ -5308,10 +5311,21 @@ class MascotService : Service() {
      * 提出通知の登録に失敗した場合は描画ゲートへフォールバックする。
      * 新しい寸法でのレイアウトが確認できない間はリスナーを残し、
      * 次のフレームで再確認する（保険復帰が外側の上限）。
+     * fix4 (P2): ハードウェア描画が使えない場合は、登録が例外を出さず
+     * 通知も来ないため、提出通知を待たずに描画ゲートへ切り替える
+     * （isHardwareAccelerated() で判定）。役目を終えたリスナーの後片
+     * 付けは、登録したリスナーそのものを渡す removeResizeMaskPreDrawListener
+     * へ寄せる（共有フィールドの読み直しはしない）。
      */
     private fun setupResizeMaskFrameCommitPath(view: View, gen: Int) {
         val listener = object : ViewTreeObserver.OnPreDrawListener {
+            // fix4 (P2): 経路を決めたら true。後片付けの post が走るまでの
+            // 間に次フレームの onPreDraw が来ても、描画ゲートを重ねて張ら
+            // ないためのガード（リスナーの重ね張りは描画回数の水増しに
+            // なる）。寸法待ちの間は立てない。
+            var pathDecided = false
             override fun onPreDraw(): Boolean {
+                if (pathDecided) return true
                 if (gen != resizeMaskGen) return true
                 if (gen == resizeMaskRestoredGen) return true
                 val currentParams = overlayParams ?: return true
@@ -5322,6 +5336,29 @@ class MascotService : Service() {
                     view.width != currentParams.width ||
                     view.height != currentParams.height
                 ) return true
+                pathDecided = true
+                // fix4 (P2): ハードウェア描画が使えない場合、提出通知は
+                // 例外を出さず通知も来ないことがある（Android API リファ
+                // レンス）。isHardwareAccelerated() が false なら提出通知
+                // を待たずに描画ゲートへ切り替える（登録例外のときと同
+                // じフォールバック）。保険（300ms）に直行させない。
+                // OnPreDraw の時点では view は接続済みのため、この値は窓
+                // のハードウェア加速の有無を表す。なお、登録後に描画が
+                // 止まる・提出通知が来ない異常は、従来どおり 300ms の
+                // 保険が外側の上限として担う（提出未確認のまま保険で解除
+                // した場合は位置ずれが残り得る。fix3 のコメント参照）。
+                // 判定が false でも描画ゲート（fix2 の実績ある経路）へ
+                // 回すだけなので、誤って false になることがあっても復帰
+                // 自体は遅れるだけで壊れない。
+                if (!view.isHardwareAccelerated) {
+                    Log.w(
+                        "MascotService",
+                        "hardware rendering unavailable, falling back to draw gate",
+                    )
+                    setupResizeMaskDrawGatePath(view, gen)
+                    removeResizeMaskPreDrawListener(view, this, gen)
+                    return true
+                }
                 try {
                     view.viewTreeObserver.registerFrameCommitCallback {
                         restoreResizeAlphaMask(gen)
@@ -5337,18 +5374,11 @@ class MascotService : Service() {
                 }
                 // 役目を終えたリスナーは描画走査の外で外す（走査中の除去は
                 //  dispatch の反復に影響し得るため、handler 経由にする）。
-                handler.post {
-                    resizeMaskPreDrawListener?.let { registered ->
-                        try {
-                            view.viewTreeObserver.removeOnPreDrawListener(registered)
-                        } catch (e: Exception) {
-                            // 復帰側でも外すため、失敗しても支障はない
-                        }
-                        if (resizeMaskPreDrawListener === registered) {
-                            resizeMaskPreDrawListener = null
-                        }
-                    }
-                }
+                // fix4 (P2): 後片付けには登録したリスナーそのものを渡す。
+                // 共有フィールドを読み直すと、進入・退出が切り替わって新
+                // 世代のリスナーが入っていた場合に、旧世代の後片付けが
+                // 新世代のリスナーを外してしまう。
+                removeResizeMaskPreDrawListener(view, this, gen)
                 return true
             }
         }
@@ -5360,6 +5390,30 @@ class MascotService : Service() {
             // さらに 300ms の保険復帰で必ず戻す
             Log.w("MascotService", "addOnPreDrawListener failed in beginResizeAlphaMask", e)
             setupResizeMaskDrawGatePath(view, gen)
+        }
+    }
+
+    /**
+     * subtask 1621 fix4 (P2): 提出通知経路の OnPreDraw リスナーを外す。
+     * 描画走査の外（handler 経由）で行う。引数には登録したリスナーその
+     * ものを渡す（共有フィールドを読み直さない）。フィールドのクリアは、
+     * 世代とインスタンスが一致する場合だけ行う。旧世代の後片付けが新
+     * 世代のリスナーを外す事故を防ぐ。
+     */
+    private fun removeResizeMaskPreDrawListener(
+        view: View,
+        listener: ViewTreeObserver.OnPreDrawListener,
+        gen: Int
+    ) {
+        handler.post {
+            try {
+                view.viewTreeObserver.removeOnPreDrawListener(listener)
+            } catch (e: Exception) {
+                // 復帰側でも外すため、失敗しても支障はない
+            }
+            if (gen == resizeMaskGen && resizeMaskPreDrawListener === listener) {
+                resizeMaskPreDrawListener = null
+            }
         }
     }
 
@@ -5481,12 +5535,19 @@ class MascotService : Service() {
      * 既に再試行（または回復ラウンドの遅延再試行）が予約済みなら、
      * 新たに予約しない。予約された runnable は実行時にフラグを外して
      * から復帰を試行するため、失敗時の次回予約もここを通る。
+     * fix4 (P2): フラグの解除は runnable の実行時に世代を照合してから
+     * 行う（旧世代の遅延が新世代の予約を消さないように）。
      */
     private fun queueResizeMaskRestoreDelayed(gen: Int, delayMs: Long) {
         if (gen != resizeMaskGen || gen == resizeMaskRestoredGen) return
         if (resizeMaskRestoreQueued) return
         resizeMaskRestoreQueued = true
         handler.postDelayed({
+            // fix4 (P2): フラグの変更は世代照合の後で行う。旧世代の遅延
+            // 処理が世代を確認せずにフラグを外すと、新世代の予約が消え
+            // て再試行チェーンの重複を許す。世代が合わない遅延はフラグ
+            // に触れずに終わる（新しい世代の予約は残る）。
+            if (gen != resizeMaskGen) return@postDelayed
             resizeMaskRestoreQueued = false
             restoreResizeAlphaMask(gen)
         }, delayMs)
@@ -5497,9 +5558,12 @@ class MascotService : Service() {
      * 場合の回復経路。ログだけで終わらせない。
      * (1) 新しい LayoutParams のコピーで更新を一度だけ試す
      *     （params オブジェクト自体の状態が原因の場合の切り分け）。
-     * (2) view が WindowManager から外れている場合は、窓を付け直す
-     *     （removeView＋addView による再生成。同じビュー階層を使い回す
-     *     ため、アニメーションや素材の状態は維持される）。
+     * (2) 窓を付け直す（removeView＋addView による再生成。同じビュー
+     *     階層を使い回すため、アニメーションや素材の状態は維持される）。
+     *     fix4 (P2): 接続済みの窓も対象にする。接続済みでも復帰更新が
+     *     失敗し続ける場合、付け直しで回復を試みる（fix3 では接続済み
+     *     の場合は付け直しをせず遅延再試行へ回していたが、復帰更新に
+     *     失敗し続ける窓は 0.02f のまま残り得た）。
      * (3) それでもダメな場合は、有界の遅延再試行をもう1ラウンドだけ
      *     行う。それでも回復しない場合はエラーログを残して打ち切る。
      *     次の beginResizeAlphaMask で状態は張り直される（自己回復）。
@@ -5527,21 +5591,26 @@ class MascotService : Service() {
         } catch (e: Exception) {
             Log.w("MascotService", "fresh-params update failed in recoverResizeMaskWindow", e)
         }
-        if (!view.isAttachedToWindow) {
+        // fix4 (P2): 接続済みの窓も再生成の対象にする。接続済みでも復帰
+        // 更新が失敗し続ける場合、付け直し（removeView＋addView）で回復
+        // を試みる。removeView が失敗しても addView へ進む（未接続の場合
+        // と同じ扱い。removeView は未接続のビューでは例外になる）。窓は
+        // 既に 0.02f で見えない状態のため、付け直しの一瞬の消失は目立た
+        // ない。同じビュー階層を使い回すため、アニメーションや素材の
+        // 状態は維持される。
+        try {
             try {
-                try {
-                    windowManager?.removeView(view)
-                } catch (e: Exception) {
-                    // 未接続なら除去は不要で、addView へ進む
-                }
-                windowManager?.addView(view, freshParams)
-                overlayParams = freshParams
-                resizeMaskRestoredGen = gen
-                Log.w("MascotService", "resize mask recovered via window re-attach (gen=$gen)")
-                return
+                windowManager?.removeView(view)
             } catch (e: Exception) {
-                Log.w("MascotService", "window re-attach failed in recoverResizeMaskWindow", e)
+                // 未接続なら除去は不要で、addView へ進む
             }
+            windowManager?.addView(view, freshParams)
+            overlayParams = freshParams
+            resizeMaskRestoredGen = gen
+            Log.w("MascotService", "resize mask recovered via window re-attach (gen=$gen)")
+            return
+        } catch (e: Exception) {
+            Log.w("MascotService", "window re-attach failed in recoverResizeMaskWindow", e)
         }
         if (resizeMaskRecoveryRounds < RESIZE_MASK_MAX_RECOVERY_ROUNDS) {
             resizeMaskRecoveryRounds++
