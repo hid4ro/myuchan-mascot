@@ -5564,9 +5564,20 @@ class MascotService : Service() {
      *     失敗し続ける場合、付け直しで回復を試みる（fix3 では接続済み
      *     の場合は付け直しをせず遅延再試行へ回していたが、復帰更新に
      *     失敗し続ける窓は 0.02f のまま残り得た）。
+     *     fix5 (P2): 付け直しに成功したら、本体窓の実測リスナー
+     *     （observeBodyWindowBounds）を新しい窓へ張り直す。付け直しで
+     *     新しい ViewRootImpl／ViewTreeObserver が生成されるため、
+     *     showOverlay() で登録した古いリスナーは新しい窓の実測に
+     *     使えない。張り直さないと以降の位置ずれ監視が動かなくなる。
      * (3) それでもダメな場合は、有界の遅延再試行をもう1ラウンドだけ
-     *     行う。それでも回復しない場合はエラーログを残して打ち切る。
-     *     次の beginResizeAlphaMask で状態は張り直される（自己回復）。
+     *     行う。それでも回復しない場合は打ち切る。打ち切り時に窓を
+     *     失ったまま（ビューが未接続）の場合は、ログだけで終わらせず
+     *     通常の破棄処理（removeOverlayView）と同じ状態へ戻す。そう
+     *     しないと rootView と表示状態だけが残り、次の表示要求でも
+     *     showOverlay() が rootView != null で新規作成を抑止して窓を
+     *     作り直せない。窓が残っている場合（未接続でない場合）は従来
+     *     どおりエラーログだけで打ち切り、次の beginResizeAlphaMask
+     *     で状態は張り直される（自己回復）。
      */
     private fun recoverResizeMaskWindow(gen: Int) {
         if (gen != resizeMaskGen || gen == resizeMaskRestoredGen) return
@@ -5607,6 +5618,13 @@ class MascotService : Service() {
             windowManager?.addView(view, freshParams)
             overlayParams = freshParams
             resizeMaskRestoredGen = gen
+            // fix5 (P2): 付け直しで新しい ViewRootImpl／ViewTreeObserver
+            // が生成されるため、showOverlay() で登録した実測リスナーは
+            // 新しい窓では動かない。付け直し直後に実測リスナーを新しい
+            // 窓へ張り直す（張り直さないと以降の位置ずれ監視が動かなく
+            // なる）。古いリスナーは古い ViewTreeObserver と一緒に死ん
+            // でいるため、重ね張りにはならない。
+            observeBodyWindowBounds(view)
             Log.w("MascotService", "resize mask recovered via window re-attach (gen=$gen)")
             return
         } catch (e: Exception) {
@@ -5616,11 +5634,30 @@ class MascotService : Service() {
             resizeMaskRecoveryRounds++
             queueResizeMaskRestoreDelayed(gen, RESIZE_MASK_RECOVERY_DELAY_MS)
         } else {
-            Log.e(
-                "MascotService",
-                "resize mask recovery gave up (gen=$gen); " +
-                    "window may stay at 0.02f until next resize"
-            )
+            // fix5 (P2): 付け直しで窓を失ったまま打ち切ると、rootView
+            // と表示状態だけが残り、次の表示要求でも showOverlay() が
+            // rootView != null で新規作成を抑止して窓を作り直せない。
+            // ビューが未接続（窓を失った）の場合は、通常の破棄処理
+            // （removeOverlayView）と同じ状態へ戻し、次の表示要求で窓
+            // を再生成できるようにする。ビューが接続済み（窓が画面に
+            // 残っている）の場合は従来どおりエラーログだけで打ち切る
+            // （窓は 0.02f のまま残るが、次の beginResizeAlphaMask で
+            // 状態は張り直される）。
+            if (!view.isAttachedToWindow) {
+                Log.e(
+                    "MascotService",
+                    "resize mask recovery gave up (gen=$gen); " +
+                        "window was lost, resetting overlay state so " +
+                        "the next show request recreates it"
+                )
+                removeOverlayView()
+            } else {
+                Log.e(
+                    "MascotService",
+                    "resize mask recovery gave up (gen=$gen); " +
+                        "window may stay at 0.02f until next resize"
+                )
+            }
         }
     }
 
