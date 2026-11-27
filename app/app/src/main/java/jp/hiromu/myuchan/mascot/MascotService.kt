@@ -37,6 +37,7 @@ import android.os.SystemClock
 import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
@@ -3994,6 +3995,8 @@ class MascotService : Service() {
         releaseExpandedOriginY = 0
         releaseExpandedFrameW = 0
         releaseExpandedFrameH = 0
+        // subtask 1621: リサイズマスクの復帰予約も一緒に取り消す
+        cancelResizeAlphaMask()
         rootView?.let {
             it.animate().cancel()
             try {
@@ -5094,6 +5097,25 @@ class MascotService : Service() {
     private var releaseExpandedFrameH = 0
 
     /**
+     * subtask 1621: 拡大の進入・退出で窓をリサイズする瞬間だけ窓の
+     * 不透明度（overlayParams.alpha）を 0 にする「リサイズマスク」の
+     * 世代カウンタと復帰用リスナー。
+     * P1-3 の同期ブロック対策（工程3修正1）でも、WindowManager が
+     * 新しい原点・寸法を先に反映し、旧描画バッファが新しい原点へ
+     * 再アンカーされて数フレーム見える競合は残り、工程4の実機確認で
+     * 「位置の置き直し」として再現した（item 237）。対策として、
+     * リサイズを含む updateViewLayout には alpha=0 を一緒に載せ、
+     * 新しいジオメトリで描かれた最初のフレームの後に alpha=1 へ
+     * 戻す。旧バッファは「ずれた位置に一瞬出る」代わりに「最大で
+     * 数フレーム見えない」だけになり、足元は動かない。
+     * v2.5.2 の alpha 衛生（デフォルト 1f を固定）との関係: ここでの
+     * alpha=0 はリサイズの瞬間だけの明示的なマスクで、復帰は描画
+     * リスナーと 300ms の保険の二重化で必ず 1f へ戻す。
+     */
+    private var resizeMaskGen = 0
+    private var resizeMaskDrawListener: ViewTreeObserver.OnDrawListener? = null
+
+    /**
      * レイヤーへ描画行列を適用する（拡大モード中だけ。crossfadeToDrawable
      * が Drawable の設定と同時に呼ぶ唯一の経路）。
      * 通常モードでは何もしない（FIT_CENTER のまま。imageMatrix は
@@ -5183,6 +5205,84 @@ class MascotService : Service() {
     }
 
     /**
+     * subtask 1621: 窓リサイズのマスクを開始する。enter/exit の
+     * syncReleaseExpandedLayout の直前に呼ぶ。overlayParams.alpha を
+     * 0 にしておくと、続く applyWindowGeometry の updateViewLayout が
+     * 「新しい原点・寸法＋透明」を一緒に WindowManager へ渡すため、
+     * 旧バッファが新しい原点で表示されることがない。復帰は、新しい
+     * ジオメトリでの最初の描画（OnDraw）を検知して次フレームで行う
+     * （その描画で作られた新しいバッファが SurfaceFlinger へ渡った
+     * 後に不透明へ戻す）。描画が来ない異常時のために 300ms の保険
+     * 復帰も張る。既にマスク中（進入と退出が近接した場合）は復帰の
+     * 張り直しだけを行い、世代カウンタで古い復帰を無効化する。
+     */
+    private fun beginResizeAlphaMask() {
+        val params = overlayParams ?: return
+        val view = rootView ?: return
+        resizeMaskGen++
+        val gen = resizeMaskGen
+        params.alpha = 0f
+        resizeMaskDrawListener?.let { old ->
+            try {
+                view.viewTreeObserver.removeOnDrawListener(old)
+            } catch (e: Exception) {
+                // 張り直しのための除去で、失敗しても保険復帰が担う
+            }
+        }
+        val listener = object : ViewTreeObserver.OnDrawListener {
+            override fun onDraw() {
+                view.viewTreeObserver.removeOnDrawListener(this)
+                if (resizeMaskDrawListener === this) resizeMaskDrawListener = null
+                if (gen != resizeMaskGen) return
+                Choreographer.getInstance().postFrameCallback {
+                    restoreResizeAlphaMask(gen)
+                }
+            }
+        }
+        resizeMaskDrawListener = listener
+        try {
+            view.viewTreeObserver.addOnDrawListener(listener)
+        } catch (e: Exception) {
+            // リスナーを張れなくても 300ms の保険復帰で必ず戻す
+            Log.w("MascotService", "addOnDrawListener failed in beginResizeAlphaMask", e)
+        }
+        handler.postDelayed({ restoreResizeAlphaMask(gen) }, 300)
+    }
+
+    /** subtask 1621: リサイズのマスクを解除して窓を不透明へ戻す。 */
+    private fun restoreResizeAlphaMask(gen: Int) {
+        if (gen != resizeMaskGen) return
+        val params = overlayParams ?: return
+        if (params.alpha == 1f) return
+        params.alpha = 1f
+        val view = rootView ?: return
+        try {
+            windowManager?.updateViewLayout(view, params)
+        } catch (e: Exception) {
+            Log.w("MascotService", "updateViewLayout failed in restoreResizeAlphaMask", e)
+        }
+    }
+
+    /**
+     * subtask 1621: 窓の破棄時にマスクの復帰予約を取り消す（破棄後の
+     * ビューへ復帰が飛ばないように。overlayParams 自体も破棄される
+     * ため、alpha の戻し自体は不要）。
+     */
+    private fun cancelResizeAlphaMask() {
+        resizeMaskGen++
+        val view = rootView
+        val listener = resizeMaskDrawListener
+        if (view != null && listener != null) {
+            try {
+                view.viewTreeObserver.removeOnDrawListener(listener)
+            } catch (e: Exception) {
+                // 破棄の片付けのため、失敗しても支障はない
+            }
+        }
+        resizeMaskDrawListener = null
+    }
+
+    /**
      * 拡大モードへ入る。入るのは crossfadeToDrawable の、旧レイヤーの
      * 固定が済んだ後・新素材の設定の前（旧レイヤーの行列も拡大写像へ
      * 切り替えるため）。窓リサイズは syncReleaseExpandedLayout 経由で、
@@ -5199,10 +5299,18 @@ class MascotService : Service() {
      * 直前・直後と退出直前・直後を確認する）。再現する場合は、前回の
      * 相談で挙げた固定寸法案を、透明余白による背面タッチの占有範囲と
      * あわせて比較するのが妥当（Codexレビュー指摘）。
+     * subtask 1621: 工程4の実機確認（item 237）で再現が確定したため、
+     * 固定寸法案（窓の常時拡大＝背面タッチの占有拡大で、v2.6.1／
+     * v2.6.2 の経緯から採らない）ではなく、リサイズの瞬間だけ窓を
+     * 透明にするマスクで対処した（beginResizeAlphaMask）。
      */
     private fun enterReleaseExpanded() {
         if (releaseExpandedActive) return
         releaseExpandedActive = true
+        // subtask 1621: リサイズの瞬間は窓を透明にして、旧バッファが
+        // 新しい窓原点へ再アンカーされて見える現象を消す（P1-3 の
+        // 残りへの対策。詳細は beginResizeAlphaMask のコメント参照）。
+        beginResizeAlphaMask()
         // 旧レイヤー（確定表示中）の行列も拡大写像へ切り替える
         // （sync 内の refreshReleaseMatrices 経由）。入ってくる側は
         // crossfadeToDrawable が Drawable と同時に適用する。
@@ -5231,6 +5339,10 @@ class MascotService : Service() {
         releaseExpandedOriginY = 0
         releaseExpandedFrameW = 0
         releaseExpandedFrameH = 0
+        // subtask 1621: 退出のリサイズも進入と同じくマスクする
+        // （旧バッファ＝拡大描画が通常原点へ再アンカーされて見える
+        // 競合が、本人の言う「モーションの後の置き直し」の正体）。
+        beginResizeAlphaMask()
         // subtask 1581 工程3修正1 (P1-2): スタックの寸法も通常枠へ戻す
         // （sync 経由。窓だけ戻してスタックを拡大時のままにすると、待機
         // 素材の FIT_CENTER が別の寸法を基準にしてしまう）。
@@ -7094,6 +7206,9 @@ class MascotService : Service() {
         R.drawable.anim_drag_release_tuck2_pre -> 3_375L
         R.drawable.anim_drag_release_tail7_pre -> 2_667L
         R.drawable.anim_drag_release_take5_pre -> 2_667L
+        // subtask 1619: ④びっくりジャンプ r5 take4 の _pre
+        // （64フレーム・2,667ms。尺は生成カット区間と同一）。
+        R.drawable.anim_drag_release_jump4_pre -> 2_667L
         // v3.9.34 (subtask 1394): 対応待ち専用モーション（前足リーチ
         // takeA、133フレーム×41/42ms = 5,542ms）。
         R.drawable.anim_wait_reach -> 5_542L
@@ -12462,6 +12577,13 @@ class MascotService : Service() {
             R.drawable.anim_drag_release_tuck2_pre to floatArrayOf(0.1654f, 0.0077f, 0.8346f, 0.9923f),
             R.drawable.anim_drag_release_tail7_pre to floatArrayOf(0.1769f, 0.0077f, 0.8231f, 0.9923f),
             R.drawable.anim_drag_release_take5_pre to floatArrayOf(0.2577f, 0.0077f, 0.7423f, 0.9923f),
+            // subtask 1619: jump4_pre。本人の確定が take4 から
+            // take1 へ変わったため差し替え（2026-11-27）。実ファイル
+            // の実測 union (83, 6, 697, 772) を正規化した値
+            // （encode_pre_report_jump4）。メタデータの union
+            // (83, 6, 697, 773) とは WebP ロッシーのため下端が
+            // 1px だけ違う。
+            R.drawable.anim_drag_release_jump4_pre to floatArrayOf(0.1064f, 0.0077f, 0.8936f, 0.9910f),
             // v3.9.16: 旧・到着素材の等速化に合わせて実測した値
             // （耳・見回し・くんくんは作り直し、しっぽ・前足は試作851採用）
             // v3.9.17: 到着再生の廃止に伴い、アイドルプールの短尺
@@ -12714,6 +12836,11 @@ class MascotService : Service() {
          * （anim_drag_release_{tuck2,tail7,take5}_pre）。
          * 仕上げ済み版のリソースと VISUAL_BOUNDS・animDurationMs の
          * エントリは互換のため残す（再生対象からは外す）。
+         * subtask 1619: ④びっくりジャンプ第5ラウンド take4
+         * （生成 f0〜f63 の逆再生64フレーム、本人のカット型で
+         * 仕上げ）を _pre として追加。変換後 union (59.1, -168.5,
+         * 712.1, 749.3) は仮想キャンバスの内側のため
+         * RELEASE_VIRTUAL_* は不変。
          */
         private val DRAG_RELEASE_POOL: List<Int> = listOf(
             DRAG_RELEASE_RES,
@@ -12722,7 +12849,8 @@ class MascotService : Service() {
             R.drawable.anim_drag_release_tuck2,
             R.drawable.anim_drag_release_tail7,
             R.drawable.anim_drag_release_flail6,
-            R.drawable.anim_drag_release_take5_pre
+            R.drawable.anim_drag_release_take5_pre,
+            R.drawable.anim_drag_release_jump4_pre
         )
 
         // ---------- subtask 1581 工程3: リリース①方式（表示側一律拡大） ----------
@@ -12737,7 +12865,7 @@ class MascotService : Service() {
         //   k = 677 / 最終フレーム外接矩形の高さ
         //   A = 最終フレーム外接矩形の (中心x, 下端)
         //   C = (400, 699) … 基本ポーズの足元（待機ポーズの足元と同一位置）
-        // これにより全7本の変換後最終フレームは高さ 677・下端 699・
+        // これにより全8本の変換後最終フレームは高さ 677・下端 699・
         // 中心x 400 に揃い、着地後の待機ポーズと大きさが一致する。
         //
         // 注意: この表の k・アンカーは「編集前」素材に対する値。
@@ -12746,8 +12874,10 @@ class MascotService : Service() {
         // いけない（二重補正になる）。プールは上記のとおり編集前素材
         // へ差し替えてある。
         //
-        // 仮想キャンバス（全7本の変換後 union の全体外接）は
+        // 仮想キャンバス（全8本の変換後 union の全体外接）は
         // x −2.5〜820.3、y −397.7〜785.0（幅 822.8 × 高さ 1182.7）。
+        // subtask 1619 で追加した jump4 の変換後 union もこの
+        // 範囲の内側に収まるため、値は据え置き。
         // リリース再生中は表示窓をこの範囲＋余白へ広げる。
         // 余白はグロー（12dp）＋artworkOffset 分を吸収する 20dp。
         private const val RELEASE_VIRTUAL_LEFT = -2.5f
@@ -12790,6 +12920,9 @@ class MascotService : Service() {
             ),
             R.drawable.anim_drag_release_take5_pre to ReleaseUniformScale(
                 1.302080f, 394.1f, 771.2f, 147.9f, -297.3f, 641.3f, 701.4f
+            ),
+            R.drawable.anim_drag_release_jump4_pre to ReleaseUniformScale(
+                1.061999f, 383.8f, 752.7f, 80.6f, -94.0f, 732.5f, 720.5f
             )
         )
 

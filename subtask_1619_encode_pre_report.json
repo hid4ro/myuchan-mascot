@@ -1,0 +1,42 @@
+{
+  "file": "anim_drag_release_jump4_pre.webp",
+  "bytes": 2221440,
+  "frames": 64,
+  "total_ms": 2667,
+  "union_fit_scale": 1.1262848751835537,
+  "union_fit_offset": [
+    -159.0638766519824,
+    -282.3289280469898
+  ],
+  "last_frame_encoded_bbox": [
+    178,
+    115,
+    589,
+    752
+  ],
+  "last_frame_meta_bbox": [
+    179,
+    115,
+    589,
+    753
+  ],
+  "union_encoded_bbox": [
+    83,
+    6,
+    697,
+    772
+  ],
+  "union_meta_bbox": [
+    83,
+    6,
+    697,
+    773
+  ],
+  "metadata_slot": "anim_drag_release_jump4",
+  "visual_bounds_frac": [
+    0.1064,
+    0.0077,
+    0.8936,
+    0.991
+  ]
+}
