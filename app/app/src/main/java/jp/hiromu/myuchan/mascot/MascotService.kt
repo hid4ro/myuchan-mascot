@@ -2647,8 +2647,11 @@ class MascotService : Service() {
         } else {
             currentCorner()
         }
-        val cp = cornerPoint(displayCorner)
-        moveOverlayTo(cp.first, cp.second)
+        // subtask 1622: 回転後の元の隅への置き直しも、スワイプ時と同じ
+        // スライド経路で滑らかに戻す（従来は moveOverlayTo の瞬間移動
+        // だった）。表示中の窓の再配置なので即時配置ではなく
+        // slideToCorner を使う。時間は v3.9.6 の体感（180〜340ms）。
+        slideToCorner(displayCorner, horizontalFirst = false)
         layoutAuxiliaryWindows("config-changed")
     }
 
@@ -6389,11 +6392,11 @@ class MascotService : Service() {
         val corner = currentCorner()
         val cp = cornerPoint(corner)
         if (cp.first != logicalX || cp.second != logicalY) {
-            if (cornerIsTop(corner) || cp.first != logicalX) {
-                moveOverlayTo(cp.first, cp.second)
-            } else {
-                slideToCorner(corner, horizontalFirst = false)
-            }
+            // subtask 1622: 表示中の窓の元の隅への戻りも、スワイプ時と
+            // 同じスライド経路で滑らかに戻す。従来は上の隅・X方向のずれで
+            // moveOverlayTo（瞬間移動）になっており、下の隅のY方向のずれ
+            // だけがスライドだった。時間は v3.9.6 の体感（180〜340ms）。
+            slideToCorner(corner, horizontalFirst = false)
             return
         }
         layoutAuxiliaryWindows("ime-$reason")
