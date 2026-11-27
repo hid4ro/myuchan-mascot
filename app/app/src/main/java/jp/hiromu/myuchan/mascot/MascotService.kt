@@ -5114,6 +5114,20 @@ class MascotService : Service() {
      */
     private var resizeMaskGen = 0
     private var resizeMaskDrawListener: ViewTreeObserver.OnDrawListener? = null
+    /**
+     * subtask 1621 fix2 (Codex 初回レビュー P2): 世代ごとの復帰の成否。
+     * params.alpha は updateViewLayout の前に 1f へ書き換えるため、
+     * 更新が例外で失敗したときに「もう 1f」と誤認して保険復帰が早期
+     * 終了する。復帰が実際に WindowManager へ届いた世代だけをここに
+     * 記録し、params.alpha とは別に管理する（-1 は未復帰）。
+     */
+    private var resizeMaskRestoredGen = -1
+    /** subtask 1621 fix2 (P2): 同じ世代での復帰の再試行回数。 */
+    private var resizeMaskRestoreAttempts = 0
+    /** subtask 1621 fix2 (P3): 現世代で観測したリサイズ後の描画回数。 */
+    private var resizeMaskDrawCount = 0
+    /** subtask 1621 fix2 (P3): 描画ゲート到達後に復帰を予約済みか。 */
+    private var resizeMaskRestoreScheduled = false
 
     /**
      * レイヤーへ描画行列を適用する（拡大モード中だけ。crossfadeToDrawable
@@ -5207,21 +5221,31 @@ class MascotService : Service() {
     /**
      * subtask 1621: 窓リサイズのマスクを開始する。enter/exit の
      * syncReleaseExpandedLayout の直前に呼ぶ。overlayParams.alpha を
-     * 0 にしておくと、続く applyWindowGeometry の updateViewLayout が
-     * 「新しい原点・寸法＋透明」を一緒に WindowManager へ渡すため、
+     * マスク値にしておくと、続く applyWindowGeometry の updateViewLayout
+     * が「新しい原点・寸法＋透明」を一緒に WindowManager へ渡すため、
      * 旧バッファが新しい原点で表示されることがない。復帰は、新しい
-     * ジオメトリでの最初の描画（OnDraw）を検知して次フレームで行う
-     * （その描画で作られた新しいバッファが SurfaceFlinger へ渡った
-     * 後に不透明へ戻す）。描画が来ない異常時のために 300ms の保険
+     * ジオメトリでの描画を 2 回観測してから次フレームで行う（fix2、
+     * P3 のゲート強化）。描画が来ない異常時のために 300ms の保険
      * 復帰も張る。既にマスク中（進入と退出が近接した場合）は復帰の
      * 張り直しだけを行い、世代カウンタで古い復帰を無効化する。
+     * fix2 (P4): マスク値は 0f ではなく RESIZE_MASK_ALPHA (0.02f)。
+     * AOSP では alpha=0 のレイヤーは入力上も不可視になり、マスク中の
+     * タップが背面アプリへ抜ける。0.02f ならレイヤーは入力可視のままで
+     * タップは本体へ届き、旧バッファの残像は 2% で目には見えない。
+     * 仕様: マスク中のタップは本体へ届く（通常の掴み直し・タップと
+     * 同じ扱い）。背面アプリへ抜けることはない。マスクは通常 1〜3
+     * フレーム（最大 300ms）で終わる。
      */
     private fun beginResizeAlphaMask() {
         val params = overlayParams ?: return
         val view = rootView ?: return
         resizeMaskGen++
         val gen = resizeMaskGen
-        params.alpha = 0f
+        resizeMaskRestoredGen = -1
+        resizeMaskRestoreAttempts = 0
+        resizeMaskDrawCount = 0
+        resizeMaskRestoreScheduled = false
+        params.alpha = RESIZE_MASK_ALPHA
         resizeMaskDrawListener?.let { old ->
             try {
                 view.viewTreeObserver.removeOnDrawListener(old)
@@ -5231,11 +5255,23 @@ class MascotService : Service() {
         }
         val listener = object : ViewTreeObserver.OnDrawListener {
             override fun onDraw() {
-                view.viewTreeObserver.removeOnDrawListener(this)
-                if (resizeMaskDrawListener === this) resizeMaskDrawListener = null
                 if (gen != resizeMaskGen) return
-                Choreographer.getInstance().postFrameCallback {
-                    restoreResizeAlphaMask(gen)
+                // fix2 (P1): 描画通知の中で removeOnDrawListener を同期
+                // 実行しない。targetSdk>=26 では描画通知中の除去が
+                // IllegalStateException になる（本アプリ targetSdk=34）。
+                // 除去は restoreResizeAlphaMask（描画走査の外）で行う。
+                // fix2 (P3): 1 回目の描画ではまだ復帰しない。2 回目の
+                // 描画が始まった時点で、1 回目（新ジオメトリ）のバッファ
+                // は通常パイプラインでは提出済みのため、次フレームで復帰
+                // を予約する。描画が止まれば 300ms の保険復帰が担う。
+                resizeMaskDrawCount++
+                if (resizeMaskDrawCount >= RESIZE_MASK_DRAW_GATE &&
+                    !resizeMaskRestoreScheduled
+                ) {
+                    resizeMaskRestoreScheduled = true
+                    Choreographer.getInstance().postFrameCallback {
+                        restoreResizeAlphaMask(gen)
+                    }
                 }
             }
         }
@@ -5246,27 +5282,73 @@ class MascotService : Service() {
             // リスナーを張れなくても 300ms の保険復帰で必ず戻す
             Log.w("MascotService", "addOnDrawListener failed in beginResizeAlphaMask", e)
         }
-        handler.postDelayed({ restoreResizeAlphaMask(gen) }, 300)
+        handler.postDelayed({ restoreResizeAlphaMask(gen) }, RESIZE_MASK_INSURANCE_MS)
     }
 
-    /** subtask 1621: リサイズのマスクを解除して窓を不透明へ戻す。 */
+    /**
+     * subtask 1621: リサイズのマスクを解除して窓を不透明へ戻す。
+     * fix2 (P1): 描画走査の外（Choreographer コールバック／handler の
+     * postDelayed）からだけ呼ばれるため、ここでのリスナー除去は安全。
+     * 保険復帰の経路でもリスナーを片付ける（タイムアウトが先に走って
+     * も、後続の描画で除去の例外が起きない）。
+     * fix2 (P2): 復帰の成否は params.alpha とは別に
+     * resizeMaskRestoredGen で管理する。updateViewLayout が例外で失敗
+     * したらフラグは立たず、同じ窓・同じ世代で再試行する（回数上限
+     * つき）。再試行中も params.alpha は 1f のままだが、フラグが
+     * 立っていないため保険の早期終了は起きない。
+     */
     private fun restoreResizeAlphaMask(gen: Int) {
         if (gen != resizeMaskGen) return
-        val params = overlayParams ?: return
-        if (params.alpha == 1f) return
+        if (gen == resizeMaskRestoredGen) return
+        val params = overlayParams
+        val view = rootView
+        if (params == null || view == null) {
+            // 窓が既に無い（破棄済み）。リスナーは片付けて終わる。
+            // cancelResizeAlphaMask が通常は先に走るが、念のため。
+            resizeMaskDrawListener?.let { listener ->
+                try {
+                    view?.viewTreeObserver?.removeOnDrawListener(listener)
+                } catch (e: Exception) {
+                    // 破棄の片付けのため、失敗しても支障はない
+                }
+                resizeMaskDrawListener = null
+            }
+            return
+        }
+        resizeMaskDrawListener?.let { listener ->
+            try {
+                view.viewTreeObserver.removeOnDrawListener(listener)
+            } catch (e: Exception) {
+                // 復帰の除去で、失敗してもリスナーはフィールドから外す
+                // （後続の描画で再度除去を試みることはない）。
+            }
+            resizeMaskDrawListener = null
+        }
         params.alpha = 1f
-        val view = rootView ?: return
         try {
             windowManager?.updateViewLayout(view, params)
+            resizeMaskRestoredGen = gen
         } catch (e: Exception) {
             Log.w("MascotService", "updateViewLayout failed in restoreResizeAlphaMask", e)
+            resizeMaskRestoreAttempts++
+            if (resizeMaskRestoreAttempts <= RESIZE_MASK_MAX_RETRIES) {
+                handler.postDelayed({ restoreResizeAlphaMask(gen) }, RESIZE_MASK_RETRY_DELAY_MS)
+            } else {
+                Log.w(
+                    "MascotService",
+                    "restoreResizeAlphaMask gave up after retries (gen=$gen)"
+                )
+            }
         }
     }
 
     /**
      * subtask 1621: 窓の破棄時にマスクの復帰予約を取り消す（破棄後の
      * ビューへ復帰が飛ばないように。overlayParams 自体も破棄される
-     * ため、alpha の戻し自体は不要）。
+     * ため、alpha の戻し自体は不要）。世代を進めるため、保留中の
+     * 復帰・再試行の runnable は世代チェックで無効化される。
+     * 新しい窓は showOverlay で alpha=1f の新しい LayoutParams から
+     * 作られるため、古い復帰が新しい窓へ飛ぶことはない。
      */
     private fun cancelResizeAlphaMask() {
         resizeMaskGen++
@@ -12035,6 +12117,21 @@ class MascotService : Service() {
     companion object {
         /** v3.9.22 再レビュー修正: 解決済み要求の墓標の保持上限。 */
         private const val MAX_RESOLVED_BROWSER_ACTIONS = 128
+
+        /** subtask 1621 fix2 (P4): マスク中の窓の不透明度。0f ではなく
+         *  0.02f にする。AOSP では alpha=0 のレイヤーは入力上も不可視
+         *  になり、マスク中のタップが背面アプリへ抜ける。0.02f なら
+         *  レイヤーは入力可視のままでタップは本体へ届き、旧バッファの
+         *  残像は 2% で目には見えない。 */
+        private const val RESIZE_MASK_ALPHA = 0.02f
+        /** subtask 1621 fix2 (P3): 復帰ゲートの描画回数（2回目の描画）。 */
+        private const val RESIZE_MASK_DRAW_GATE = 2
+        /** subtask 1621 fix2: 描画が来ない異常時の保険復帰までの時間。 */
+        private const val RESIZE_MASK_INSURANCE_MS = 300L
+        /** subtask 1621 fix2 (P2): 復帰失敗時の再試行の間隔。 */
+        private const val RESIZE_MASK_RETRY_DELAY_MS = 50L
+        /** subtask 1621 fix2 (P2): 復帰失敗時の再試行の上限回数。 */
+        private const val RESIZE_MASK_MAX_RETRIES = 6
 
         /** v3.9.22 レビュー8回目修正（subtask 1118、P1-2）: 墓標1件に
          *  残す解決済みの回のキー（識別情報）の上限。 */
