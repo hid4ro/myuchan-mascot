@@ -13185,7 +13185,11 @@ class MascotService : Service() {
          *  フレーム＝デフォポーズのためループ再生でも段差が出ない。
          *  尺は約2.1秒と短いため、長尺9本の合間に短いジェスチャが
          *  挟まる形のローテーションになる。各 *2 は由来の長尺版の
-         *  直後に置いた。 */
+         *  直後に置いた。
+         *  subtask 1480（subtask 1736 で現行ラインへ移植）:
+         *  anim_work_tailgaze を作業中プールから移籍し、17本体制に
+         *  した。しっぽを気にして振り向く所作で、作業中より待機の
+         *  文脈に合う（8コマの目視で確認）。 */
         private val IDLE_POOL: List<Int> = listOf(
             R.drawable.anim_idle_main,
             R.drawable.anim_idle_eartilt,
@@ -13205,11 +13209,16 @@ class MascotService : Service() {
             // 伸び take1（220フレーム・9,167ms）と片足ちょいちょい take2
             // （230フレーム・9,583ms）。伸び take2 は控えのため入れない。
             R.drawable.anim_idle_frontpaw_stretch,
-            R.drawable.anim_idle_frontpaw_choichoi
+            R.drawable.anim_idle_frontpaw_choichoi,
+            // subtask 1480（subtask 1736 で移植）: 作業中プールから移籍。
+            R.drawable.anim_work_tailgaze
         )
 
         /** v3.0: 作業中プール。v3.5: 9本体制へ拡張（タイピング引き直しが
-         *  anim_work_main の後継。scan/tap/focus/patapata/tailgaze を追加）。 */
+         *  anim_work_main の後継。scan/tap/focus/patapata/tailgaze を追加）。
+         *  subtask 1480（subtask 1736 で現行ラインへ移植）: tailgaze を
+         *  待機プールへ移籍し、8本体制に戻す。しっぽを気にして振り向く
+         *  所作で、作業中の文脈より待機に合う。 */
         private val WORKING_POOL: List<Int> = listOf(
             R.drawable.anim_work_main,
             R.drawable.anim_work_think,
@@ -13218,8 +13227,7 @@ class MascotService : Service() {
             R.drawable.anim_work_scan,
             R.drawable.anim_work_tap,
             R.drawable.anim_work_focus,
-            R.drawable.anim_work_patapata,
-            R.drawable.anim_work_tailgaze
+            R.drawable.anim_work_patapata
         )
 
         /**
