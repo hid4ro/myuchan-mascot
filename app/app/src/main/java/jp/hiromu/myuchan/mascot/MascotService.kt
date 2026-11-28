@@ -425,6 +425,15 @@ class MascotService : Service() {
     // を呼ばないための記録（layoutGestureView の同一矩形スキップと同じ考え方）。
     // 窓の除去（removeOverlayView）で null へ戻す。
     private var lastGestureExclusionRects: List<Rect>? = null
+    // subtask 1740 (1604 指摘4): API 30+ のシステムジェスチャー帯
+    // （画面座標の [left, top, right, bottom]）の直近の取得結果と、その
+    // 取得時点の画面サイズ。ドラッグ中は applyWindowGeometry 経由で
+    // updateSystemGestureExclusion が毎フレーム呼ばれるため、
+    // maximumWindowMetrics の取得（同期 IPC）を毎回は行わず、画面サイズが
+    // 同じ間はこの記録を再利用する。readPlacementInsets の定期取得で
+    // 取得済みのインセットからも更新される。
+    private var cachedGestureBands: IntArray? = null
+    private var cachedGestureBandsScreen: Point? = null
 
     // --- v2.5: アニメーション表示（表示ウィンドウ側。タッチは受けない） ---
     /** squash（潰れ・掴み拡大）の適用先。2レイヤーを持つ枠。 */
@@ -4954,6 +4963,17 @@ class MascotService : Service() {
             return
         }
         rootView = container
+        // subtask 1740 (1604 指摘2): API 29 にはインセットの定期取得が
+        // 無いため、本体窓へインセットが配信されたタイミングでも除外
+        // 矩形を再計算する（初回表示やナビゲーション切替で、幾何更新より
+        // 後にインセットが届く場合を取りこぼさない）。インセットは
+        // 消費せずそのまま返す。
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+            container.setOnApplyWindowInsetsListener { _, insets ->
+                updateSystemGestureExclusion(insets)
+                insets
+            }
+        }
         bodyWindowBounds = null
         isOverlayShown = true
         observeBodyWindowBounds(container)
@@ -5925,69 +5945,156 @@ class MascotService : Service() {
      * を掴むスワイプがシステムの「戻る」（下の隅ではホーム）として奪われ、
      * ドラッグが始まらない。
      *
-     * 除外矩形は窓座標（＝ルートビューの座標。窓は表示枠のみのサイズで
-     * ビューが窓全体を占める）で、窓と各辺のジェスチャー領域の重なり部分
-     * だけにする。コンテナは窓内のタッチを全て消費する（透明余白も含む）
-     * ため、重なり部分は表示枠全体の帯とする。
-     *
      * 呼び出し元は applyWindowGeometry（移動・リサイズのたび）と
      * readPlacementInsets（インセット・画面サイズ変化のたび）。内容が
      * 前回と同じなら何もしない。API 29 未満では API 自体が無いため何もしない。
+     *
+     * subtask 1740（Codex レビュー 1604 の指摘対応）:
+     * - 指摘1: API 29 の systemGestureInsets は本体窓との重なりを反映した
+     *   窓座標の値で届く。画面端からの幅として扱って窓位置を差し引くと
+     *   二重に切り詰めてしまうため、届いた値をそのまま窓座標の帯として使う。
+     * - 指摘2: API 29 には定期取得が無いため、showOverlay で本体窓へ
+     *   OnApplyWindowInsetsListener を付け、インセットの配信時にも
+     *   deliveredInsets を渡してここで再計算する。
+     * - 指摘3: 除外は当たり判定（判定ビュー）の範囲とジェスチャー帯の
+     *   交差だけに絞る。窓全体を対象にすると、掴めない透明余白でも
+     *   「戻る」が抑止されてしまう。当たり範囲の変更（layoutGestureView）
+     *   からもここを呼んで追従させる。判定ビューが無い間は窓全体を対象にする。
+     * - 指摘4: API 30+ のジェスチャー帯の取得は systemGestureBands の
+     *   キャッシュ経由にし、ドラッグ中の毎フレームの同期 IPC を避ける。
      */
-    private fun updateSystemGestureExclusion() {
+    private fun updateSystemGestureExclusion(deliveredInsets: WindowInsets? = null) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val view = rootView ?: return
         val params = overlayParams ?: return
-        val wm = windowManager ?: return
         val winW = params.width
         val winH = params.height
         if (winW <= 0 || winH <= 0) return
-        // ジェスチャー領域の幅。measureSafeAreas と同じ取得元
-        // （画面全体の最大メトリクス）で、窓位置に依存しない。
-        val gestureLeft: Int
-        val gestureTop: Int
-        val gestureRight: Int
-        val gestureBottom: Int
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val gestureInsets = try {
-                wm.maximumWindowMetrics.windowInsets
-                    .getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures())
-            } catch (_: Exception) {
-                return
-            }
-            gestureLeft = gestureInsets.left
-            gestureTop = gestureInsets.top
-            gestureRight = gestureInsets.right
-            gestureBottom = gestureInsets.bottom
-        } else {
-            @Suppress("DEPRECATION")
-            val gestureInsets = view.rootWindowInsets?.systemGestureInsets ?: return
-            gestureLeft = gestureInsets.left
-            gestureTop = gestureInsets.top
-            gestureRight = gestureInsets.right
-            gestureBottom = gestureInsets.bottom
-        }
         val screen = realScreenSize()
         if (screen.x <= 0 || screen.y <= 0) return
-        val winRect = Rect(params.x, params.y, params.x + winW, params.y + winH)
+        val hit = touchHitRectInWindow(winW, winH)
         val rects = ArrayList<Rect>()
-        if (gestureLeft > 0 && winRect.left < gestureLeft) {
-            rects.add(Rect(0, 0, (gestureLeft - winRect.left).coerceIn(0, winW), winH))
-        }
-        if (gestureRight > 0 && winRect.right > screen.x - gestureRight) {
-            val start = (screen.x - gestureRight - winRect.left).coerceIn(0, winW)
-            rects.add(Rect(start, 0, winW, winH))
-        }
-        if (gestureTop > 0 && winRect.top < gestureTop) {
-            rects.add(Rect(0, 0, winW, (gestureTop - winRect.top).coerceIn(0, winH)))
-        }
-        if (gestureBottom > 0 && winRect.bottom > screen.y - gestureBottom) {
-            val top = (screen.y - gestureBottom - winRect.top).coerceIn(0, winH)
-            rects.add(Rect(0, top, winW, winH))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // 画面座標のジェスチャー帯（measureSafeAreas と同じ取得元で
+            // 窓位置に依存しない）を窓座標へ写してから当たり範囲と交差させる
+            val bands = systemGestureBands(screen) ?: return
+            val winLeft = params.x
+            val winTop = params.y
+            if (bands[0] > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect(0, 0, (bands[0] - winLeft).coerceIn(0, winW), winH),
+                    hit
+                )
+            }
+            if (bands[2] > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect((screen.x - bands[2] - winLeft).coerceIn(0, winW), 0, winW, winH),
+                    hit
+                )
+            }
+            if (bands[1] > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect(0, 0, winW, (bands[1] - winTop).coerceIn(0, winH)),
+                    hit
+                )
+            }
+            if (bands[3] > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect(0, (screen.y - bands[3] - winTop).coerceIn(0, winH), winW, winH),
+                    hit
+                )
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val gestureInsets =
+                (deliveredInsets ?: view.rootWindowInsets)?.systemGestureInsets ?: return
+            // 窓座標で届いた値をそのまま帯として使う（窓位置は差し引かない）
+            if (gestureInsets.left > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect(0, 0, gestureInsets.left.coerceAtMost(winW), winH),
+                    hit
+                )
+            }
+            if (gestureInsets.right > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect((winW - gestureInsets.right).coerceAtLeast(0), 0, winW, winH),
+                    hit
+                )
+            }
+            if (gestureInsets.top > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect(0, 0, winW, gestureInsets.top.coerceAtMost(winH)),
+                    hit
+                )
+            }
+            if (gestureInsets.bottom > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect(0, (winH - gestureInsets.bottom).coerceAtLeast(0), winW, winH),
+                    hit
+                )
+            }
         }
         if (rects == lastGestureExclusionRects) return
         lastGestureExclusionRects = rects
         view.setSystemGestureExclusionRects(ArrayList(rects))
+    }
+
+    /** 判定ビュー（MascotTouchView）の当たり範囲（窓座標）。未生成なら窓全体。 */
+    private fun touchHitRectInWindow(winW: Int, winH: Int): Rect {
+        val lp = touchView?.layoutParams as? FrameLayout.LayoutParams
+            ?: return Rect(0, 0, winW, winH)
+        val left = lp.leftMargin.coerceIn(0, winW)
+        val top = lp.topMargin.coerceIn(0, winH)
+        val right = (lp.leftMargin + lp.width).coerceIn(left, winW)
+        val bottom = (lp.topMargin + lp.height).coerceIn(top, winH)
+        return Rect(left, top, right, bottom)
+    }
+
+    /** ジェスチャー帯（窓座標）と当たり範囲の交差を、空でなければ除外矩形へ追加する。 */
+    private fun addExclusionBand(rects: ArrayList<Rect>, band: Rect, hit: Rect) {
+        val left = band.left.coerceAtLeast(hit.left)
+        val top = band.top.coerceAtLeast(hit.top)
+        val right = band.right.coerceAtMost(hit.right)
+        val bottom = band.bottom.coerceAtMost(hit.bottom)
+        if (right > left && bottom > top) {
+            rects.add(Rect(left, top, right, bottom))
+        }
+    }
+
+    /**
+     * subtask 1740 (1604 指摘4): API 30+ のシステムジェスチャー帯
+     * （画面座標の [left, top, right, bottom]）を返す。画面サイズが同じ間は
+     * 前回の取得結果を再利用し、maximumWindowMetrics の取得（同期 IPC）は
+     * 初回と画面サイズが変わった時だけにする。readPlacementInsets が
+     * 取得済みのインセットから記録を更新した場合もそちらを使う。
+     */
+    private fun systemGestureBands(screen: Point): IntArray? {
+        val cached = cachedGestureBands
+        val cachedScreen = cachedGestureBandsScreen
+        if (cached != null && cachedScreen != null &&
+            cachedScreen.x == screen.x && cachedScreen.y == screen.y
+        ) {
+            return cached
+        }
+        val wm = windowManager ?: return null
+        val fetched = try {
+            wm.maximumWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures())
+        } catch (_: Exception) {
+            return null
+        }
+        val bands = intArrayOf(fetched.left, fetched.top, fetched.right, fetched.bottom)
+        cachedGestureBands = bands
+        cachedGestureBandsScreen = Point(screen)
+        return bands
     }
 
     // ---------- v3.5.7: 小窓レイアウトの一元化 ----------
@@ -6381,6 +6488,18 @@ class MascotService : Service() {
                     val imeType = WindowInsets.Type.ime()
                     val bottom = insets.getInsets(imeType).bottom
                     val bounds = metrics.bounds
+                    // subtask 1740 (1604 指摘4): 取得済みのインセットから
+                    // ジェスチャー帯も記録しておき、この後の
+                    // updateSystemGestureExclusion での読み直し（同期 IPC）
+                    // を避ける。
+                    val gestureBands = insets.getInsetsIgnoringVisibility(
+                        WindowInsets.Type.systemGestures()
+                    )
+                    cachedGestureBands = intArrayOf(
+                        gestureBands.left, gestureBands.top,
+                        gestureBands.right, gestureBands.bottom
+                    )
+                    cachedGestureBandsScreen = Point(bounds.width(), bounds.height())
                     if (insets.isVisible(imeType) && bottom in 1..bounds.height()) {
                         metricsImeTop = bounds.bottom - bottom
                     }
@@ -8853,6 +8972,11 @@ class MascotService : Service() {
         lp.leftMargin = newLeft
         lp.topMargin = newTop
         view.layoutParams = lp
+        // subtask 1740 (1604 指摘3): 当たり範囲が変わったら除外矩形も
+        // 追従させる。待機⇔作業中などの状態切替は、applyWindowGeometry を
+        // 経由しない経路（プール切替・素材切替等）でも判定矩形だけが
+        // 変わるため、ここからも更新する（内容が同じなら何もしない）。
+        updateSystemGestureExclusion()
     }
 
     // 実画面サイズ（ステータスバー・ナビバー込み）。FLAG_LAYOUT_IN_SCREEN と基準を揃える。
