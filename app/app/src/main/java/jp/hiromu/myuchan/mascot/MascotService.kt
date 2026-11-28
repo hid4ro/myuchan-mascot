@@ -8496,6 +8496,10 @@ class MascotService : Service() {
         // v3.5.7: フェードが畳まれたので、小窓のアンカー（描画矩形）は
         // 新素材だけの矩形へ戻す
         fadingOutAssetRes = 0
+        // subtask 1746 (1744 指摘): 旧レイヤーを隠したので、判定枠も
+        // 現在の素材だけで再計算する（フェード中は fadingOutAssetRes
+        // を含めて広げていた分をここで戻す）。
+        layoutGestureView()
         // subtask 1581 工程3: 表示素材が非リリースに確定したら、
         // 拡大モードを抜ける（両レイヤーを FIT_CENTER へ戻し、窓を
         // 通常サイズへ戻す。足元が一致する設計のため跳ねない）。
@@ -8596,6 +8600,9 @@ class MascotService : Service() {
         if (!animate) {
             fadingOutAssetRes = 0
             pinSettledLayer(incomingIdx)
+            // subtask 1746 (1744 指摘): フェードなしの即時固定でも、
+            // 旧素材を含めて計算した判定枠を現在の素材だけで計算し直す
+            layoutGestureView()
             // subtask 1581 工程3: フェードなしの即時固定でも、表示素材が
             // 非リリースに確定したら拡大モードを抜ける。
             maybeExitReleaseExpanded()
@@ -8653,6 +8660,8 @@ class MascotService : Service() {
         // v3.5.7: フェードを畳んだので和集合アンカー用の旧素材も破棄する
         fadingOutAssetRes = 0
         pinSettledLayer(currentLayerIdx)
+        // subtask 1746 (1744 指摘): 旧レイヤーを隠したので判定枠も再計算する
+        layoutGestureView()
         // subtask 1581 工程3: フェードを経ずに固定し直した場合も、
         // 表示素材が非リリースなら拡大モードを抜ける。
         maybeExitReleaseExpanded()
@@ -8976,9 +8985,20 @@ class MascotService : Service() {
         // そのまま対応しないため広げない（拡大を抜ける際に再計算される）。
         // 素材切替のたびに crossfade 側から本関数が呼ばれるため、
         // tailgaze 終了後は自動で元の枠へ戻る。
-        if (!releaseExpandedActive &&
-            currentAssetRes == R.drawable.anim_work_tailgaze
-        ) {
+        // subtask 1746 (1744 指摘): クロスフェード中は旧レイヤーが下に
+        // 残って見えているため、フェードアウト中の素材
+        // （fadingOutAssetRes）も判定に含める。含めないと、tailgaze
+        // から別素材への即時クロスフェードで currentAssetRes が切り
+        // 替わった瞬間に枠が基礎枠へ戻り、フェード完了（既定250ms）
+        // まで左にはみ出して見える耳・頭が判定外になる。
+        // fadingOutAssetRes はクロスフェード開始時に旧素材が入り、
+        // 旧レイヤーを隠す経路（completeStateFade／pinCurrentAnim
+        // Layer／フェードなしの即時固定）で 0 へ戻され、その直後に
+        // 本関数で再計算されるため、フェードが畳まれた時点で枠も
+        // 現在の素材だけの形へ戻る。
+        val tailgazeVisible = currentAssetRes == R.drawable.anim_work_tailgaze ||
+            fadingOutAssetRes == R.drawable.anim_work_tailgaze
+        if (!releaseExpandedActive && tailgazeVisible) {
             val bounds = VISUAL_BOUNDS[R.drawable.anim_work_tailgaze]
             if (bounds != null && bounds[0] < rect[0]) {
                 rect[0] = bounds[0]
@@ -8986,7 +9006,14 @@ class MascotService : Service() {
         }
         val w = overlayWidthPx()
         val h = overlayHeightPx()
-        val newWidth = ((rect[2] - rect[0]) * w).toInt().coerceAtLeast(1)
+        // subtask 1746 (1744 指摘 [P3]): 右端を左端と独立に整数化し、
+        // 幅は整数化した左右座標の差から算出する。左座標と幅を別々に
+        // 切り捨てると、サイズによっては右端が 1px 内側へ寄る（例：
+        // 表示枠 79px・横補正 0 で、左端を広げた際に右端が変更前の
+        // 13+60=73px から 3+69=72px へ縮んだ）。
+        val frameLeftPx = (extraLeftPx() + (rect[0] * w + artworkOffsetX)).toInt()
+        val frameRightPx = (extraLeftPx() + (rect[2] * w + artworkOffsetX)).toInt()
+        val newWidth = (frameRightPx - frameLeftPx).coerceAtLeast(1)
         val newHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
         // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、通常枠で従来
         // どおりクランプした矩形を、拡大窓の座標へ平行移動する。
@@ -9013,8 +9040,7 @@ class MascotService : Service() {
             )
         } else {
             Pair(
-                (extraLeftPx() + (rect[0] * w + artworkOffsetX))
-                    .toInt().coerceIn(0, w - newWidth),
+                frameLeftPx.coerceIn(0, w - newWidth),
                 (extraTopPx() + (rect[1] * h + artworkOffsetY))
                     .toInt().coerceIn(0, h - newHeight)
             )
