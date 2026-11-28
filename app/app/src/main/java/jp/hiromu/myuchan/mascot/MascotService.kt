@@ -8922,6 +8922,26 @@ class MascotService : Service() {
         } else {
             floatArrayOf(TOUCH_IDLE_LEFT, TOUCH_IDLE_TOP, TOUCH_IDLE_RIGHT, TOUCH_IDLE_BOTTOM)
         }
+        // subtask 1742 (1606 指摘): tailgaze の待機プール移籍（subtask
+        // 1736）で、表示中の判定枠は待機枠（左端 0.167）になったが、
+        // tailgaze の描画は左端 0.050 まで届くため、見えている耳・頭の
+        // 一部が判定外になり入力が親ビューに吸収されていた。tailgaze
+        // 表示中だけ、判定枠の左端を描画矩形（VISUAL_BOUNDS の左端）
+        // まで広げる。他3辺は待機枠が描画を覆っている（上 0.026<=0.027、
+        // 右 0.936>=0.9321、下 0.973>=0.8986）ため変更しない。作業枠
+        // （左端 0.026）のときは min のため無変更。拡大モード中は描画が
+        // 仮想キャンバス写像（subtask 1581）で通常枠の正規化座標が
+        // そのまま対応しないため広げない（拡大を抜ける際に再計算される）。
+        // 素材切替のたびに crossfade 側から本関数が呼ばれるため、
+        // tailgaze 終了後は自動で元の枠へ戻る。
+        if (!releaseExpandedActive &&
+            currentAssetRes == R.drawable.anim_work_tailgaze
+        ) {
+            val bounds = VISUAL_BOUNDS[R.drawable.anim_work_tailgaze]
+            if (bounds != null && bounds[0] < rect[0]) {
+                rect[0] = bounds[0]
+            }
+        }
         val w = overlayWidthPx()
         val h = overlayHeightPx()
         val newWidth = ((rect[2] - rect[0]) * w).toInt().coerceAtLeast(1)
