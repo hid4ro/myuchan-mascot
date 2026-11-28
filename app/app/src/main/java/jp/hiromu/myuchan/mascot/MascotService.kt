@@ -786,6 +786,16 @@ class MascotService : Service() {
      *  させない。旧 v3.9.10 の到着モーション用ゲートの転用）。 */
     private var slideStartX = 0
     private var slideStartY = 0
+    /** subtask 1751: スライド移動中に IME・安全領域の変化を受けて
+     *  refreshImeDrivenLayout が isAuxMoving() で再評価を保留した印。
+     *  状態変化はその時点で記録済みになるため、ポーリングは二度と
+     *  再評価を呼ばない。到着（finishSlideToCorner の末尾）か割り込み
+     *  （cancelCornerSlide 後の post）で再評価する。 */
+    private var imeReevalPending = false
+    /** subtask 1751: 到着時に目標が動いていたためスライドを継続した
+     *  回数。slideToCorner の開始ごとに 0 へ戻し、上限を超えたら
+     *  即時確定へ倒す（目標が揺れ続ける異常事態の暴走防止）。 */
+    private var slideArrivalContinuationCount = 0
     // --- v3.9.22: 到着リリースの保留（subtask 1050、ハイブリッド案） ---
     /**
      * 到着リリースの再生要求（最新1件だけ保持）。フラグではなく
@@ -2647,11 +2657,21 @@ class MascotService : Service() {
         } else {
             currentCorner()
         }
+        // subtask 1751: 回転直後は論理座標が旧画面の範囲のまま残って
+        // いることがある。その座標から補間を始めると、最初のフレーム
+        // のクランプで新画面の端まで跳んで見えるため、新画面の範囲内
+        // へクランプした現在位置を始点として確定してからスライドを
+        // 始める（Codex先生レビュー subtask 1750 の指摘3）。
+        clampOverlayPosition()
         // subtask 1622: 回転後の元の隅への置き直しも、スワイプ時と同じ
         // スライド経路で滑らかに戻す（従来は moveOverlayTo の瞬間移動
         // だった）。表示中の窓の再配置なので即時配置ではなく
         // slideToCorner を使う。時間は v3.9.6 の体感（180〜340ms）。
-        slideToCorner(displayCorner, horizontalFirst = false)
+        // subtask 1751: 消滅フェード中はスライドを開始しない（従来の
+        // 開始条件は rootView の有無だけだった）。
+        if (!overlayFadingOut) {
+            slideToCorner(displayCorner, horizontalFirst = false)
+        }
         layoutAuxiliaryWindows("config-changed")
     }
 
@@ -6354,7 +6374,12 @@ class MascotService : Service() {
                 }
                 return
             }
-            if (isAuxMoving()) return
+            if (isAuxMoving()) {
+                // subtask 1751: 移動中に受けた変化は、到着または割り込み
+                // 後に再評価する（保留の印だけ立てて戻る）
+                imeReevalPending = true
+                return
+            }
             // 避難中は表示上の上の隅に留まる（小窓の矩形も再計算する）
             // v3.9.7: 安全領域の変化などで目標がずれた場合の追随も、瞬間移動
             // （moveOverlayTo）ではなく必ずスライド経路を通す。本人の
@@ -6372,7 +6397,11 @@ class MascotService : Service() {
             return
         }
         if (imeShown && !cornerIsTop(currentCorner())) {
-            if (isAuxMoving()) return
+            if (isAuxMoving()) {
+                // subtask 1751: 避難の開始が移動中で保留された印
+                imeReevalPending = true
+                return
+            }
             imeEvacuated = true
             imeEvacuationFromCorner = currentCorner()
             // v3.9.22 (subtask 1050): 避難は新しい移動のまとまり
@@ -6388,7 +6417,11 @@ class MascotService : Service() {
             )
             return
         }
-        if (isAuxMoving()) return
+        if (isAuxMoving()) {
+            // subtask 1751: 再配置が移動中で保留された印
+            imeReevalPending = true
+            return
+        }
         val corner = currentCorner()
         val cp = cornerPoint(corner)
         if (cp.first != logicalX || cp.second != logicalY) {
@@ -9456,6 +9489,9 @@ class MascotService : Service() {
         cancelCornerSlide(preserveRelease = true)
         slideStartX = logicalX
         slideStartY = logicalY
+        // subtask 1751: 到着時の目標変更によるスライド継続は、この
+        // スライドの到着で数え直す
+        slideArrivalContinuationCount = 0
         slideFinalCorner = targetCorner
         slideTemporary = temporary
         slideImeVariant = useImeEvacVariant
@@ -9588,9 +9624,13 @@ class MascotService : Service() {
         val arrivedId = slideArrivalId
         slideArrivalId = 0L
         val arrivedImeVariant = slideImeVariant
+        // subtask 1751: 到着確定で目標が動いていた場合に、スライド継続
+        // 側で一時移動の印を復元するために控える
+        val arrivedTemporary = slideTemporary
         arrivalFinishInProgress = true
-        // 到着時には移動を確定する。途中でIMEや画面領域が変わっても、
-        // 目標との差を再びアニメーション区間へ追加しない。
+        // 到着時には移動を確定する。目標との差が丸め誤差の範囲なら
+        // 即時確定し、移動中に目標自体が動いていた場合は下の分岐で
+        // スライドを継続する（subtask 1751）。
         slideFinalCorner = -1
         slideAxis = null
         val temporaryArrival = slideTemporary || imeEvacuated
@@ -9602,10 +9642,41 @@ class MascotService : Service() {
             layoutGestureView()
         }
         val cp = cornerPoint(target)
-        if (cp.first == logicalX && cp.second == logicalY) {
-            layoutAuxiliaryWindows("corner-arrived")
-        } else {
-            moveOverlayTo(cp.first, cp.second)
+        val settleDx = cp.first - logicalX
+        val settleDy = cp.second - logicalY
+        when {
+            settleDx == 0 && settleDy == 0 ->
+                layoutAuxiliaryWindows("corner-arrived")
+            (kotlin.math.abs(settleDx) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
+                kotlin.math.abs(settleDy) <= ARRIVAL_SETTLE_TOLERANCE_PX) ||
+                slideArrivalContinuationCount >= MAX_ARRIVAL_CONTINUATIONS ->
+                // 丸め誤差の範囲（補間の roundToInt と cornerPoint の
+                // dp 換算で各軸2px以内）は従来どおり即時確定する。
+                // 継続回数の上限を超えた場合も、目標が揺れ続けて
+                // いる異常事態として即時確定へ倒す。
+                moveOverlayTo(cp.first, cp.second)
+            else -> {
+                // subtask 1751: 移動中にシステムバーやカットアウトが
+                // 変わり、目標の隅自体が動いていた。到着として確定
+                // せず、現在位置から新しい目標へスライドを継続する
+                // （Codex先生レビュー subtask 1750 の指摘2）。到着
+                // 処理（遅延素材の消費など）は継続先の到着で行う
+                // ため、ここでは到着の印を戻して区間だけを積み直す。
+                slideArrivalContinuationCount++
+                arrivalFinishInProgress = false
+                slideFinalCorner = target
+                slideTemporary = arrivedTemporary
+                slideArrivalId = arrivedId
+                Log.d(
+                    "SlideMotion",
+                    "continue to updated target=$target" +
+                        " dx=$settleDx dy=$settleDy" +
+                        " count=$slideArrivalContinuationCount"
+                )
+                slideSegments.add(cp.first to cp.second)
+                startNextSlideSegment()
+                return
+            }
         }
         scheduleCornerAuxRelayout()
         // v3.9.8: スライド中に遅延した表示更新を到着後に適用する
@@ -9817,6 +9888,15 @@ class MascotService : Service() {
             ) {
                 refreshAnimState()
             }
+        }
+        // subtask 1751: スライド中に IME・安全領域が変わり、再評価が
+        // 保留されていた場合は、到着処理を終えたこの時点で再評価する
+        // （Codex先生レビュー subtask 1750 の指摘1）。保留の印は
+        // refreshImeDrivenLayout が isAuxMoving() で戻る時に立てる。
+        if (imeReevalPending) {
+            imeReevalPending = false
+            Log.d("ImeLayout", "reevaluate after arrival target=$target")
+            refreshImeDrivenLayout("slide-arrival")
         }
     }
 
@@ -10093,6 +10173,23 @@ class MascotService : Service() {
             // v3.9.20 (subtask 942): 破棄した結果、現在のリリースが完了不能に
             // なっていたら復帰処理へ合流させる（P1-1／P1-2 の保険）
             ensureReleaseNotStuck("cancelCornerSlide")
+        }
+        // subtask 1751: 割り込みでスライドが止まった場合も、移動中に
+        // 保留された IME・安全領域の再評価を取りこぼさない。この場で
+        // 直接呼ぶと slideToCorner 経由の再入と競合するため、メイン
+        // スレッドへ post し、落ち着いた時点で移動中でなければ再評価
+        // する。直後に新しいスライドが始まっている場合は、その到着時
+        // の再評価（finishSlideToCorner 末尾）へ譲る。
+        if (imeReevalPending) {
+            handler.post {
+                if (imeReevalPending && !isAuxMoving() &&
+                    !pinchOrResizeActive
+                ) {
+                    imeReevalPending = false
+                    Log.d("ImeLayout", "reevaluate after slide cancel")
+                    refreshImeDrivenLayout("slide-cancel")
+                }
+            }
         }
     }
 
@@ -12739,6 +12836,15 @@ class MascotService : Service() {
          *  実移動距離（dp）。IME開閉に伴う追随の微小スライドでは発火
          *  させない（旧・到着モーションの下限 24dp を踏襲。subtask 922）。 */
         private const val RELEASE_MOTION_MIN_TRAVEL_DP = 24
+        /** subtask 1751: 到着確定で即時反映してよい、目標との差の上限
+         *  （px、各軸）。補間の roundToInt と cornerPoint の dp 換算の
+         *  丸め誤差は各軸2px以内に収まるため、これを超える差は
+         *  「移動中に目標の隅自体が動いた」とみなしてスライドを
+         *  継続する（Codex先生レビュー subtask 1750 の指摘2）。 */
+        private const val ARRIVAL_SETTLE_TOLERANCE_PX = 2
+        /** subtask 1751: 目標変更による到着スライド継続の上限回数。
+         *  超えた場合は目標が揺れ続ける異常事態として即時確定へ倒す。 */
+        private const val MAX_ARRIVAL_CONTINUATIONS = 3
         /** v3.9.6: 同一ファイル名のダウンロード完了を二重表示しない間隔（subtask 278）。 */
         private const val DOWNLOAD_DEDUPE_WINDOW_MS = 600_000L
 
