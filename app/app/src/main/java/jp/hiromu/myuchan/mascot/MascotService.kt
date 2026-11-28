@@ -2645,7 +2645,15 @@ class MascotService : Service() {
         if (rootView == null) return
         cancelCornerSlide()
         lastInsetSafeAreas = null
+        // subtask 1753: 回転処理が IME の変化を最初に取り込んだ場合も、
+        // スライド到着後の再評価へ渡す（Codex先生レビュー subtask 1752
+        // の要修正1）。この経路では refreshImeDrivenLayout の保留印が
+        // 立たないため、imeTopPx の変化をここで検出して印を立てる。
+        // 次のポーリングは同じ値を変化なしと読むため、ここで渡さなけ
+        // れば、下の隅へのスライドが到着しても避難が抜けたままになる。
+        val imeTopBeforeConfigChange = imeTopPx
         readPlacementInsets()
+        if (imeTopPx != imeTopBeforeConfigChange) imeReevalPending = true
         val displayCorner = if (imeEvacuated) {
             if (imeTopPx == null) {
                 imeEvacuated = false
@@ -3973,6 +3981,11 @@ class MascotService : Service() {
         handler.removeCallbacks(placementInsetsPoll)
         // v3.9.22 (subtask 1050): 窓の破棄では到着リリースの保留も破棄する
         pendingArrivalRelease = null
+        // subtask 1753: IME・安全領域の再評価の保留も、窓の破棄で明示的
+        // に片付ける（Codex先生レビュー subtask 1752 の要修正2。到着
+        // リリースの保留と同じ扱い。復帰は新しい窓で始まるため、古い
+        // 保留を持ち越さない）
+        imeReevalPending = false
         cancelReactHop()
         // v3.6.4: 復帰後の再配置の予約が残っていたら取り消す
         cancelAuxRelayoutRequest()
@@ -4144,6 +4157,23 @@ class MascotService : Service() {
         startBreathing()
         // v2.6: 判定ビューはコンテナの子として残っているため、無効化を解除するだけ
         touchView?.isEnabled = true
+        // subtask 1753: 消滅フェード中に消費できなかった IME・安全領域
+        // の再評価の保留は、同じ窓の復帰時にここで拾う（Codex先生
+        // レビュー subtask 1752 の要修正2）。呼び戻し側が続けて
+        // スライドを始める場合は移動中として印を残し、その到着時の
+        // 再評価へ譲る。窓を破棄する場合は removeOverlayView が印を
+        // 片付ける。
+        if (imeReevalPending) {
+            handler.post {
+                if (imeReevalPending && rootView != null && isOverlayShown &&
+                    !isAuxMoving() && !pinchOrResizeActive
+                ) {
+                    imeReevalPending = false
+                    Log.d("ImeLayout", "reevaluate after fade restore")
+                    refreshImeDrivenLayout("fade-restore")
+                }
+            }
+        }
     }
 
     /**
@@ -9628,55 +9658,67 @@ class MascotService : Service() {
         // 側で一時移動の印を復元するために控える
         val arrivedTemporary = slideTemporary
         arrivalFinishInProgress = true
-        // 到着時には移動を確定する。目標との差が丸め誤差の範囲なら
-        // 即時確定し、移動中に目標自体が動いていた場合は下の分岐で
-        // スライドを継続する（subtask 1751）。
+        // 到着時には移動を確定する。まず継続（追加区間）の要否を判定し、
+        // 最終確定の場合だけ隅の保存と配置切り替えを行ってから、目標
+        // との差が丸め誤差の範囲なら即時確定する（subtask 1751・1753）。
         slideFinalCorner = -1
         slideAxis = null
         val temporaryArrival = slideTemporary || imeEvacuated
         slideTemporary = false
+        val cp = cornerPoint(target)
+        val settleDx = cp.first - logicalX
+        val settleDy = cp.second - logicalY
+        // subtask 1753: 継続の要否を先に判定する（Codex先生レビュー
+        // subtask 1752 の要修正3）。従来は目標との差を調べる前に
+        // cornerId と Prefs を保存し、素材とタッチ領域の配置も切り替え
+        // ていたため、追加区間の移動中に掴み直したり退避したりすると、
+        // 最終到着前に新しい隅が保存済みになった。隅の保存と配置切り
+        // 替えは、最終確定の時にだけ行う。
+        val settlesHere = (settleDx == 0 && settleDy == 0) ||
+            (kotlin.math.abs(settleDx) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
+                kotlin.math.abs(settleDy) <= ARRIVAL_SETTLE_TOLERANCE_PX) ||
+            slideArrivalContinuationCount >= MAX_ARRIVAL_CONTINUATIONS
+        if (!settlesHere) {
+            // subtask 1751: 移動中にシステムバーやカットアウトが
+            // 変わり、目標の隅自体が動いていた。到着として確定
+            // せず、現在位置から新しい目標へスライドを継続する
+            // （Codex先生レビュー subtask 1750 の指摘2）。到着
+            // 処理（遅延素材の消費など）は継続先の到着で行う
+            // ため、ここでは到着の印を戻して区間だけを積み直す。
+            // 隅の保存と配置切り替えは行わない（subtask 1753）。
+            slideArrivalContinuationCount++
+            arrivalFinishInProgress = false
+            slideFinalCorner = target
+            slideTemporary = arrivedTemporary
+            slideArrivalId = arrivedId
+            Log.d(
+                "SlideMotion",
+                "continue to updated target=$target" +
+                    " dx=$settleDx dy=$settleDy" +
+                    " count=$slideArrivalContinuationCount"
+            )
+            slideSegments.add(cp.first to cp.second)
+            startNextSlideSegment()
+            return
+        }
+        // 最終確定: ここで初めて隅を保存し、素材とタッチ領域の配置を
+        // 切り替える（subtask 1753）。
         if (!temporaryArrival && cornerId != target) {
             cornerId = target
             Prefs.setCornerId(this, target)
             layoutMascotArtwork()
             layoutGestureView()
         }
-        val cp = cornerPoint(target)
-        val settleDx = cp.first - logicalX
-        val settleDy = cp.second - logicalY
         when {
             settleDx == 0 && settleDy == 0 ->
                 layoutAuxiliaryWindows("corner-arrived")
-            (kotlin.math.abs(settleDx) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
-                kotlin.math.abs(settleDy) <= ARRIVAL_SETTLE_TOLERANCE_PX) ||
-                slideArrivalContinuationCount >= MAX_ARRIVAL_CONTINUATIONS ->
+            else ->
                 // 丸め誤差の範囲（補間の roundToInt と cornerPoint の
                 // dp 換算で各軸2px以内）は従来どおり即時確定する。
                 // 継続回数の上限を超えた場合も、目標が揺れ続けて
-                // いる異常事態として即時確定へ倒す。
+                // いる異常事態として即時確定へ倒す（上の settlesHere
+                // 判定で最終確定に倒れている）。
                 moveOverlayTo(cp.first, cp.second)
-            else -> {
-                // subtask 1751: 移動中にシステムバーやカットアウトが
-                // 変わり、目標の隅自体が動いていた。到着として確定
-                // せず、現在位置から新しい目標へスライドを継続する
-                // （Codex先生レビュー subtask 1750 の指摘2）。到着
-                // 処理（遅延素材の消費など）は継続先の到着で行う
-                // ため、ここでは到着の印を戻して区間だけを積み直す。
-                slideArrivalContinuationCount++
-                arrivalFinishInProgress = false
-                slideFinalCorner = target
-                slideTemporary = arrivedTemporary
-                slideArrivalId = arrivedId
-                Log.d(
-                    "SlideMotion",
-                    "continue to updated target=$target" +
-                        " dx=$settleDx dy=$settleDy" +
-                        " count=$slideArrivalContinuationCount"
-                )
-                slideSegments.add(cp.first to cp.second)
-                startNextSlideSegment()
-                return
-            }
         }
         scheduleCornerAuxRelayout()
         // v3.9.8: スライド中に遅延した表示更新を到着後に適用する
@@ -10180,10 +10222,16 @@ class MascotService : Service() {
         // スレッドへ post し、落ち着いた時点で移動中でなければ再評価
         // する。直後に新しいスライドが始まっている場合は、その到着時
         // の再評価（finishSlideToCorner 末尾）へ譲る。
+        // subtask 1753: 保留は表示中に再評価できる時点でだけ消費する
+        // （Codex先生レビュー subtask 1752 の要修正2）。割り込み直後に
+        // 手動退避などで非表示になると、従来は post 先で印だけ下ろして
+        // refreshImeDrivenLayout が非表示ガードで戻り、保留が捨てられ
+        // ていた。非表示の間は印を残し、同じ窓の復帰時
+        // （restoreFadingOverlay）に拾い直す。
         if (imeReevalPending) {
             handler.post {
-                if (imeReevalPending && !isAuxMoving() &&
-                    !pinchOrResizeActive
+                if (imeReevalPending && rootView != null && isOverlayShown &&
+                    !isAuxMoving() && !pinchOrResizeActive
                 ) {
                     imeReevalPending = false
                     Log.d("ImeLayout", "reevaluate after slide cancel")
