@@ -884,6 +884,31 @@ class MascotService : Service() {
             handler.postDelayed(this, IME_POLL_INTERVAL_MS)
         }
     }
+    // subtask 1743 (1741 レビュー指摘2): API 29 では、窓が静止して
+    // ジェスチャー帯だけが変わると（ナビゲーション方式の切替等）、
+    // AOSP の既定モードでは ViewRootImpl.notifyInsetsChanged が
+    // 再配信を予約せずに戻るため、showOverlay で付けた
+    // OnApplyWindowInsetsListener が呼ばれず、除外矩形が古いまま
+    // 残り得る。定期取得（placementInsetsPoll）は API 30+ 限定で
+    // API 29 では動かない。そこで API 29 のときだけ、低頻度で
+    // 本体窓へ requestApplyInsets を掛け、インセットの再配信自体を
+    // 起こす。再計算は配信を受けたリスナー側
+    // （updateSystemGestureExclusion）が担い、内容が同じなら
+    // setSystemGestureExclusionRects は呼ばれない。
+    // 間隔は、ナビゲーション方式の切替が稀な設定変更であり、
+    // 切替後に設定画面を出てマスコットへ触るまでの間に追いつけば
+    // 足りることから 2 秒とした（250ms の配置ポーリングより十分
+    // 軽く、定常時のコストは再配信＋矩形比較だけ）。
+    private val gestureInsetsRedispatchPoll = object : Runnable {
+        override fun run() {
+            val view = rootView ?: return
+            if (!isOverlayShown) return
+            if (view.display?.state == Display.STATE_ON) {
+                view.requestApplyInsets()
+            }
+            handler.postDelayed(this, GESTURE_INSETS_REDISPATCH_INTERVAL_MS)
+        }
+    }
     private val imeRepositoryListener: () -> Unit = {
         handler.post {
             if (isOverlayShown && readPlacementInsets()) refreshImeDrivenLayout("a11y")
@@ -3965,6 +3990,7 @@ class MascotService : Service() {
         overlayFadingOut = false
         isOverlayShown = false
         handler.removeCallbacks(placementInsetsPoll)
+        handler.removeCallbacks(gestureInsetsRedispatchPoll)
         // v3.9.22 (subtask 1050): 窓の破棄では到着リリースの保留も破棄する
         pendingArrivalRelease = null
         cancelReactHop()
@@ -4057,6 +4083,7 @@ class MascotService : Service() {
         overlayFadingOut = true
         isOverlayShown = false
         handler.removeCallbacks(placementInsetsPoll)
+        handler.removeCallbacks(gestureInsetsRedispatchPoll)
         val gen = ++overlayTransitionGen
         val wasCompleting = browserCompletionPlaying
         cancelReactHop()
@@ -4112,6 +4139,7 @@ class MascotService : Service() {
         isOverlayShown = true
         readPlacementInsets()
         startPlacementInsetsPolling()
+        startGestureInsetsRedispatchPolling()
         // v2.5.2: 消滅フェードを跨いだ復帰でも、表示レイヤーの alpha 類が
         // 中間値で残らないよう現在の状態で表示を張り直す（幽霊化対策。
         // v2.5.1 の pinMascotLayerStates の後継処理）。復帰時はフェードしない。
@@ -4968,6 +4996,9 @@ class MascotService : Service() {
         // 矩形を再計算する（初回表示やナビゲーション切替で、幾何更新より
         // 後にインセットが届く場合を取りこぼさない）。インセットは
         // 消費せずそのまま返す。
+        // subtask 1743 (1741 指摘2): 静止したままジェスチャー帯だけが
+        // 変わる場合は配信自体が起きないため、再配信ポーリング
+        // （startGestureInsetsRedispatchPolling）も併せて開始する。
         if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
             container.setOnApplyWindowInsetsListener { _, insets ->
                 updateSystemGestureExclusion(insets)
@@ -4978,6 +5009,7 @@ class MascotService : Service() {
         isOverlayShown = true
         observeBodyWindowBounds(container)
         startPlacementInsetsPolling()
+        startGestureInsetsRedispatchPolling()
         // v3.0: 現在の状態プールを解決し、最初の素材を確定表示する（初回は
         // フェードなし）。初回だけは従来どおり同期デコードし、以降の切替・
         // ローテーションは全てバックグラウンドデコードで行う。
@@ -6470,6 +6502,16 @@ class MascotService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             handler.removeCallbacks(placementInsetsPoll)
             handler.postDelayed(placementInsetsPoll, IME_POLL_INTERVAL_MS)
+        }
+    }
+
+    /** subtask 1743: API 29 専用のインセット再配信ポーリングを開始する。 */
+    private fun startGestureInsetsRedispatchPolling() {
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+            handler.removeCallbacks(gestureInsetsRedispatchPoll)
+            handler.postDelayed(
+                gestureInsetsRedispatchPoll, GESTURE_INSETS_REDISPATCH_INTERVAL_MS
+            )
         }
     }
 
@@ -13016,6 +13058,8 @@ class MascotService : Service() {
         /** v3.9.22 (subtask 1051): 仮抑制の安全網の期限。 */
         private const val PROVISIONAL_SUPPRESS_TIMEOUT_MS = 4_000L
         private const val IME_POLL_INTERVAL_MS = 250L
+        /** subtask 1743: API 29 のインセット再配信ポーリングの間隔。 */
+        private const val GESTURE_INSETS_REDISPATCH_INTERVAL_MS = 2_000L
 
         /**
          * v3.9.19: 通知リスナーの健全性チェックの間隔（subtask 936）。
