@@ -420,6 +420,11 @@ class MascotService : Service() {
     private val artworkEnvelope = RectF()
     private val transformedArtwork = RectF()
     private var overlayParams: WindowManager.LayoutParams? = null
+    // subtask 1458: 直近に本体窓のルートビューへ設定したシステムジェスチャー
+    // 除外矩形。内容が変わらない呼び出しでは setSystemGestureExclusionRects
+    // を呼ばないための記録（layoutGestureView の同一矩形スキップと同じ考え方）。
+    // 窓の除去（removeOverlayView）で null へ戻す。
+    private var lastGestureExclusionRects: List<Rect>? = null
 
     // --- v2.5: アニメーション表示（表示ウィンドウ側。タッチは受けない） ---
     /** squash（潰れ・掴み拡大）の適用先。2レイヤーを持つ枠。 */
@@ -4010,6 +4015,10 @@ class MascotService : Service() {
             }
         }
         rootView = null
+        // subtask 1458: 除去したビューの除外矩形の記録を捨てる。
+        // 次に作るビューは除外未設定のため、キャッシュが残ると
+        // 設定がスキップされてしまう。
+        lastGestureExclusionRects = null
         bodyWindowBounds = null
         artworkContainer = null
         animWrap = null
@@ -5900,9 +5909,85 @@ class MascotService : Service() {
             return
         }
         layoutGestureView()
+        // subtask 1458: 窓の移動・リサイズに除外範囲を追従させる
+        updateSystemGestureExclusion()
         layoutAuxiliaryWindows("geometry")
         // v3.6.1: 位置・サイズが変わったら半透明化の条件も変わる
         updateTopFade()
+    }
+
+    /**
+     * subtask 1458: 本体窓にシステムジェスチャー除外を設定する。
+     *
+     * マスコットは本体用の安全領域（systemBars＋displayCutout のみ。
+     * systemGestures を含まない）の隅に置かれるため、画面端のシステム
+     * ジェスチャー領域と重なる。除外を設定しないと、画面端からマスコット
+     * を掴むスワイプがシステムの「戻る」（下の隅ではホーム）として奪われ、
+     * ドラッグが始まらない。
+     *
+     * 除外矩形は窓座標（＝ルートビューの座標。窓は表示枠のみのサイズで
+     * ビューが窓全体を占める）で、窓と各辺のジェスチャー領域の重なり部分
+     * だけにする。コンテナは窓内のタッチを全て消費する（透明余白も含む）
+     * ため、重なり部分は表示枠全体の帯とする。
+     *
+     * 呼び出し元は applyWindowGeometry（移動・リサイズのたび）と
+     * readPlacementInsets（インセット・画面サイズ変化のたび）。内容が
+     * 前回と同じなら何もしない。API 29 未満では API 自体が無いため何もしない。
+     */
+    private fun updateSystemGestureExclusion() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val view = rootView ?: return
+        val params = overlayParams ?: return
+        val wm = windowManager ?: return
+        val winW = params.width
+        val winH = params.height
+        if (winW <= 0 || winH <= 0) return
+        // ジェスチャー領域の幅。measureSafeAreas と同じ取得元
+        // （画面全体の最大メトリクス）で、窓位置に依存しない。
+        val gestureLeft: Int
+        val gestureTop: Int
+        val gestureRight: Int
+        val gestureBottom: Int
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val gestureInsets = try {
+                wm.maximumWindowMetrics.windowInsets
+                    .getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures())
+            } catch (_: Exception) {
+                return
+            }
+            gestureLeft = gestureInsets.left
+            gestureTop = gestureInsets.top
+            gestureRight = gestureInsets.right
+            gestureBottom = gestureInsets.bottom
+        } else {
+            @Suppress("DEPRECATION")
+            val gestureInsets = view.rootWindowInsets?.systemGestureInsets ?: return
+            gestureLeft = gestureInsets.left
+            gestureTop = gestureInsets.top
+            gestureRight = gestureInsets.right
+            gestureBottom = gestureInsets.bottom
+        }
+        val screen = realScreenSize()
+        if (screen.x <= 0 || screen.y <= 0) return
+        val winRect = Rect(params.x, params.y, params.x + winW, params.y + winH)
+        val rects = ArrayList<Rect>()
+        if (gestureLeft > 0 && winRect.left < gestureLeft) {
+            rects.add(Rect(0, 0, (gestureLeft - winRect.left).coerceIn(0, winW), winH))
+        }
+        if (gestureRight > 0 && winRect.right > screen.x - gestureRight) {
+            val start = (screen.x - gestureRight - winRect.left).coerceIn(0, winW)
+            rects.add(Rect(start, 0, winW, winH))
+        }
+        if (gestureTop > 0 && winRect.top < gestureTop) {
+            rects.add(Rect(0, 0, winW, (gestureTop - winRect.top).coerceIn(0, winH)))
+        }
+        if (gestureBottom > 0 && winRect.bottom > screen.y - gestureBottom) {
+            val top = (screen.y - gestureBottom - winRect.top).coerceIn(0, winH)
+            rects.add(Rect(0, top, winW, winH))
+        }
+        if (rects == lastGestureExclusionRects) return
+        lastGestureExclusionRects = rects
+        view.setSystemGestureExclusionRects(ArrayList(rects))
     }
 
     // ---------- v3.5.7: 小窓レイアウトの一元化 ----------
@@ -6312,7 +6397,13 @@ class MascotService : Service() {
             null
         }
         val top = metricsImeTop ?: a11yImeTop
-        if (imeTopPx == top) return safeChanged
+        if (imeTopPx == top) {
+            // subtask 1458: インセット変化（ジェスチャー操作の切替等）でも
+            // 除外範囲を追従させる。窓が動かない場合は applyWindowGeometry
+            // が走らないため、ここで更新する（内容が同じなら何もしない）。
+            updateSystemGestureExclusion()
+            return safeChanged
+        }
         imeTopPx = top
         val source = when {
             metricsImeTop != null -> "display-metrics"
@@ -6320,6 +6411,7 @@ class MascotService : Service() {
             else -> "none"
         }
         Log.d("ImeLayout", "source=$source topPx=$top")
+        updateSystemGestureExclusion()
         return true
     }
 
