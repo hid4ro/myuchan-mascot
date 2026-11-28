@@ -8998,22 +8998,41 @@ class MascotService : Service() {
         // 現在の素材だけの形へ戻る。
         val tailgazeVisible = currentAssetRes == R.drawable.anim_work_tailgaze ||
             fadingOutAssetRes == R.drawable.anim_work_tailgaze
+        // subtask 1748 (1747 指摘 [P3]): 基礎枠は従来式（subtask 1743
+        // 時点）のまま先に確定し、tailgaze で左端を広げるときだけ、
+        // 基礎枠の右端を固定して幅を再計算する。1746 では右端の独立
+        // 整数化（右端を左端と独立に整数化し、幅を左右座標の差から
+        // 算出）を全状態へ適用したため、広げていない通常枠でも
+        // サイズによって右端が 1px 外へ広がる差分が出た（例：表示枠
+        // 幅 100px・横補正 0 で、待機枠の右端が 92px→93px、作業枠が
+        // 96px→97px）。広げた場合に限れば、79px の例でも右端は
+        // 基礎枠の 73px に固定され、1746 の修正（縮みの解消）は
+        // そのまま保たれる。
+        val baseRectLeft = rect[0]
+        var tailgazeWidened = false
         if (!releaseExpandedActive && tailgazeVisible) {
             val bounds = VISUAL_BOUNDS[R.drawable.anim_work_tailgaze]
             if (bounds != null && bounds[0] < rect[0]) {
                 rect[0] = bounds[0]
+                tailgazeWidened = true
             }
         }
         val w = overlayWidthPx()
         val h = overlayHeightPx()
-        // subtask 1746 (1744 指摘 [P3]): 右端を左端と独立に整数化し、
-        // 幅は整数化した左右座標の差から算出する。左座標と幅を別々に
-        // 切り捨てると、サイズによっては右端が 1px 内側へ寄る（例：
-        // 表示枠 79px・横補正 0 で、左端を広げた際に右端が変更前の
-        // 13+60=73px から 3+69=72px へ縮んだ）。
+        // 基礎枠（従来式）: 左端と幅をそれぞれ切り捨て、クランプ後の
+        // 左端に幅を足した右端までをここで確定する。
+        val baseLeftPx = (extraLeftPx() + (baseRectLeft * w + artworkOffsetX)).toInt()
+        val baseWidth = ((rect[2] - baseRectLeft) * w).toInt().coerceAtLeast(1)
+        val baseRightPx = baseLeftPx.coerceIn(0, w - baseWidth) + baseWidth
         val frameLeftPx = (extraLeftPx() + (rect[0] * w + artworkOffsetX)).toInt()
-        val frameRightPx = (extraLeftPx() + (rect[2] * w + artworkOffsetX)).toInt()
-        val newWidth = (frameRightPx - frameLeftPx).coerceAtLeast(1)
+        // 広げたときだけ右端を基礎枠に固定して幅を引き直し、
+        // 広げていないときは基礎枠の幅そのものを使う（親コミットと
+        // 完全一致）。
+        val newWidth = if (tailgazeWidened) {
+            (baseRightPx - frameLeftPx).coerceAtLeast(1)
+        } else {
+            baseWidth
+        }
         val newHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
         // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、通常枠で従来
         // どおりクランプした矩形を、拡大窓の座標へ平行移動する。
