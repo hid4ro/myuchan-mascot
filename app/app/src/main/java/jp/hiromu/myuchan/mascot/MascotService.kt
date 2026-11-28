@@ -786,11 +786,7 @@ class MascotService : Service() {
      *  させない。旧 v3.9.10 の到着モーション用ゲートの転用）。 */
     private var slideStartX = 0
     private var slideStartY = 0
-    /** subtask 1751: スライド移動中に IME・安全領域の変化を受けて
-     *  refreshImeDrivenLayout が isAuxMoving() で再評価を保留した印。
-     *  状態変化はその時点で記録済みになるため、ポーリングは二度と
-     *  再評価を呼ばない。到着（finishSlideToCorner の末尾）か割り込み
-     *  （cancelCornerSlide 後の post）で再評価する。 */
+    /** 最新の IME・安全領域を、窓の配置に反映するまで保持する印。 */
     private var imeReevalPending = false
     /** subtask 1751: 到着時に目標が動いていたためスライドを継続した
      *  回数。slideToCorner の開始ごとに 0 へ戻し、上限を超えたら
@@ -874,7 +870,8 @@ class MascotService : Service() {
         override fun run() {
             val view = rootView ?: return
             if (!isOverlayShown) return
-            if (view.display?.state == Display.STATE_ON && readPlacementInsets()) {
+            if (view.display?.state == Display.STATE_ON) {
+                readPlacementInsets()
                 refreshImeDrivenLayout("display-insets")
             }
             handler.postDelayed(this, IME_POLL_INTERVAL_MS)
@@ -882,7 +879,10 @@ class MascotService : Service() {
     }
     private val imeRepositoryListener: () -> Unit = {
         handler.post {
-            if (isOverlayShown && readPlacementInsets()) refreshImeDrivenLayout("a11y")
+            if (isOverlayShown) {
+                readPlacementInsets()
+                refreshImeDrivenLayout("a11y")
+            }
         }
     }
 
@@ -2188,6 +2188,7 @@ class MascotService : Service() {
                 if (rootView != null && isOverlayShown) {
                     readPlacementInsets()
                     layoutAuxiliaryWindows("screen-on")
+                    refreshImeDrivenLayout("screen-on")
                 }
             }
         }
@@ -2645,15 +2646,7 @@ class MascotService : Service() {
         if (rootView == null) return
         cancelCornerSlide()
         lastInsetSafeAreas = null
-        // subtask 1753: 回転処理が IME の変化を最初に取り込んだ場合も、
-        // スライド到着後の再評価へ渡す（Codex先生レビュー subtask 1752
-        // の要修正1）。この経路では refreshImeDrivenLayout の保留印が
-        // 立たないため、imeTopPx の変化をここで検出して印を立てる。
-        // 次のポーリングは同じ値を変化なしと読むため、ここで渡さなけ
-        // れば、下の隅へのスライドが到着しても避難が抜けたままになる。
-        val imeTopBeforeConfigChange = imeTopPx
         readPlacementInsets()
-        if (imeTopPx != imeTopBeforeConfigChange) imeReevalPending = true
         val displayCorner = if (imeEvacuated) {
             if (imeTopPx == null) {
                 imeEvacuated = false
@@ -4157,23 +4150,8 @@ class MascotService : Service() {
         startBreathing()
         // v2.6: 判定ビューはコンテナの子として残っているため、無効化を解除するだけ
         touchView?.isEnabled = true
-        // subtask 1753: 消滅フェード中に消費できなかった IME・安全領域
-        // の再評価の保留は、同じ窓の復帰時にここで拾う（Codex先生
-        // レビュー subtask 1752 の要修正2）。呼び戻し側が続けて
-        // スライドを始める場合は移動中として印を残し、その到着時の
-        // 再評価へ譲る。窓を破棄する場合は removeOverlayView が印を
-        // 片付ける。
-        if (imeReevalPending) {
-            handler.post {
-                if (imeReevalPending && rootView != null && isOverlayShown &&
-                    !isAuxMoving() && !pinchOrResizeActive
-                ) {
-                    imeReevalPending = false
-                    Log.d("ImeLayout", "reevaluate after fade restore")
-                    refreshImeDrivenLayout("fade-restore")
-                }
-            }
-        }
+        // 呼び戻し側が続けてスライドを始めた場合は、その到着時に再評価する。
+        postImeLayoutReevaluation("fade-restore")
     }
 
     /**
@@ -4651,10 +4629,10 @@ class MascotService : Service() {
             // v3.9.22 (subtask 1051): 復帰時はその時点のIME状態を読んで、
             // 保存済みの隅から表示位置を一度だけ計算し直す（前面抑制は
             // IME避難より優先し、抑制中に進んだ避難・復帰はここで揃える）
-            refreshImeDrivenLayout("restore")
+            refreshImeDrivenLayout("restore", force = true)
         } else if (overlayFadingOut) {
             restoreFadingOverlay() // v2.3: 消滅フェード中なら取り消して復帰
-            refreshImeDrivenLayout("restore")
+            refreshImeDrivenLayout("restore", force = true)
         } else {
             // v3.6.4: View が残ったままの復帰経路。従来はここで何もせず、
             // 小窓の再配置が呼ばれないままになる穴があった（仕様書 §48）。
@@ -5035,6 +5013,7 @@ class MascotService : Service() {
             requestAuxRelayoutAfterRestore()
             // v2.3: フェードイン（＋わずかなスケールアップ）。呼吸は完了後に合流する
             playAppearTransition(container)
+            refreshImeDrivenLayout("show")
         }
     }
 
@@ -6331,8 +6310,8 @@ class MascotService : Service() {
         }
     }
 
-    /** 配置に使う安全領域とIME上端を更新し、変化した場合だけ true を返す。 */
-    private fun readPlacementInsets(): Boolean {
+    /** 配置に使う安全領域と IME 上端を更新し、変化を再評価の保留にまとめる。 */
+    private fun readPlacementInsets() {
         var safeChanged = false
         var metricsImeTop: Int? = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -6352,7 +6331,7 @@ class MascotService : Service() {
                 }
             } catch (_: WindowManager.InvalidDisplayException) {
                 // 画面の切替途中。最後に確定した配置のまま次の取得を待つ。
-                return false
+                return
             }
         }
 
@@ -6362,7 +6341,8 @@ class MascotService : Service() {
             null
         }
         val top = metricsImeTop ?: a11yImeTop
-        if (imeTopPx == top) return safeChanged
+        if (safeChanged || imeTopPx != top) imeReevalPending = true
+        if (imeTopPx == top) return
         imeTopPx = top
         val source = when {
             metricsImeTop != null -> "display-metrics"
@@ -6370,7 +6350,15 @@ class MascotService : Service() {
             else -> "none"
         }
         Log.d("ImeLayout", "source=$source topPx=$top")
-        return true
+    }
+
+    /** 呼び出し元のスライド開始・退避が済んだ時点で、同じ窓の再評価を試す。 */
+    private fun postImeLayoutReevaluation(reason: String) {
+        if (!imeReevalPending) return
+        val view = rootView ?: return
+        handler.post {
+            if (rootView === view) refreshImeDrivenLayout(reason)
+        }
     }
 
     /**
@@ -6378,9 +6366,14 @@ class MascotService : Service() {
      * 戻し（左右の辺に沿った上下移動になる）、上の隅では吹き出しの
      * 可用高さだけが変わるため小窓の再配置だけを行う。
      */
-    private fun refreshImeDrivenLayout(reason: String) {
-        if (rootView == null || !isOverlayShown || !positionInitialized) return
-        if (pinchOrResizeActive) return
+    private fun refreshImeDrivenLayout(reason: String, force: Boolean = false) {
+        if (rootView == null) return
+        // 復帰・サイズ変更ではインセットに差がなくても配置を計算し直す。
+        if (force) imeReevalPending = true
+        if (!imeReevalPending || !isOverlayShown || !positionInitialized ||
+            pinchOrResizeActive || isAuxMoving()
+        ) return
+        imeReevalPending = false
         // --- v3.9.6: IME一時避難（subtask 621） ---
         // 下の隅にいる間にキーボードが出たら、同じ側の上の隅へスライドで
         // 一時避難する。避難中も cornerId（保存値）は元の下の隅のまま
@@ -6404,12 +6397,6 @@ class MascotService : Service() {
                 }
                 return
             }
-            if (isAuxMoving()) {
-                // subtask 1751: 移動中に受けた変化は、到着または割り込み
-                // 後に再評価する（保留の印だけ立てて戻る）
-                imeReevalPending = true
-                return
-            }
             // 避難中は表示上の上の隅に留まる（小窓の矩形も再計算する）
             // v3.9.7: 安全領域の変化などで目標がずれた場合の追随も、瞬間移動
             // （moveOverlayTo）ではなく必ずスライド経路を通す。本人の
@@ -6427,11 +6414,6 @@ class MascotService : Service() {
             return
         }
         if (imeShown && !cornerIsTop(currentCorner())) {
-            if (isAuxMoving()) {
-                // subtask 1751: 避難の開始が移動中で保留された印
-                imeReevalPending = true
-                return
-            }
             imeEvacuated = true
             imeEvacuationFromCorner = currentCorner()
             // v3.9.22 (subtask 1050): 避難は新しい移動のまとまり
@@ -6445,11 +6427,6 @@ class MascotService : Service() {
                 target, horizontalFirst = false,
                 temporary = true, useImeEvacVariant = true
             )
-            return
-        }
-        if (isAuxMoving()) {
-            // subtask 1751: 再配置が移動中で保留された印
-            imeReevalPending = true
             return
         }
         val corner = currentCorner()
@@ -8735,7 +8712,7 @@ class MascotService : Service() {
             onPinchEnd = {
                 finishGestureResize()
                 pinchOrResizeActive = false
-                refreshImeDrivenLayout("resize")
+                refreshImeDrivenLayout("resize", force = true)
                 updateTopFade()
             }
             onSlideResize = { newDp ->
@@ -8749,7 +8726,7 @@ class MascotService : Service() {
             onSlideResizeEnd = {
                 finishGestureResize()
                 pinchOrResizeActive = false
-                refreshImeDrivenLayout("resize")
+                refreshImeDrivenLayout("resize", force = true)
                 updateTopFade()
             }
         }
@@ -9931,15 +9908,7 @@ class MascotService : Service() {
                 refreshAnimState()
             }
         }
-        // subtask 1751: スライド中に IME・安全領域が変わり、再評価が
-        // 保留されていた場合は、到着処理を終えたこの時点で再評価する
-        // （Codex先生レビュー subtask 1750 の指摘1）。保留の印は
-        // refreshImeDrivenLayout が isAuxMoving() で戻る時に立てる。
-        if (imeReevalPending) {
-            imeReevalPending = false
-            Log.d("ImeLayout", "reevaluate after arrival target=$target")
-            refreshImeDrivenLayout("slide-arrival")
-        }
+        refreshImeDrivenLayout("slide-arrival")
     }
 
     /**
@@ -10216,29 +10185,8 @@ class MascotService : Service() {
             // なっていたら復帰処理へ合流させる（P1-1／P1-2 の保険）
             ensureReleaseNotStuck("cancelCornerSlide")
         }
-        // subtask 1751: 割り込みでスライドが止まった場合も、移動中に
-        // 保留された IME・安全領域の再評価を取りこぼさない。この場で
-        // 直接呼ぶと slideToCorner 経由の再入と競合するため、メイン
-        // スレッドへ post し、落ち着いた時点で移動中でなければ再評価
-        // する。直後に新しいスライドが始まっている場合は、その到着時
-        // の再評価（finishSlideToCorner 末尾）へ譲る。
-        // subtask 1753: 保留は表示中に再評価できる時点でだけ消費する
-        // （Codex先生レビュー subtask 1752 の要修正2）。割り込み直後に
-        // 手動退避などで非表示になると、従来は post 先で印だけ下ろして
-        // refreshImeDrivenLayout が非表示ガードで戻り、保留が捨てられ
-        // ていた。非表示の間は印を残し、同じ窓の復帰時
-        // （restoreFadingOverlay）に拾い直す。
-        if (imeReevalPending) {
-            handler.post {
-                if (imeReevalPending && rootView != null && isOverlayShown &&
-                    !isAuxMoving() && !pinchOrResizeActive
-                ) {
-                    imeReevalPending = false
-                    Log.d("ImeLayout", "reevaluate after slide cancel")
-                    refreshImeDrivenLayout("slide-cancel")
-                }
-            }
-        }
+        // slideToCorner から呼ばれる場合もあるため、再評価は post で試す。
+        postImeLayoutReevaluation("slide-cancel")
     }
 
 
