@@ -76,7 +76,7 @@ class MainActivity : Activity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "みゅーちゃん常駐 設定 (v3.9.5)"
+            text = "みゅーちゃん常駐 設定 (v3.9.36)"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setTextColor(0xFF1F2430.toInt())
@@ -360,7 +360,7 @@ class MainActivity : Activity() {
         val workingCard = settingsCard("作業中の表示（v3.0で変更）")
         root.addView(workingCard)
         workingCard.addView(TextView(this).apply {
-            text = "通知元アプリが作業中（「処理中です」等の通知が出ている間）は、本体のアニメーションが作業中の動き（9種類をランダムに切替）に切り替わります。通常の返信が届くか、処理中通知が消えるか、通知の存在を最後に確認できてから120秒が経つと待機に戻ります。拾えるのは通知に出る状態だけです。"
+            text = "通知元アプリが作業中（「処理中です」等の通知が出ている間）は、本体のアニメーションが作業中の動き（9種類をランダムに切替）に切り替わります。通常の返信が届くか、処理中通知が消えるか、通知の存在を最後に確認できてから約30秒が経つと待機に戻ります。拾えるのは通知に出る状態だけです。"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(0xFF5A6070.toInt())
         })
