@@ -5449,7 +5449,7 @@ class MascotService : Service() {
     }
 
     /**
-     * subtask 1621: 窓リサイズのマスクを開始する。enter/exit の
+     * subtask 1621: 拡大進入時の窓リサイズのマスクを開始する。
      * syncReleaseExpandedLayout の直前に呼ぶ。overlayParams.alpha を
      * マスク値にしておくと、続く applyWindowGeometry の updateViewLayout
      * が「新しい原点・寸法＋透明」を一緒に WindowManager へ渡すため、
@@ -5461,8 +5461,7 @@ class MascotService : Service() {
      * ことの確認で、OnDraw（描画開始前の通知）より強い。API 26〜28
      * や提出通知が使えない場合は、従来の「2 回目の描画＋次フレーム」
      * のゲートへフォールバックする。描画が来ない異常時のために 300ms
-     * の保険復帰も張る。既にマスク中（進入と退出が近接した場合）は復帰の
-     * 張り直しだけを行い、世代カウンタで古い復帰を無効化する。
+     * の保険復帰も張る。世代カウンタで古い復帰を無効化する。
      * 限界（Codex 解消確認レビュー指摘のとおり）: AOSP Android 14 には
      * バッファを生成しなかったフレームでも提出通知コールバックを呼ぶ
      * 経路があり、実際の画面表示もこの API の保証範囲外。提出通知は
@@ -5479,22 +5478,8 @@ class MascotService : Service() {
      * 「最大 300ms」ではない。更新に失敗し続けた場合の最後の回復試行
      * はマスク開始から約 1.6 秒後（再試行 50ms×6 回＋回復ラウンドの
      * 1000ms 遅延再試行。fix4 で Codex レビューの運用指摘を受けて訂正）。
-     *
-     * subtask 1926（v3.9.40）: 退出（exitReleaseExpanded）では
-     * earlyRestore=true を渡し、復帰のタイミングを早める。提出通知
-     * コールバックは新しい寸法の最初のバッファが提出された後に届く
-     * ため、復帰の updateViewLayout がコンポジタのラッチに 1 フレーム
-     * 遅れ、新ジオメトリの最初の提示フレームが 0.02 のまま出てしまう
-     * ことが実機で確認された（v3.9.39 実機動画のフレーム 118・534・
-     * 952 で、本体窓が丸ごと 1 フレームだけ消えた）。退出では、新しい
-     * 寸法でのレイアウトが確認できた時点（OnPreDraw）で handler 経由
-     * の復帰を発行し、そのフレームが提示される前にマスクを上げる
-     * （次の表示が用意できてから前の表示を消す順序）。進入では従来
-     * どおり提出通知の経路を使う（進入直後は離し素材へのクロス
-     * フェードが始まる場面で、復帰を早めると旧バッファの再アンカー
-     * が見える余地が退出より大きいため、実績のある経路を変えない）。
      */
-    private fun beginResizeAlphaMask(earlyRestore: Boolean = false) {
+    private fun beginResizeAlphaMask() {
         val params = overlayParams ?: return
         val view = rootView ?: return
         resizeMaskGen++
@@ -5522,7 +5507,7 @@ class MascotService : Service() {
             }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            setupResizeMaskFrameCommitPath(view, gen, earlyRestore)
+            setupResizeMaskFrameCommitPath(view, gen)
         } else {
             // API 26〜28: 提出通知 API が無いため、従来の描画ゲートを使う。
             setupResizeMaskDrawGatePath(view, gen)
@@ -5548,15 +5533,8 @@ class MascotService : Service() {
      * （isHardwareAccelerated() で判定）。役目を終えたリスナーの後片
      * 付けは、登録したリスナーそのものを渡す removeResizeMaskPreDrawListener
      * へ寄せる（共有フィールドの読み直しはしない）。
-     * subtask 1926（v3.9.40）: earlyRestore（退出）の場合は、寸法の
-     * 確認が取れた時点で提出通知を待たずに復帰を発行する分岐を持つ
-     * （理由は beginResizeAlphaMask のコメント参照）。
      */
-    private fun setupResizeMaskFrameCommitPath(
-        view: View,
-        gen: Int,
-        earlyRestore: Boolean = false
-    ) {
+    private fun setupResizeMaskFrameCommitPath(view: View, gen: Int) {
         val listener = object : ViewTreeObserver.OnPreDrawListener {
             // fix4 (P2): 経路を決めたら true。後片付けの post が走るまでの
             // 間に次フレームの onPreDraw が来ても、描画ゲートを重ねて張ら
@@ -5595,20 +5573,6 @@ class MascotService : Service() {
                         "hardware rendering unavailable, falling back to draw gate",
                     )
                     setupResizeMaskDrawGatePath(view, gen)
-                    removeResizeMaskPreDrawListener(view, this, gen)
-                    return true
-                }
-                // subtask 1926（v3.9.40）: 退出（earlyRestore）の場合は
-                // 提出通知を待たず、この描画走査の完了直後に復帰を発行
-                // する。新しい寸法でのレイアウトが済んだことはここで
-                // 確認済みで、その寸法の最初のバッファはこの走査の
-                // 描画でこれから作られる。復帰の発行を handler 経由に
-                // するのは、描画走査の外から restoreResizeAlphaMask を
-                // 呼ぶ従来の作法（fix2 P1）に合わせるためで、発行自体は
-                // バッファが提示されるより前に間に合う。復帰に失敗した
-                // 場合は従来どおり再試行・回復・300ms の保険が担う。
-                if (earlyRestore) {
-                    handler.post { restoreResizeAlphaMask(gen) }
                     removeResizeMaskPreDrawListener(view, this, gen)
                     return true
                 }
@@ -5710,7 +5674,7 @@ class MascotService : Service() {
     /**
      * subtask 1621: リサイズのマスクを解除して窓を不透明へ戻す。
      * fix2 (P1): 描画走査の外（提出通知コールバック／Choreographer
-     * コールバック／handler の postDelayed）からだけ呼ばれるため、
+     * コールバック／handler の postDelayed／拡大退出処理）から呼ばれるため、
      * ここでのリスナー除去は安全。保険復帰の経路でもリスナーを片付ける
      * （タイムアウトが先に走っても、後続の描画で除去の例外が起きない）。
      * fix2 (P2): 復帰の成否は params.alpha とは別に
@@ -6002,17 +5966,16 @@ class MascotService : Service() {
         releaseExpandedOriginY = 0
         releaseExpandedFrameW = 0
         releaseExpandedFrameH = 0
-        // subtask 1621: 退出のリサイズも進入と同じくマスクする
-        // （旧バッファ＝拡大描画が通常原点へ再アンカーされて見える
-        // 競合が、本人の言う「モーションの後の置き直し」の正体）。
-        // subtask 1926（v3.9.40）: 復帰は提出通知待ちだと 1 フレーム
-        // だけ本体が消えるため、退出では earlyRestore で復帰を早める
-        // （詳細は beginResizeAlphaMask のコメント参照）。
-        beginResizeAlphaMask(earlyRestore = true)
+        // 退出ではマスクを掛けず、通常枠の寸法・原点と一緒に alpha=1f を渡す。
+        // 進入マスクが残っている場合も、新しい枠の提出通知を待たずに解除する。
+        val entryMaskGen = resizeMaskGen.takeIf { it != resizeMaskRestoredGen }
+        overlayParams?.alpha = 1f
         // subtask 1581 工程3修正1 (P1-2): スタックの寸法も通常枠へ戻す
         // （sync 経由。窓だけ戻してスタックを拡大時のままにすると、待機
         // 素材の FIT_CENTER が別の寸法を基準にしてしまう）。
         syncReleaseExpandedLayout()
+        // 進入マスクのリスナーを片付け、解除の更新に失敗した場合は既存の再試行を使う。
+        if (entryMaskGen != null) restoreResizeAlphaMask(entryMaskGen)
         // subtask 1581 工程3修正1 (P2): 拡大中に保留したホップがあれば、
         // 窓が通常サイズへ戻ったここで再生する。
         consumePendingReleaseHop()
