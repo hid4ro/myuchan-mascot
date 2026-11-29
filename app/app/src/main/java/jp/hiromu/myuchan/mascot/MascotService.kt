@@ -37,6 +37,7 @@ import android.os.SystemClock
 import android.text.TextUtils
 import android.util.Log
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
@@ -419,6 +420,91 @@ class MascotService : Service() {
     private val artworkEnvelope = RectF()
     private val transformedArtwork = RectF()
     private var overlayParams: WindowManager.LayoutParams? = null
+    // subtask 1458: 直近に本体窓のルートビューへ設定したシステムジェスチャー
+    // 除外矩形。内容が変わらない呼び出しでは setSystemGestureExclusionRects
+    // を呼ばないための記録（layoutGestureView の同一矩形スキップと同じ考え方）。
+    // 窓の除去（removeOverlayView）で null へ戻す。
+    private var lastGestureExclusionRects: List<Rect>? = null
+    // subtask 1740 (1604 指摘4): API 30+ のシステムジェスチャー帯
+    // （画面座標の [left, top, right, bottom]）の直近の取得結果と、その
+    // 取得時点の画面サイズ。ドラッグ中は applyWindowGeometry 経由で
+    // 除外の再計算が毎フレーム走るため、maximumWindowMetrics の取得
+    // （同期 IPC）を毎回は行わず、画面サイズが同じ間はこの記録を
+    // 再利用する。readPlacementInsets の定期取得で取得済みの
+    // インセットからも更新される。
+    private var cachedGestureBands: IntArray? = null
+    private var cachedGestureBandsScreen: Point? = null
+    // subtask 1768（v3.9.37 統合、Codex先生の設計判断 (c)、2026-11-28）:
+    // ジェスチャー除外の更新予約。検知側（readPlacementInsets の帯変化・
+    // API 29 のインセット配信）と幾何側（applyWindowGeometry・
+    // layoutGestureView）は setter を直接呼ばず、ここへ予約だけを入れる。
+    // 消費はメインスレッドへ post した1回にまとめ、最新のインセットと
+    // 最後に適用できた窓位置・寸法で updateSystemGestureExclusion を
+    // 一度だけ呼ぶ。配置再評価の保留（imeReevalPending）とは独立に
+    // 管理する（refreshImeDrivenLayout はドラッグ・スライド・ピンチ中
+    // に消費を保留するため、連動させると「IME上端も本体位置も変わら
+    // ない帯だけの変化」を取りこぼす）。
+    private var gestureExclusionUpdatePending = false
+    private var gestureExclusionApplyQueued = false
+    /** API 29 でリスナーから配信された最新のインセット（窓内座標）。 */
+    private var pendingDeliveredGestureInsets: WindowInsets? = null
+    private val gestureExclusionApplyRunnable = Runnable {
+        gestureExclusionApplyQueued = false
+        if (!gestureExclusionUpdatePending) return@Runnable
+        gestureExclusionUpdatePending = false
+        val delivered = pendingDeliveredGestureInsets
+        pendingDeliveredGestureInsets = null
+        updateSystemGestureExclusion(delivered)
+    }
+
+    /** ジェスチャー除外の更新を予約する（実際の反映は post 先で一度だけ）。 */
+    private fun requestGestureExclusionUpdate(deliveredInsets: WindowInsets? = null) {
+        if (deliveredInsets != null) pendingDeliveredGestureInsets = deliveredInsets
+        gestureExclusionUpdatePending = true
+        if (!gestureExclusionApplyQueued) {
+            gestureExclusionApplyQueued = true
+            handler.post(gestureExclusionApplyRunnable)
+        }
+    }
+
+    // subtask 1771 (Codex完成品レビュー指摘1): API 29 で窓の移動後に
+    // 新しいインセット配信を予約するためのデバウンス。
+    // applyWindowGeometry はドラッグ・スライドの毎フレーム呼ばれるため、
+    // 位置・寸法の変化のたびに即座に requestApplyInsets を呼ぶと再配信が
+    // 連発する。変化があるたびに張り直し、動きが止まってから一度だけ
+    // 呼ぶ。配信は既存の OnApplyWindowInsetsListener 経由で予約の消費へ
+    // 渡る。付け直し時は removeOverlayView で破棄する。
+    private var gestureInsetsRedispatchAfterMoveQueued = false
+    private val gestureInsetsRedispatchAfterMoveRunnable = Runnable {
+        gestureInsetsRedispatchAfterMoveQueued = false
+        if (Build.VERSION.SDK_INT != Build.VERSION_CODES.Q) return@Runnable
+        val view = rootView ?: return@Runnable
+        if (!isOverlayShown) return@Runnable
+        view.requestApplyInsets()
+    }
+
+    /**
+     * subtask 1771 (Codex完成品レビュー指摘1): API 29 で窓の実測位置・
+     * 寸法が変わった後に、インセットの再配信を予約する。Android 10 の
+     * 既定経路では窓の移動だけでは再配信されず、rootWindowInsets は
+     * 移動前の窓座標で計算された古い帯のまま残る（左端→右端の移動では
+     * 古い右帯が 0 のため、右端の除外が次の再配信ポーリングまで設定
+     * されない）。動きが止まってから一度だけ requestApplyInsets を
+     * 呼び、新しい配信を既存のリスナー経路へ渡す。API 30+ は
+     * maximumWindowMetrics の画面座標の帯を使うため対象外。
+     */
+    private fun requestGestureInsetsRedispatchAfterMove() {
+        if (Build.VERSION.SDK_INT != Build.VERSION_CODES.Q) return
+        if (gestureInsetsRedispatchAfterMoveQueued) {
+            handler.removeCallbacks(gestureInsetsRedispatchAfterMoveRunnable)
+        } else {
+            gestureInsetsRedispatchAfterMoveQueued = true
+        }
+        handler.postDelayed(
+            gestureInsetsRedispatchAfterMoveRunnable,
+            GESTURE_INSETS_REDISPATCH_SETTLE_MS
+        )
+    }
 
     // --- v2.5: アニメーション表示（表示ウィンドウ側。タッチは受けない） ---
     /** squash（潰れ・掴み拡大）の適用先。2レイヤーを持つ枠。 */
@@ -785,6 +871,12 @@ class MascotService : Service() {
      *  させない。旧 v3.9.10 の到着モーション用ゲートの転用）。 */
     private var slideStartX = 0
     private var slideStartY = 0
+    /** 最新の IME・安全領域を、窓の配置に反映するまで保持する印。 */
+    private var imeReevalPending = false
+    /** subtask 1751: 到着時に目標が動いていたためスライドを継続した
+     *  回数。slideToCorner の開始ごとに 0 へ戻し、上限を超えたら
+     *  即時確定へ倒す（目標が揺れ続ける異常事態の暴走防止）。 */
+    private var slideArrivalContinuationCount = 0
     // --- v3.9.22: 到着リリースの保留（subtask 1050、ハイブリッド案） ---
     /**
      * 到着リリースの再生要求（最新1件だけ保持）。フラグではなく
@@ -863,15 +955,44 @@ class MascotService : Service() {
         override fun run() {
             val view = rootView ?: return
             if (!isOverlayShown) return
-            if (view.display?.state == Display.STATE_ON && readPlacementInsets()) {
+            if (view.display?.state == Display.STATE_ON) {
+                readPlacementInsets()
                 refreshImeDrivenLayout("display-insets")
             }
             handler.postDelayed(this, IME_POLL_INTERVAL_MS)
         }
     }
+    // subtask 1743 (1741 レビュー指摘2): API 29 では、窓が静止して
+    // ジェスチャー帯だけが変わると（ナビゲーション方式の切替等）、
+    // AOSP の既定モードでは ViewRootImpl.notifyInsetsChanged が
+    // 再配信を予約せずに戻るため、showOverlay で付けた
+    // OnApplyWindowInsetsListener が呼ばれず、除外矩形が古いまま
+    // 残り得る。定期取得（placementInsetsPoll）は API 30+ 限定で
+    // API 29 では動かない。そこで API 29 のときだけ、低頻度で
+    // 本体窓へ requestApplyInsets を掛け、インセットの再配信自体を
+    // 起こす。再計算は配信を受けたリスナー側の予約の消費
+    // （updateSystemGestureExclusion）が担い、内容が同じなら
+    // setSystemGestureExclusionRects は呼ばれない。
+    // 間隔は、ナビゲーション方式の切替が稀な設定変更であり、
+    // 切替後に設定画面を出てマスコットへ触るまでの間に追いつけば
+    // 足りることから 2 秒とした（250ms の配置ポーリングより十分
+    // 軽く、定常時のコストは再配信＋矩形比較だけ）。
+    private val gestureInsetsRedispatchPoll = object : Runnable {
+        override fun run() {
+            val view = rootView ?: return
+            if (!isOverlayShown) return
+            if (view.display?.state == Display.STATE_ON) {
+                view.requestApplyInsets()
+            }
+            handler.postDelayed(this, GESTURE_INSETS_REDISPATCH_INTERVAL_MS)
+        }
+    }
     private val imeRepositoryListener: () -> Unit = {
         handler.post {
-            if (isOverlayShown && readPlacementInsets()) refreshImeDrivenLayout("a11y")
+            if (isOverlayShown) {
+                readPlacementInsets()
+                refreshImeDrivenLayout("a11y")
+            }
         }
     }
 
@@ -2177,6 +2298,7 @@ class MascotService : Service() {
                 if (rootView != null && isOverlayShown) {
                     readPlacementInsets()
                     layoutAuxiliaryWindows("screen-on")
+                    refreshImeDrivenLayout("screen-on")
                 }
             }
         }
@@ -2646,8 +2768,21 @@ class MascotService : Service() {
         } else {
             currentCorner()
         }
-        val cp = cornerPoint(displayCorner)
-        moveOverlayTo(cp.first, cp.second)
+        // subtask 1751: 回転直後は論理座標が旧画面の範囲のまま残って
+        // いることがある。その座標から補間を始めると、最初のフレーム
+        // のクランプで新画面の端まで跳んで見えるため、新画面の範囲内
+        // へクランプした現在位置を始点として確定してからスライドを
+        // 始める（Codex先生レビュー subtask 1750 の指摘3）。
+        clampOverlayPosition()
+        // subtask 1622: 回転後の元の隅への置き直しも、スワイプ時と同じ
+        // スライド経路で滑らかに戻す（従来は moveOverlayTo の瞬間移動
+        // だった）。表示中の窓の再配置なので即時配置ではなく
+        // slideToCorner を使う。時間は v3.9.6 の体感（180〜340ms）。
+        // subtask 1751: 消滅フェード中はスライドを開始しない（従来の
+        // 開始条件は rootView の有無だけだった）。
+        if (!overlayFadingOut) {
+            slideToCorner(displayCorner, horizontalFirst = false)
+        }
         layoutAuxiliaryWindows("config-changed")
     }
 
@@ -3947,8 +4082,14 @@ class MascotService : Service() {
         overlayFadingOut = false
         isOverlayShown = false
         handler.removeCallbacks(placementInsetsPoll)
+        handler.removeCallbacks(gestureInsetsRedispatchPoll)
         // v3.9.22 (subtask 1050): 窓の破棄では到着リリースの保留も破棄する
         pendingArrivalRelease = null
+        // subtask 1753: IME・安全領域の再評価の保留も、窓の破棄で明示的
+        // に片付ける（Codex先生レビュー subtask 1752 の要修正2。到着
+        // リリースの保留と同じ扱い。復帰は新しい窓で始まるため、古い
+        // 保留を持ち越さない）
+        imeReevalPending = false
         cancelReactHop()
         // v3.6.4: 復帰後の再配置の予約が残っていたら取り消す
         cancelAuxRelayoutRequest()
@@ -3985,6 +4126,17 @@ class MascotService : Service() {
         pendingPool = emptyList()
         dragPhase = DragPhase.NONE
         stopDragTiltLoop()
+        // subtask 1581 工程3修正1 (P1-2): 窓の破棄では追加した拡大状態も
+        // 消す。ビューと currentAssetRes は破棄されるが、フラグと幾何状態
+        // だけが残ると、再表示後の最初のリリースで古い拡大枠が使われる。
+        // 保留中のホップは cancelReactHop（直前）で一緒に消している。
+        releaseExpandedActive = false
+        releaseExpandedOriginX = 0
+        releaseExpandedOriginY = 0
+        releaseExpandedFrameW = 0
+        releaseExpandedFrameH = 0
+        // subtask 1621: リサイズマスクの復帰予約も一緒に取り消す
+        cancelResizeAlphaMask()
         rootView?.let {
             it.animate().cancel()
             try {
@@ -3995,6 +4147,20 @@ class MascotService : Service() {
             }
         }
         rootView = null
+        // subtask 1458: 除去したビューの除外矩形の記録を捨てる。
+        // 次に作るビューは除外未設定のため、キャッシュが残ると
+        // 設定がスキップされてしまう。
+        lastGestureExclusionRects = null
+        // subtask 1768: 旧ビューの除外更新の予約と配信インセットの
+        // 保持も破棄する（imeReevalPending の片付けと同じ扱い）。
+        handler.removeCallbacks(gestureExclusionApplyRunnable)
+        gestureExclusionApplyQueued = false
+        gestureExclusionUpdatePending = false
+        pendingDeliveredGestureInsets = null
+        // subtask 1771: 移動後の再配信予約も破棄する（除去したビューへ
+        // requestApplyInsets が届かないようにする）。
+        handler.removeCallbacks(gestureInsetsRedispatchAfterMoveRunnable)
+        gestureInsetsRedispatchAfterMoveQueued = false
         bodyWindowBounds = null
         artworkContainer = null
         animWrap = null
@@ -4024,6 +4190,7 @@ class MascotService : Service() {
         overlayFadingOut = true
         isOverlayShown = false
         handler.removeCallbacks(placementInsetsPoll)
+        handler.removeCallbacks(gestureInsetsRedispatchPoll)
         val gen = ++overlayTransitionGen
         val wasCompleting = browserCompletionPlaying
         cancelReactHop()
@@ -4079,6 +4246,7 @@ class MascotService : Service() {
         isOverlayShown = true
         readPlacementInsets()
         startPlacementInsetsPolling()
+        startGestureInsetsRedispatchPolling()
         // v2.5.2: 消滅フェードを跨いだ復帰でも、表示レイヤーの alpha 類が
         // 中間値で残らないよう現在の状態で表示を張り直す（幽霊化対策。
         // v2.5.1 の pinMascotLayerStates の後継処理）。復帰時はフェードしない。
@@ -4109,6 +4277,8 @@ class MascotService : Service() {
         startBreathing()
         // v2.6: 判定ビューはコンテナの子として残っているため、無効化を解除するだけ
         touchView?.isEnabled = true
+        // 呼び戻し側が続けてスライドを始めた場合は、その到着時に再評価する。
+        postImeLayoutReevaluation("fade-restore")
     }
 
     /**
@@ -4586,10 +4756,10 @@ class MascotService : Service() {
             // v3.9.22 (subtask 1051): 復帰時はその時点のIME状態を読んで、
             // 保存済みの隅から表示位置を一度だけ計算し直す（前面抑制は
             // IME避難より優先し、抑制中に進んだ避難・復帰はここで揃える）
-            refreshImeDrivenLayout("restore")
+            refreshImeDrivenLayout("restore", force = true)
         } else if (overlayFadingOut) {
             restoreFadingOverlay() // v2.3: 消滅フェード中なら取り消して復帰
-            refreshImeDrivenLayout("restore")
+            refreshImeDrivenLayout("restore", force = true)
         } else {
             // v3.6.4: View が残ったままの復帰経路。従来はここで何もせず、
             // 小窓の再配置が呼ばれないままになる穴があった（仕様書 §48）。
@@ -4930,10 +5100,27 @@ class MascotService : Service() {
             return
         }
         rootView = container
+        // subtask 1740 (1604 指摘2): API 29 にはインセットの定期取得が
+        // 無いため、本体窓へインセットが配信されたタイミングでも除外
+        // 矩形を再計算する（初回表示やナビゲーション切替で、幾何更新より
+        // 後にインセットが届く場合を取りこぼさない）。インセットは
+        // 消費せずそのまま返す。
+        // subtask 1768（設計判断 (c)）: 配信値はその場で計算せず、
+        // 最新の配信として予約へ渡す（消費時に窓内座標の帯として使う）。
+        // subtask 1743 (1741 指摘2): 静止したままジェスチャー帯だけが
+        // 変わる場合は配信自体が起きないため、再配信ポーリング
+        // （startGestureInsetsRedispatchPolling）も併せて開始する。
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+            container.setOnApplyWindowInsetsListener { _, insets ->
+                requestGestureExclusionUpdate(insets)
+                insets
+            }
+        }
         bodyWindowBounds = null
         isOverlayShown = true
         observeBodyWindowBounds(container)
         startPlacementInsetsPolling()
+        startGestureInsetsRedispatchPolling()
         // v3.0: 現在の状態プールを解決し、最初の素材を確定表示する（初回は
         // フェードなし）。初回だけは従来どおり同期デコードし、以降の切替・
         // ローテーションは全てバックグラウンドデコードで行う。
@@ -4970,6 +5157,7 @@ class MascotService : Service() {
             requestAuxRelayoutAfterRestore()
             // v2.3: フェードイン（＋わずかなスケールアップ）。呼吸は完了後に合流する
             playAppearTransition(container)
+            refreshImeDrivenLayout("show")
         }
     }
 
@@ -4994,12 +5182,786 @@ class MascotService : Service() {
     // 本体窓のジオメトリは吹き出しの表示・消去で一切変更しないため、本体の
     // 画面上座標は遷移中も含めて動かない（v2.6.1 の到達点は維持される）。
 
-    /** マスコットの画面上の左上（別窓の吹き出し・定型文パネルの配置計算用）。 */
+    /** マスコットの画面上の左上（別窓の吹き出し・定型文パネルの配置計算用）。
+     * subtask 1581 工程3: 拡大モード中は本体窓の実際の原点（拡大枠の
+     * 左上）を返す。論理座標（logicalX/Y）は通常枠の原点のままで、
+     * 拡大枠の原点は releaseExpandedOriginX/Y に保持する。 */
     private fun mascotScreenX(): Int =
-        if (positionInitialized) logicalX else (overlayParams?.x ?: 0)
+        if (releaseExpandedActive) releaseExpandedOriginX
+        else if (positionInitialized) logicalX else (overlayParams?.x ?: 0)
 
     private fun mascotScreenY(): Int =
-        if (positionInitialized) logicalY else (overlayParams?.y ?: 0)
+        if (releaseExpandedActive) releaseExpandedOriginY
+        else if (positionInitialized) logicalY else (overlayParams?.y ?: 0)
+
+    // ---------- subtask 1581 工程3: リリース①方式の拡大ジオメトリ ----------
+    //
+    // 座標系（単位はすべて px。s = FIT_CENTER 倍率）:
+    // - 通常枠: 780x779 の素材キャンバスが (offX, offY) を原点に s 倍で
+    //   描かれる。画面上の足元 = logical + off + (400, 699)·s。
+    // - 仮想キャンバス: 7本の変換後 union の全体外接
+    //   (RELEASE_VIRTUAL_LEFT/TOP/RIGHT/BOTTOM)。リリース素材は
+    //   仮想座標へ写してから描く。仮想座標 (vx, vy) の画面上の位置は
+    //   窓原点 + margin + (vx − U.left/top)·s。
+    // - 拡大枠の原点は、通常枠の足元と拡大枠の足元が画面上の同一位置に
+    //   来るよう決める: origin = logical + off − margin + U·(left/top)·s。
+    //   隅寄せは窓の枠ではなくキャラの描画位置（足元）で合わせる
+    //   （工程1の位置ずれの教訓: 表示窓がパッド分大きいのに隅寄せを
+    //   窓枠基準で計算すると、キャラが余白分だけ内側に残る）。
+    //
+    // レイヤーの行列（ScaleType.MATRIX＋imageMatrix。FIT_CENTER の
+    // 倍率 s を維持し、仮想キャンバスへ写す）:
+    // - リリース素材: scale(k·s)、tx = margin − U.left·s + 400·s − k·s·A.x、
+    //   ty = margin − U.top·s + 699·s − k·s·A.y
+    //   （p = A のとき view = margin − U·s + (400, 699)·s となり、
+    //   画面上では通常枠の足元と一致する）。
+    // - 非リリース素材（拡大中にフェードインしてくる待機素材）:
+    //   scale(s)、tx = margin − U.left·s、ty = margin − U.top·s
+    //   （キャンバス (400, 699) が同じ画面位置へ来る）。
+    // 両者の切り替えで足元が動かないため、拡大の出入りで跳ねない。
+
+    /** FIT_CENTER の倍率（artworkBoundsInFrame と同一の計算）。 */
+    private fun fitCenterScale(): Float {
+        val frameW = overlayWidthPx()
+        val frameH = overlayHeightPx()
+        return minOf(frameW / 780f, frameH / 779f)
+    }
+
+    /** FIT_CENTER のセンタリングオフセット（同上）。 */
+    private fun fitCenterOffsets(): Pair<Float, Float> {
+        val s = fitCenterScale()
+        val frameW = overlayWidthPx()
+        val frameH = overlayHeightPx()
+        return Pair((frameW - 780f * s) / 2f, (frameH - 779f * s) / 2f)
+    }
+
+    /** 拡大枠の余白（グロー12dp＋artworkOffset 分を吸収する 20dp）。 */
+    private fun releaseExpandMarginPx(): Int = dp(RELEASE_EXPAND_MARGIN_DP)
+
+    /** 現在の表示枠の寸法（拡大モード中は拡大枠、通常時は通常枠）。 */
+    private fun currentFrameWidthPx(): Int =
+        if (releaseExpandedActive) releaseExpandedFrameW else overlayWidthPx()
+
+    private fun currentFrameHeightPx(): Int =
+        if (releaseExpandedActive) releaseExpandedFrameH else overlayHeightPx()
+
+    /** 拡大枠の寸法と原点（Triple<幅, 高さ, Pair<原点x, 原点y>>）。 */
+    private fun releaseExpandedGeometry(): Triple<Int, Int, Pair<Int, Int>> {
+        val s = fitCenterScale()
+        val (offX, offY) = fitCenterOffsets()
+        val margin = releaseExpandMarginPx()
+        val frameW = kotlin.math.ceil(
+            (RELEASE_VIRTUAL_RIGHT - RELEASE_VIRTUAL_LEFT) * s + 2 * margin
+        ).toInt()
+        val frameH = kotlin.math.ceil(
+            (RELEASE_VIRTUAL_BOTTOM - RELEASE_VIRTUAL_TOP) * s + 2 * margin
+        ).toInt()
+        val originX = (logicalX + offX - margin + RELEASE_VIRTUAL_LEFT * s)
+            .roundToInt()
+        val originY = (logicalY + offY - margin + RELEASE_VIRTUAL_TOP * s)
+            .roundToInt()
+        return Triple(frameW, frameH, Pair(originX, originY))
+    }
+
+    /** 拡大モード中か。 */
+    private var releaseExpandedActive = false
+
+    /** 拡大枠の原点（画面座標）と寸法。拡大モード中だけ有効。 */
+    private var releaseExpandedOriginX = 0
+    private var releaseExpandedOriginY = 0
+    private var releaseExpandedFrameW = 0
+    private var releaseExpandedFrameH = 0
+
+    /**
+     * subtask 1621: 拡大の進入・退出で窓をリサイズする瞬間だけ窓の
+     * 不透明度（overlayParams.alpha）を 0 にする「リサイズマスク」の
+     * 世代カウンタと復帰用リスナー。
+     * P1-3 の同期ブロック対策（工程3修正1）でも、WindowManager が
+     * 新しい原点・寸法を先に反映し、旧描画バッファが新しい原点へ
+     * 再アンカーされて数フレーム見える競合は残り、工程4の実機確認で
+     * 「位置の置き直し」として再現した（item 237）。対策として、
+     * リサイズを含む updateViewLayout には alpha=0 を一緒に載せ、
+     * 新しいジオメトリで描かれた最初のフレームの後に alpha=1 へ
+     * 戻す。旧バッファは「ずれた位置に一瞬出る」代わりに「最大で
+     * 数フレーム見えない」だけになり、足元は動かない。
+     * v2.5.2 の alpha 衛生（デフォルト 1f を固定）との関係: ここでの
+     * alpha=0 はリサイズの瞬間だけの明示的なマスクで、復帰は描画
+     * リスナーと 300ms の保険の二重化で必ず 1f へ戻す。
+     */
+    private var resizeMaskGen = 0
+    private var resizeMaskDrawListener: ViewTreeObserver.OnDrawListener? = null
+    /**
+     * subtask 1621 fix2 (Codex 初回レビュー P2): 世代ごとの復帰の成否。
+     * params.alpha は updateViewLayout の前に 1f へ書き換えるため、
+     * 更新が例外で失敗したときに「もう 1f」と誤認して保険復帰が早期
+     * 終了する。復帰が実際に WindowManager へ届いた世代だけをここに
+     * 記録し、params.alpha とは別に管理する（-1 は未復帰）。
+     */
+    private var resizeMaskRestoredGen = -1
+    /** subtask 1621 fix2 (P2): 同じ世代での復帰の再試行回数。 */
+    private var resizeMaskRestoreAttempts = 0
+    /** subtask 1621 fix2 (P3): 現世代で観測したリサイズ後の描画回数。 */
+    private var resizeMaskDrawCount = 0
+    /** subtask 1621 fix2 (P3): 描画ゲート到達後に復帰を予約済みか。 */
+    private var resizeMaskRestoreScheduled = false
+    /** subtask 1621 fix3 (P2): 復帰の再試行（または回復ラウンドの遅延
+     *  再試行）が予約済みか。描画側・保険側・再試行側の予約を一本化し、
+     *  重なった再試行チェーンが並走しないようにする。ワンショットの
+     *  復帰トリガ（提出通知・描画ゲート・保険）自体はこのフラグの
+     *  対象外で、それぞれ一度だけ試行する。 */
+    private var resizeMaskRestoreQueued = false
+    /** subtask 1621 fix3 (P2): 提出通知経路の OnPreDraw リスナー。
+     *  新しい寸法でのレイアウトを確認したら提出通知を登録し、
+     *  役目を終えたら描画走査の外で外す。 */
+    private var resizeMaskPreDrawListener: ViewTreeObserver.OnPreDrawListener? = null
+    /** subtask 1621 fix3 (P2): 回復（再生成）ラウンドの実施回数。 */
+    private var resizeMaskRecoveryRounds = 0
+
+    /**
+     * レイヤーへ描画行列を適用する（拡大モード中だけ。crossfadeToDrawable
+     * が Drawable の設定と同時に呼ぶ唯一の経路）。
+     * 通常モードでは何もしない（FIT_CENTER のまま。imageMatrix は
+     * scaleType が FIT_CENTER のとき無視されるが、拡大から戻るときに
+     * 単位行列へ戻してあるため残留はない）。
+     */
+    private fun applyLayerMatrix(layer: ImageView?, resId: Int) {
+        if (layer == null || !releaseExpandedActive) return
+        val s = fitCenterScale()
+        val margin = releaseExpandMarginPx().toFloat()
+        val ox = margin - RELEASE_VIRTUAL_LEFT * s
+        val oy = margin - RELEASE_VIRTUAL_TOP * s
+        val m = android.graphics.Matrix()
+        val spec = RELEASE_UNIFORM_SCALE[resId]
+        if (spec != null) {
+            // リリース素材: 仮想キャンバスへの一律拡大
+            val ks = spec.scale * s
+            m.setScale(ks, ks)
+            m.postTranslate(
+                ox + RELEASE_BASE_FOOT_X * s - ks * spec.anchorX,
+                oy + RELEASE_BASE_FOOT_Y * s - ks * spec.anchorY
+            )
+        } else {
+            // 非リリース素材: 仮想キャンバスへの等倍写像
+            m.setScale(s, s)
+            m.postTranslate(ox, oy)
+        }
+        layer.scaleType = ImageView.ScaleType.MATRIX
+        layer.imageMatrix = m
+    }
+
+    /**
+     * リリース再生ごとの追加変形の初期化（subtask 1581 工程3修正1、P2）。
+     * 窓の拡大開始とは別にする。enterReleaseExpanded の早期 return
+     * （既に拡大中）が、再ドラッグ後の次のリリースで揺れ・押下・解放の
+     * 変形リセットを飛ばしていた。ケース1〜3の全ての再生開始で呼ぶ
+     * （crossfadeToDrawable のリリース分岐と、playReleaseFromStart の
+     * ケース3分岐）。
+     * 進入時に追加変形を整理する: ドラッグの揺れ（バネ）・押下の潰れ／
+     * 反動・上部バウンス補正をリリース再生と重ねない。スタックと
+     * コンテナの変形を即時に素の状態へ戻す（90ms のクロスフェードの
+     * 下で目立たない）。
+     * subtask 1581 工程3修正2 (P2-1): ホップもここで止める。ホップは
+     * animWrap.scaleY/translationY に作用するため、スタックとコンテナ
+     * だけ戻しても、リリースより先に始まったホップが拡大中も描画を
+     * 変形し続ける。リリースの実再生直前に進行中のホップを止め、
+     * animWrap を素の状態へ戻す（stopInProgressHop。保留分は残す）。
+     */
+    private fun resetReleaseTransformState() {
+        stopInProgressHop()
+        stopDragTiltLoop()
+        mascotStack?.let { stack ->
+            stack.animate().cancel()
+            stack.clearAnimation()
+            stack.scaleX = 1f
+            stack.scaleY = 1f
+            stack.rotation = 0f
+            stack.translationY = 0f
+        }
+        artworkContainer?.let { container ->
+            container.scaleY = 1f
+            container.translationY = 0f
+        }
+    }
+
+    /**
+     * 拡大状態のジオメトリを一か所で反映する（subtask 1581 工程3修正1、
+     * P1-2）。窓（applyWindowGeometry 経由で窓＋wrap）・スタック・行列の
+     * 寸法は、ここを通して同じ拡大状態から決める。enter/exit/layoutMascot
+     * がそれぞれ別々に寸法を書くと、どれか一つだけが古いまま残る。
+     * - 拡大中: applyWindowGeometry が窓＋wrap の寸法・原点を決める
+     *   （拡大原点はその時点で最新の logicalX/Y から算出される。P1-1）。
+     *   その後でスタックを同じ拡大枠の寸法にし、行列を描き直す。
+     * - 通常時: スタックを通常枠の寸法に戻してから窓を反映する。
+     */
+    private fun syncReleaseExpandedLayout() {
+        if (releaseExpandedActive) {
+            applyWindowGeometry()
+            mascotStack?.layoutParams =
+                FrameLayout.LayoutParams(releaseExpandedFrameW, releaseExpandedFrameH)
+            refreshReleaseMatrices()
+        } else {
+            mascotStack?.layoutParams =
+                FrameLayout.LayoutParams(overlayWidthPx(), overlayHeightPx())
+            applyWindowGeometry()
+        }
+    }
+
+    /**
+     * subtask 1621: 窓リサイズのマスクを開始する。enter/exit の
+     * syncReleaseExpandedLayout の直前に呼ぶ。overlayParams.alpha を
+     * マスク値にしておくと、続く applyWindowGeometry の updateViewLayout
+     * が「新しい原点・寸法＋透明」を一緒に WindowManager へ渡すため、
+     * 旧バッファが新しい原点で表示されることがない。
+     * fix3 (P2): 復帰の通常経路は、API 29 以降では提出通知
+     * （ViewTreeObserver.registerFrameCommitCallback）を使う。
+     * OnPreDraw で新しい寸法でのレイアウトを確認してから、その世代の
+     * 提出通知を登録する。提出通知は「フレームが Surface へ提出された」
+     * ことの確認で、OnDraw（描画開始前の通知）より強い。API 26〜28
+     * や提出通知が使えない場合は、従来の「2 回目の描画＋次フレーム」
+     * のゲートへフォールバックする。描画が来ない異常時のために 300ms
+     * の保険復帰も張る。既にマスク中（進入と退出が近接した場合）は復帰の
+     * 張り直しだけを行い、世代カウンタで古い復帰を無効化する。
+     * 限界（Codex 解消確認レビュー指摘のとおり）: AOSP Android 14 には
+     * バッファを生成しなかったフレームでも提出通知コールバックを呼ぶ
+     * 経路があり、実際の画面表示もこの API の保証範囲外。提出通知は
+     * 「提出の確認」であって「表示の保証」ではない。提出未確認のまま
+     * 保険（300ms）で解除した場合は、旧バッファが残っていれば位置ずれ
+     * が残り得る。
+     * fix2 (P4): マスク値は 0f ではなく RESIZE_MASK_ALPHA (0.02f)。
+     * AOSP では alpha=0 のレイヤーは入力上も不可視になり、マスク中の
+     * タップが背面アプリへ抜ける。0.02f ならレイヤーは入力可視のままで
+     * タップは本体へ届き、旧バッファの残像は 2% で目には見えない。
+     * 仕様: マスク中のタップは本体へ届く（通常の掴み直し・タップと
+     * 同じ扱い）。背面アプリへ抜けることはない。マスクは通常 1〜3
+     * フレームで終わる。300ms は保険による初回復帰の予定時刻で、
+     * 「最大 300ms」ではない。更新に失敗し続けた場合の最後の回復試行
+     * はマスク開始から約 1.6 秒後（再試行 50ms×6 回＋回復ラウンドの
+     * 1000ms 遅延再試行。fix4 で Codex レビューの運用指摘を受けて訂正）。
+     */
+    private fun beginResizeAlphaMask() {
+        val params = overlayParams ?: return
+        val view = rootView ?: return
+        resizeMaskGen++
+        val gen = resizeMaskGen
+        resizeMaskRestoredGen = -1
+        resizeMaskRestoreAttempts = 0
+        resizeMaskDrawCount = 0
+        resizeMaskRestoreScheduled = false
+        resizeMaskRestoreQueued = false
+        resizeMaskRecoveryRounds = 0
+        params.alpha = RESIZE_MASK_ALPHA
+        resizeMaskPreDrawListener?.let { old ->
+            try {
+                view.viewTreeObserver.removeOnPreDrawListener(old)
+            } catch (e: Exception) {
+                // 張り直しのための除去で、失敗しても保険復帰が担う
+            }
+        }
+        resizeMaskPreDrawListener = null
+        resizeMaskDrawListener?.let { old ->
+            try {
+                view.viewTreeObserver.removeOnDrawListener(old)
+            } catch (e: Exception) {
+                // 張り直しのための除去で、失敗しても保険復帰が担う
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            setupResizeMaskFrameCommitPath(view, gen)
+        } else {
+            // API 26〜28: 提出通知 API が無いため、従来の描画ゲートを使う。
+            setupResizeMaskDrawGatePath(view, gen)
+        }
+        handler.postDelayed({
+            // fix3 (P2): 再試行チェーンが既に走っている間は、保険からの
+            // 追加の試行はしない（予約の一本化）。チェーンが無ければ
+            // ここで試行する（描画が止まった場合のフォールバック）。
+            if (!resizeMaskRestoreQueued) restoreResizeAlphaMask(gen)
+        }, RESIZE_MASK_INSURANCE_MS)
+    }
+
+    /**
+     * subtask 1621 fix3 (P2): 提出通知による復帰経路（API 29 以降の
+     * 通常経路）。OnPreDraw で新しい寸法でのレイアウトを確認してから、
+     * その世代の提出通知を登録する。提出通知コールバックはワンショット
+     * で、描画走査の外で呼ばれるため、そこからの復帰は安全。
+     * 提出通知の登録に失敗した場合は描画ゲートへフォールバックする。
+     * 新しい寸法でのレイアウトが確認できない間はリスナーを残し、
+     * 次のフレームで再確認する（保険復帰が外側の上限）。
+     * fix4 (P2): ハードウェア描画が使えない場合は、登録が例外を出さず
+     * 通知も来ないため、提出通知を待たずに描画ゲートへ切り替える
+     * （isHardwareAccelerated() で判定）。役目を終えたリスナーの後片
+     * 付けは、登録したリスナーそのものを渡す removeResizeMaskPreDrawListener
+     * へ寄せる（共有フィールドの読み直しはしない）。
+     */
+    private fun setupResizeMaskFrameCommitPath(view: View, gen: Int) {
+        val listener = object : ViewTreeObserver.OnPreDrawListener {
+            // fix4 (P2): 経路を決めたら true。後片付けの post が走るまでの
+            // 間に次フレームの onPreDraw が来ても、描画ゲートを重ねて張ら
+            // ないためのガード（リスナーの重ね張りは描画回数の水増しに
+            // なる）。寸法待ちの間は立てない。
+            var pathDecided = false
+            override fun onPreDraw(): Boolean {
+                if (pathDecided) return true
+                if (gen != resizeMaskGen) return true
+                if (gen == resizeMaskRestoredGen) return true
+                val currentParams = overlayParams ?: return true
+                // 新しい寸法でのレイアウトが済んでいなければ次フレームを待つ。
+                // （applyWindowGeometry は同じ overlayParams オブジェクトを
+                // その場で書き換えるため、ここで読む寸法は常に最新。）
+                if (view.width <= 0 || view.height <= 0 ||
+                    view.width != currentParams.width ||
+                    view.height != currentParams.height
+                ) return true
+                pathDecided = true
+                // fix4 (P2): ハードウェア描画が使えない場合、提出通知は
+                // 例外を出さず通知も来ないことがある（Android API リファ
+                // レンス）。isHardwareAccelerated() が false なら提出通知
+                // を待たずに描画ゲートへ切り替える（登録例外のときと同
+                // じフォールバック）。保険（300ms）に直行させない。
+                // OnPreDraw の時点では view は接続済みのため、この値は窓
+                // のハードウェア加速の有無を表す。なお、登録後に描画が
+                // 止まる・提出通知が来ない異常は、従来どおり 300ms の
+                // 保険が外側の上限として担う（提出未確認のまま保険で解除
+                // した場合は位置ずれが残り得る。fix3 のコメント参照）。
+                // 判定が false でも描画ゲート（fix2 の実績ある経路）へ
+                // 回すだけなので、誤って false になることがあっても復帰
+                // 自体は遅れるだけで壊れない。
+                if (!view.isHardwareAccelerated) {
+                    Log.w(
+                        "MascotService",
+                        "hardware rendering unavailable, falling back to draw gate",
+                    )
+                    setupResizeMaskDrawGatePath(view, gen)
+                    removeResizeMaskPreDrawListener(view, this, gen)
+                    return true
+                }
+                try {
+                    view.viewTreeObserver.registerFrameCommitCallback {
+                        restoreResizeAlphaMask(gen)
+                    }
+                } catch (e: Exception) {
+                    Log.w(
+                        "MascotService",
+                        "registerFrameCommitCallback failed, falling back to draw gate",
+                        e
+                    )
+                    setupResizeMaskDrawGatePath(view, gen)
+                    return true
+                }
+                // 役目を終えたリスナーは描画走査の外で外す（走査中の除去は
+                //  dispatch の反復に影響し得るため、handler 経由にする）。
+                // fix4 (P2): 後片付けには登録したリスナーそのものを渡す。
+                // 共有フィールドを読み直すと、進入・退出が切り替わって新
+                // 世代のリスナーが入っていた場合に、旧世代の後片付けが
+                // 新世代のリスナーを外してしまう。
+                removeResizeMaskPreDrawListener(view, this, gen)
+                return true
+            }
+        }
+        resizeMaskPreDrawListener = listener
+        try {
+            view.viewTreeObserver.addOnPreDrawListener(listener)
+        } catch (e: Exception) {
+            // リスナーを張れなくても描画ゲートへフォールバックし、
+            // さらに 300ms の保険復帰で必ず戻す
+            Log.w("MascotService", "addOnPreDrawListener failed in beginResizeAlphaMask", e)
+            setupResizeMaskDrawGatePath(view, gen)
+        }
+    }
+
+    /**
+     * subtask 1621 fix4 (P2): 提出通知経路の OnPreDraw リスナーを外す。
+     * 描画走査の外（handler 経由）で行う。引数には登録したリスナーその
+     * ものを渡す（共有フィールドを読み直さない）。フィールドのクリアは、
+     * 世代とインスタンスが一致する場合だけ行う。旧世代の後片付けが新
+     * 世代のリスナーを外す事故を防ぐ。
+     */
+    private fun removeResizeMaskPreDrawListener(
+        view: View,
+        listener: ViewTreeObserver.OnPreDrawListener,
+        gen: Int
+    ) {
+        handler.post {
+            try {
+                view.viewTreeObserver.removeOnPreDrawListener(listener)
+            } catch (e: Exception) {
+                // 復帰側でも外すため、失敗しても支障はない
+            }
+            if (gen == resizeMaskGen && resizeMaskPreDrawListener === listener) {
+                resizeMaskPreDrawListener = null
+            }
+        }
+    }
+
+    /**
+     * subtask 1621 fix2 (P3) / fix3: 描画ゲートによる復帰経路。
+     * fix3 では API 26〜28 と提出通知が使えない場合のフォールバック。
+     * 1 回目の描画ではまだ復帰しない。2 回目の描画が始まった時点で、
+     * 1 回目（新ジオメトリ）のバッファは通常パイプラインでは提出済み
+     * のため、次フレームで復帰を予約する。描画が止まれば 300ms の
+     * 保険復帰が担う。提出の厳密な保証ではない点に注意（fix3 の
+     * コメント参照）。
+     */
+    private fun setupResizeMaskDrawGatePath(view: View, gen: Int) {
+        val listener = object : ViewTreeObserver.OnDrawListener {
+            override fun onDraw() {
+                if (gen != resizeMaskGen) return
+                // fix2 (P1): 描画通知の中で removeOnDrawListener を同期
+                // 実行しない。targetSdk>=26 では描画通知中の除去が
+                // IllegalStateException になる（本アプリ targetSdk=34）。
+                // 除去は restoreResizeAlphaMask（描画走査の外）で行う。
+                resizeMaskDrawCount++
+                if (resizeMaskDrawCount >= RESIZE_MASK_DRAW_GATE &&
+                    !resizeMaskRestoreScheduled
+                ) {
+                    resizeMaskRestoreScheduled = true
+                    Choreographer.getInstance().postFrameCallback {
+                        restoreResizeAlphaMask(gen)
+                    }
+                }
+            }
+        }
+        resizeMaskDrawListener = listener
+        try {
+            view.viewTreeObserver.addOnDrawListener(listener)
+        } catch (e: Exception) {
+            // リスナーを張れなくても 300ms の保険復帰で必ず戻す
+            Log.w("MascotService", "addOnDrawListener failed in beginResizeAlphaMask", e)
+        }
+    }
+
+    /**
+     * subtask 1621: リサイズのマスクを解除して窓を不透明へ戻す。
+     * fix2 (P1): 描画走査の外（提出通知コールバック／Choreographer
+     * コールバック／handler の postDelayed）からだけ呼ばれるため、
+     * ここでのリスナー除去は安全。保険復帰の経路でもリスナーを片付ける
+     * （タイムアウトが先に走っても、後続の描画で除去の例外が起きない）。
+     * fix2 (P2): 復帰の成否は params.alpha とは別に
+     * resizeMaskRestoredGen で管理する。updateViewLayout が例外で失敗
+     * したらフラグは立たず、同じ窓・同じ世代で再試行する（回数上限
+     * つき）。再試行中も params.alpha は 1f のままだが、フラグが
+     * 立っていないため保険の早期終了は起きない。
+     * fix3 (P2): 再試行の予約は queueResizeMaskRestoreDelayed へ一本化
+     * する。描画側・保険側・再試行側のどれから失敗しても、予約済みの
+     * 再試行があれば新たに予約しないため、再試行チェーンが並走しない。
+     * 再試行を全て使い切った場合は、ログだけで終わらせず
+     * recoverResizeMaskWindow（窓の回復／再生成）へ進む。
+     */
+    private fun restoreResizeAlphaMask(gen: Int) {
+        if (gen != resizeMaskGen) return
+        if (gen == resizeMaskRestoredGen) return
+        val params = overlayParams
+        val view = rootView
+        if (params == null || view == null) {
+            // 窓が既に無い（破棄済み）。リスナーは片付けて終わる。
+            // cancelResizeAlphaMask が通常は先に走るが、念のため。
+            resizeMaskPreDrawListener?.let { listener ->
+                try {
+                    view?.viewTreeObserver?.removeOnPreDrawListener(listener)
+                } catch (e: Exception) {
+                    // 破棄の片付けのため、失敗しても支障はない
+                }
+                resizeMaskPreDrawListener = null
+            }
+            resizeMaskDrawListener?.let { listener ->
+                try {
+                    view?.viewTreeObserver?.removeOnDrawListener(listener)
+                } catch (e: Exception) {
+                    // 破棄の片付けのため、失敗しても支障はない
+                }
+                resizeMaskDrawListener = null
+            }
+            return
+        }
+        resizeMaskPreDrawListener?.let { listener ->
+            try {
+                view.viewTreeObserver.removeOnPreDrawListener(listener)
+            } catch (e: Exception) {
+                // 復帰の除去で、失敗してもリスナーはフィールドから外す
+                // （後続の描画で再度除去を試みることはない）。
+            }
+            resizeMaskPreDrawListener = null
+        }
+        resizeMaskDrawListener?.let { listener ->
+            try {
+                view.viewTreeObserver.removeOnDrawListener(listener)
+            } catch (e: Exception) {
+                // 復帰の除去で、失敗してもリスナーはフィールドから外す
+                // （後続の描画で再度除去を試みることはない）。
+            }
+            resizeMaskDrawListener = null
+        }
+        params.alpha = 1f
+        try {
+            windowManager?.updateViewLayout(view, params)
+            resizeMaskRestoredGen = gen
+        } catch (e: Exception) {
+            Log.w("MascotService", "updateViewLayout failed in restoreResizeAlphaMask", e)
+            resizeMaskRestoreAttempts++
+            if (resizeMaskRestoreAttempts <= RESIZE_MASK_MAX_RETRIES) {
+                queueResizeMaskRestoreDelayed(gen, RESIZE_MASK_RETRY_DELAY_MS)
+            } else {
+                recoverResizeMaskWindow(gen)
+            }
+        }
+    }
+
+    /**
+     * subtask 1621 fix3 (P2): 復帰の再試行の予約を一本化する。
+     * 既に再試行（または回復ラウンドの遅延再試行）が予約済みなら、
+     * 新たに予約しない。予約された runnable は実行時にフラグを外して
+     * から復帰を試行するため、失敗時の次回予約もここを通る。
+     * fix4 (P2): フラグの解除は runnable の実行時に世代を照合してから
+     * 行う（旧世代の遅延が新世代の予約を消さないように）。
+     */
+    private fun queueResizeMaskRestoreDelayed(gen: Int, delayMs: Long) {
+        if (gen != resizeMaskGen || gen == resizeMaskRestoredGen) return
+        if (resizeMaskRestoreQueued) return
+        resizeMaskRestoreQueued = true
+        handler.postDelayed({
+            // fix4 (P2): フラグの変更は世代照合の後で行う。旧世代の遅延
+            // 処理が世代を確認せずにフラグを外すと、新世代の予約が消え
+            // て再試行チェーンの重複を許す。世代が合わない遅延はフラグ
+            // に触れずに終わる（新しい世代の予約は残る）。
+            if (gen != resizeMaskGen) return@postDelayed
+            resizeMaskRestoreQueued = false
+            restoreResizeAlphaMask(gen)
+        }, delayMs)
+    }
+
+    /**
+     * subtask 1621 fix3 (P2): 再試行を使い切っても窓が不透明へ戻らない
+     * 場合の回復経路。ログだけで終わらせない。
+     * (1) 新しい LayoutParams のコピーで更新を一度だけ試す
+     *     （params オブジェクト自体の状態が原因の場合の切り分け）。
+     * (2) 窓を付け直す（removeView＋addView による再生成。同じビュー
+     *     階層を使い回すため、アニメーションや素材の状態は維持される）。
+     *     fix4 (P2): 接続済みの窓も対象にする。接続済みでも復帰更新が
+     *     失敗し続ける場合、付け直しで回復を試みる（fix3 では接続済み
+     *     の場合は付け直しをせず遅延再試行へ回していたが、復帰更新に
+     *     失敗し続ける窓は 0.02f のまま残り得た）。
+     *     fix5 (P2): 付け直しに成功したら、本体窓の実測リスナー
+     *     （observeBodyWindowBounds）を新しい窓へ張り直す。付け直しで
+     *     新しい ViewRootImpl／ViewTreeObserver が生成されるため、
+     *     showOverlay() で登録した古いリスナーは新しい窓の実測に
+     *     使えない。張り直さないと以降の位置ずれ監視が動かなくなる。
+     * (3) それでもダメな場合は、有界の遅延再試行をもう1ラウンドだけ
+     *     行う。それでも回復しない場合は打ち切る。打ち切り時に窓を
+     *     失ったまま（ビューが未接続）の場合は、ログだけで終わらせず
+     *     通常の破棄処理（removeOverlayView）と同じ状態へ戻す。そう
+     *     しないと rootView と表示状態だけが残り、次の表示要求でも
+     *     showOverlay() が rootView != null で新規作成を抑止して窓を
+     *     作り直せない。窓が残っている場合（未接続でない場合）は従来
+     *     どおりエラーログだけで打ち切り、次の beginResizeAlphaMask
+     *     で状態は張り直される（自己回復）。
+     */
+    private fun recoverResizeMaskWindow(gen: Int) {
+        if (gen != resizeMaskGen || gen == resizeMaskRestoredGen) return
+        val params = overlayParams
+        val view = rootView
+        if (params == null || view == null) return
+        Log.e(
+            "MascotService",
+            "resize mask restore exhausted retries, recovering window " +
+                "(gen=$gen, rounds=$resizeMaskRecoveryRounds)"
+        )
+        val freshParams = WindowManager.LayoutParams().apply {
+            copyFrom(params)
+            alpha = 1f
+        }
+        try {
+            windowManager?.updateViewLayout(view, freshParams)
+            overlayParams = freshParams
+            resizeMaskRestoredGen = gen
+            Log.w("MascotService", "resize mask recovered via fresh params (gen=$gen)")
+            return
+        } catch (e: Exception) {
+            Log.w("MascotService", "fresh-params update failed in recoverResizeMaskWindow", e)
+        }
+        // fix4 (P2): 接続済みの窓も再生成の対象にする。接続済みでも復帰
+        // 更新が失敗し続ける場合、付け直し（removeView＋addView）で回復
+        // を試みる。removeView が失敗しても addView へ進む（未接続の場合
+        // と同じ扱い。removeView は未接続のビューでは例外になる）。窓は
+        // 既に 0.02f で見えない状態のため、付け直しの一瞬の消失は目立た
+        // ない。同じビュー階層を使い回すため、アニメーションや素材の
+        // 状態は維持される。
+        try {
+            try {
+                windowManager?.removeView(view)
+            } catch (e: Exception) {
+                // 未接続なら除去は不要で、addView へ進む
+            }
+            windowManager?.addView(view, freshParams)
+            overlayParams = freshParams
+            resizeMaskRestoredGen = gen
+            // fix5 (P2): 付け直しで新しい ViewRootImpl／ViewTreeObserver
+            // が生成されるため、showOverlay() で登録した実測リスナーは
+            // 新しい窓では動かない。付け直し直後に実測リスナーを新しい
+            // 窓へ張り直す（張り直さないと以降の位置ずれ監視が動かなく
+            // なる）。古いリスナーは古い ViewTreeObserver と一緒に死ん
+            // でいるため、重ね張りにはならない。
+            observeBodyWindowBounds(view)
+            Log.w("MascotService", "resize mask recovered via window re-attach (gen=$gen)")
+            return
+        } catch (e: Exception) {
+            Log.w("MascotService", "window re-attach failed in recoverResizeMaskWindow", e)
+        }
+        if (resizeMaskRecoveryRounds < RESIZE_MASK_MAX_RECOVERY_ROUNDS) {
+            resizeMaskRecoveryRounds++
+            queueResizeMaskRestoreDelayed(gen, RESIZE_MASK_RECOVERY_DELAY_MS)
+        } else {
+            // fix5 (P2): 付け直しで窓を失ったまま打ち切ると、rootView
+            // と表示状態だけが残り、次の表示要求でも showOverlay() が
+            // rootView != null で新規作成を抑止して窓を作り直せない。
+            // ビューが未接続（窓を失った）の場合は、通常の破棄処理
+            // （removeOverlayView）と同じ状態へ戻し、次の表示要求で窓
+            // を再生成できるようにする。ビューが接続済み（窓が画面に
+            // 残っている）の場合は従来どおりエラーログだけで打ち切る
+            // （窓は 0.02f のまま残るが、次の beginResizeAlphaMask で
+            // 状態は張り直される）。
+            if (!view.isAttachedToWindow) {
+                Log.e(
+                    "MascotService",
+                    "resize mask recovery gave up (gen=$gen); " +
+                        "window was lost, resetting overlay state so " +
+                        "the next show request recreates it"
+                )
+                removeOverlayView()
+            } else {
+                Log.e(
+                    "MascotService",
+                    "resize mask recovery gave up (gen=$gen); " +
+                        "window may stay at 0.02f until next resize"
+                )
+            }
+        }
+    }
+
+    /**
+     * subtask 1621: 窓の破棄時にマスクの復帰予約を取り消す（破棄後の
+     * ビューへ復帰が飛ばないように。overlayParams 自体も破棄される
+     * ため、alpha の戻し自体は不要）。世代を進めるため、保留中の
+     * 復帰・再試行の runnable は世代チェックで無効化される。
+     * 新しい窓は showOverlay で alpha=1f の新しい LayoutParams から
+     * 作られるため、古い復帰が新しい窓へ飛ぶことはない。
+     */
+    private fun cancelResizeAlphaMask() {
+        resizeMaskGen++
+        val view = rootView
+        val preDrawListener = resizeMaskPreDrawListener
+        if (view != null && preDrawListener != null) {
+            try {
+                view.viewTreeObserver.removeOnPreDrawListener(preDrawListener)
+            } catch (e: Exception) {
+                // 破棄の片付けのため、失敗しても支障はない
+            }
+        }
+        resizeMaskPreDrawListener = null
+        val listener = resizeMaskDrawListener
+        if (view != null && listener != null) {
+            try {
+                view.viewTreeObserver.removeOnDrawListener(listener)
+            } catch (e: Exception) {
+                // 破棄の片付けのため、失敗しても支障はない
+            }
+        }
+        resizeMaskDrawListener = null
+    }
+
+    /**
+     * 拡大モードへ入る。入るのは crossfadeToDrawable の、旧レイヤーの
+     * 固定が済んだ後・新素材の設定の前（旧レイヤーの行列も拡大写像へ
+     * 切り替えるため）。窓リサイズは syncReleaseExpandedLayout 経由で、
+     * 同じ処理の中で判定ビュー・小窓も追随する。
+     * 追加変形の初期化は resetReleaseTransformState が担う（P2）。
+     * 既に拡大モード中なら何もしない（窓の拡大開始と、再生ごとの初期化は
+     * 分けてあるため、早期 return が初期化を飛ばすことはない）。
+     * P1-3: 窓の原点・寸法と描画行列の切り替えは、同じ同期ブロックの
+     * 中で済ませる。WindowManager が新しいジオメトリを先に反映し、旧
+     * 描画バッファが数フレーム残る現象（v2.6.1 の実機記録）に対し、
+     * リサイズ後の最初の描画バッファが既に拡大行列を持つよう、両方を
+     * 次の vsync の前に済ませる。残る数フレームのずれは実機での
+     * フレーム送り確認が工程4の範囲（右下など画面に収まる位置で、進入
+     * 直前・直後と退出直前・直後を確認する）。再現する場合は、前回の
+     * 相談で挙げた固定寸法案を、透明余白による背面タッチの占有範囲と
+     * あわせて比較するのが妥当（Codexレビュー指摘）。
+     * subtask 1621: 工程4の実機確認（item 237）で再現が確定したため、
+     * 固定寸法案（窓の常時拡大＝背面タッチの占有拡大で、v2.6.1／
+     * v2.6.2 の経緯から採らない）ではなく、リサイズの瞬間だけ窓を
+     * 透明にするマスクで対処した（beginResizeAlphaMask）。
+     */
+    private fun enterReleaseExpanded() {
+        if (releaseExpandedActive) return
+        releaseExpandedActive = true
+        // subtask 1621: リサイズの瞬間は窓を透明にして、旧バッファが
+        // 新しい窓原点へ再アンカーされて見える現象を消す（P1-3 の
+        // 残りへの対策。詳細は beginResizeAlphaMask のコメント参照）。
+        beginResizeAlphaMask()
+        // 旧レイヤー（確定表示中）の行列も拡大写像へ切り替える
+        // （sync 内の refreshReleaseMatrices 経由）。入ってくる側は
+        // crossfadeToDrawable が Drawable と同時に適用する。
+        syncReleaseExpandedLayout()
+    }
+
+    /**
+     * 拡大モードから抜ける。抜けるのはフェード完了後（completeStateFade）
+     * か、フェードなしの即時固定（crossfadeToDrawable の animate=false
+     * 経路／pinCurrentAnimLayer）で、表示素材が非リリースに確定した後。
+     * 両レイヤーを通常の FIT_CENTER へ戻し、窓を通常サイズへ戻す。
+     * 通常枠での FIT_CENTER は、拡大枠での行列描画と画面上の位置・
+     * 大きさが一致するよう設計してあるため、切り替えで跳ねない。
+     * P1-3 の同期ブロックの考え方は入る時と同じ。
+     */
+    private fun exitReleaseExpanded() {
+        if (!releaseExpandedActive) return
+        releaseExpandedActive = false
+        for (layer in layerViews) {
+            layer?.let {
+                it.scaleType = ImageView.ScaleType.FIT_CENTER
+                it.imageMatrix = android.graphics.Matrix()
+            }
+        }
+        releaseExpandedOriginX = 0
+        releaseExpandedOriginY = 0
+        releaseExpandedFrameW = 0
+        releaseExpandedFrameH = 0
+        // subtask 1621: 退出のリサイズも進入と同じくマスクする
+        // （旧バッファ＝拡大描画が通常原点へ再アンカーされて見える
+        // 競合が、本人の言う「モーションの後の置き直し」の正体）。
+        beginResizeAlphaMask()
+        // subtask 1581 工程3修正1 (P1-2): スタックの寸法も通常枠へ戻す
+        // （sync 経由。窓だけ戻してスタックを拡大時のままにすると、待機
+        // 素材の FIT_CENTER が別の寸法を基準にしてしまう）。
+        syncReleaseExpandedLayout()
+        // subtask 1581 工程3修正1 (P2): 拡大中に保留したホップがあれば、
+        // 窓が通常サイズへ戻ったここで再生する。
+        consumePendingReleaseHop()
+    }
+
+    /** 表示素材が非リリースに確定していたら拡大モードを抜ける。 */
+    private fun maybeExitReleaseExpanded() {
+        if (releaseExpandedActive && currentAssetRes !in DRAG_RELEASE_POOL) {
+            exitReleaseExpanded()
+        }
+    }
+
+    /**
+     * 拡大モード中に表示枠の寸法（FIT_CENTER 倍率 s）が変わったとき、
+     * 両レイヤーの行列を新しい s で描き直す（layoutMascot 経由の
+     * サイズ変更用。crossfadeToDrawable 経由では設定時に適用済み）。
+     * フェード中は旧レイヤーが旧素材（fadingOutAssetRes）、新レイヤーが
+     * 新素材（currentAssetRes）なので、それぞれの素材で適用する。
+     */
+    private fun refreshReleaseMatrices() {
+        if (!releaseExpandedActive) return
+        val otherIdx = 1 - settledLayerIdx
+        if (stateFadeInProgress && fadingOutAssetRes != 0) {
+            layerViews[settledLayerIdx]?.let { applyLayerMatrix(it, fadingOutAssetRes) }
+            layerViews[otherIdx]?.let { applyLayerMatrix(it, currentAssetRes) }
+        } else {
+            layerViews[settledLayerIdx]?.let { applyLayerMatrix(it, currentAssetRes) }
+        }
+    }
 
     /**
      * v2.6.3: 論理座標を、本体窓の実際の画面上位置と突き合わせて修復する。
@@ -5052,20 +6014,45 @@ class MascotService : Service() {
      */
     private fun applyWindowGeometry() {
         val params = overlayParams ?: return
-        val frameW = overlayWidthPx()
-        val frameH = overlayHeightPx()
+        // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、拡大枠の
+        // 原点・寸法をその時点で最新の logicalX/Y から算出し直す。
+        // ドラッグや四隅へのスライドは logicalX/Y を更新するが、保存済みの
+        // 原点を更新する経路が無かったため、リリース再生中に掴み直すと
+        // 窓が元の場所に残り、拡大解除時に移動先へ跳んでいた。
+        // 原点はキャラの描画位置（足元）で合わせたもので、論理座標
+        // （logicalX/Y）は通常枠の原点のまま書き換えない。
+        if (releaseExpandedActive) {
+            val (expFrameW, expFrameH, expOrigin) = releaseExpandedGeometry()
+            releaseExpandedFrameW = expFrameW
+            releaseExpandedFrameH = expFrameH
+            releaseExpandedOriginX = expOrigin.first
+            releaseExpandedOriginY = expOrigin.second
+        }
+        // subtask 1581 工程3: 拡大モード中は拡大枠の寸法・原点を使う。
+        val frameW = if (releaseExpandedActive) releaseExpandedFrameW else overlayWidthPx()
+        val frameH = if (releaseExpandedActive) releaseExpandedFrameH else overlayHeightPx()
         val extraLeft = extraLeftPx()
         val extraTop = extraTopPx()
         val windowW = frameW + extraLeft
         val windowH = frameH + extraTop + extraBottomPx()
-        val x = if (positionInitialized) logicalX - extraLeft else params.x
-        val y = if (positionInitialized) logicalY - extraTop else params.y
+        val x = if (positionInitialized) {
+            if (releaseExpandedActive) releaseExpandedOriginX - extraLeft else logicalX - extraLeft
+        } else params.x
+        val y = if (positionInitialized) {
+            if (releaseExpandedActive) releaseExpandedOriginY - extraTop else logicalY - extraTop
+        } else params.y
         if (params.width != windowW || params.height != windowH ||
             params.x != x || params.y != y
         ) {
             // 座標反映前の実測枠を使って小窓を出さない。
             bodyWindowBounds = null
         }
+        // subtask 1771 (Codex完成品レビュー指摘1): 変化の有無は実測の
+        // 位置・寸法で見る（反映前の値を控える）。
+        val prevWinX = params.x
+        val prevWinY = params.y
+        val prevWinW = params.width
+        val prevWinH = params.height
         params.width = windowW
         params.height = windowH
         params.x = x
@@ -5092,9 +6079,190 @@ class MascotService : Service() {
             return
         }
         layoutGestureView()
+        // subtask 1458: 窓の移動・リサイズに除外範囲を追従させる。
+        // subtask 1768（設計判断 (c)）: updateViewLayout 成功後かつ
+        // layoutGestureView 反映後のこの位置で予約だけを入れ、実際の
+        // 計算は最新の窓位置・寸法で一度だけ行う。
+        requestGestureExclusionUpdate()
+        // subtask 1771 (Codex完成品レビュー指摘1): API 29 では窓の
+        // 移動だけではインセットが再配信されず、移動前の窓座標で計算
+        // された古い帯を読んでしまう。実測の位置・寸法が変わった後に
+        // 再配信を予約し、新しい配信を既存のリスナー経路へ渡す。
+        // 動きが止まってから一度だけ呼ぶ（デバウンスは予約側で持つ）。
+        if (params.x != prevWinX || params.y != prevWinY ||
+            params.width != prevWinW || params.height != prevWinH
+        ) {
+            requestGestureInsetsRedispatchAfterMove()
+        }
         layoutAuxiliaryWindows("geometry")
         // v3.6.1: 位置・サイズが変わったら半透明化の条件も変わる
         updateTopFade()
+    }
+
+    /**
+     * subtask 1458: 本体窓にシステムジェスチャー除外を設定する。
+     *
+     * マスコットは本体用の安全領域（systemBars＋displayCutout のみ。
+     * systemGestures を含まない）の隅に置かれるため、画面端のシステム
+     * ジェスチャー領域と重なる。除外を設定しないと、画面端からマスコット
+     * を掴むスワイプがシステムの「戻る」（下の隅ではホーム）として奪われ、
+     * ドラッグが始まらない。
+     *
+     * 呼び出しは requestGestureExclusionUpdate の予約の消費
+     * （gestureExclusionApplyRunnable）からの一か所だけに集約する
+     * （subtask 1768、設計判断 (c)）。予約元は、帯の変化検知
+     * （readPlacementInsets）、API 29 のインセット配信リスナー、
+     * 窓の幾何変更（applyWindowGeometry）、当たり範囲の変更
+     * （layoutGestureView）。内容が前回と同じなら setter を呼ばない。
+     * 交差が無くなれば空リストを適用する。API 29 未満では API 自体が
+     * 無いため何もしない。
+     *
+     * subtask 1740（Codex レビュー 1604 の指摘対応）:
+     * - 指摘1: API 29 の systemGestureInsets は本体窓との重なりを反映した
+     *   窓座標の値で届く。画面端からの幅として扱って窓位置を差し引くと
+     *   二重に切り詰めてしまうため、届いた値をそのまま窓座標の帯として使う。
+     * - 指摘2: API 29 には定期取得が無いため、showOverlay で本体窓へ
+     *   OnApplyWindowInsetsListener を付け、インセットの配信時にも
+     *   deliveredInsets として予約経由でここへ渡して再計算する。
+     * - 指摘3: 除外は当たり判定（判定ビュー）の範囲とジェスチャー帯の
+     *   交差だけに絞る。窓全体を対象にすると、掴めない透明余白でも
+     *   「戻る」が抑止されてしまう。当たり範囲の変更（layoutGestureView）
+     *   からも予約して追従させる。判定ビューが無い間は窓全体を対象にする。
+     * - 指摘4: API 30+ のジェスチャー帯の取得は systemGestureBands の
+     *   キャッシュ経由にし、ドラッグ中の毎フレームの同期 IPC を避ける。
+     */
+    private fun updateSystemGestureExclusion(deliveredInsets: WindowInsets? = null) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val view = rootView ?: return
+        val params = overlayParams ?: return
+        val winW = params.width
+        val winH = params.height
+        if (winW <= 0 || winH <= 0) return
+        val screen = realScreenSize()
+        if (screen.x <= 0 || screen.y <= 0) return
+        val hit = touchHitRectInWindow(winW, winH)
+        val rects = ArrayList<Rect>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // 画面座標のジェスチャー帯（measureSafeAreas と同じ取得元で
+            // 窓位置に依存しない）を窓座標へ写してから当たり範囲と交差させる
+            val bands = systemGestureBands(screen) ?: return
+            val winLeft = params.x
+            val winTop = params.y
+            if (bands[0] > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect(0, 0, (bands[0] - winLeft).coerceIn(0, winW), winH),
+                    hit
+                )
+            }
+            if (bands[2] > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect((screen.x - bands[2] - winLeft).coerceIn(0, winW), 0, winW, winH),
+                    hit
+                )
+            }
+            if (bands[1] > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect(0, 0, winW, (bands[1] - winTop).coerceIn(0, winH)),
+                    hit
+                )
+            }
+            if (bands[3] > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect(0, (screen.y - bands[3] - winTop).coerceIn(0, winH), winW, winH),
+                    hit
+                )
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val gestureInsets =
+                (deliveredInsets ?: view.rootWindowInsets)?.systemGestureInsets ?: return
+            // 窓座標で届いた値をそのまま帯として使う（窓位置は差し引かない）
+            if (gestureInsets.left > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect(0, 0, gestureInsets.left.coerceAtMost(winW), winH),
+                    hit
+                )
+            }
+            if (gestureInsets.right > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect((winW - gestureInsets.right).coerceAtLeast(0), 0, winW, winH),
+                    hit
+                )
+            }
+            if (gestureInsets.top > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect(0, 0, winW, gestureInsets.top.coerceAtMost(winH)),
+                    hit
+                )
+            }
+            if (gestureInsets.bottom > 0) {
+                addExclusionBand(
+                    rects,
+                    Rect(0, (winH - gestureInsets.bottom).coerceAtLeast(0), winW, winH),
+                    hit
+                )
+            }
+        }
+        if (rects == lastGestureExclusionRects) return
+        lastGestureExclusionRects = rects
+        view.setSystemGestureExclusionRects(ArrayList(rects))
+    }
+
+    /** 判定ビュー（MascotTouchView）の当たり範囲（窓座標）。未生成なら窓全体。 */
+    private fun touchHitRectInWindow(winW: Int, winH: Int): Rect {
+        val lp = touchView?.layoutParams as? FrameLayout.LayoutParams
+            ?: return Rect(0, 0, winW, winH)
+        val left = lp.leftMargin.coerceIn(0, winW)
+        val top = lp.topMargin.coerceIn(0, winH)
+        val right = (lp.leftMargin + lp.width).coerceIn(left, winW)
+        val bottom = (lp.topMargin + lp.height).coerceIn(top, winH)
+        return Rect(left, top, right, bottom)
+    }
+
+    /** ジェスチャー帯（窓座標）と当たり範囲の交差を、空でなければ除外矩形へ追加する。 */
+    private fun addExclusionBand(rects: ArrayList<Rect>, band: Rect, hit: Rect) {
+        val left = band.left.coerceAtLeast(hit.left)
+        val top = band.top.coerceAtLeast(hit.top)
+        val right = band.right.coerceAtMost(hit.right)
+        val bottom = band.bottom.coerceAtMost(hit.bottom)
+        if (right > left && bottom > top) {
+            rects.add(Rect(left, top, right, bottom))
+        }
+    }
+
+    /**
+     * subtask 1740 (1604 指摘4): API 30+ のシステムジェスチャー帯
+     * （画面座標の [left, top, right, bottom]）を返す。画面サイズが同じ間は
+     * 前回の取得結果を再利用し、maximumWindowMetrics の取得（同期 IPC）は
+     * 初回と画面サイズが変わった時だけにする。readPlacementInsets が
+     * 取得済みのインセットから記録を更新した場合もそちらを使う。
+     */
+    private fun systemGestureBands(screen: Point): IntArray? {
+        val cached = cachedGestureBands
+        val cachedScreen = cachedGestureBandsScreen
+        if (cached != null && cachedScreen != null &&
+            cachedScreen.x == screen.x && cachedScreen.y == screen.y
+        ) {
+            return cached
+        }
+        val wm = windowManager ?: return null
+        val fetched = try {
+            wm.maximumWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures())
+        } catch (_: Exception) {
+            return null
+        }
+        val bands = intArrayOf(fetched.left, fetched.top, fetched.right, fetched.bottom)
+        cachedGestureBands = bands
+        cachedGestureBandsScreen = Point(screen)
+        return bands
     }
 
     // ---------- v3.5.7: 小窓レイアウトの一元化 ----------
@@ -5191,16 +6359,54 @@ class MascotService : Service() {
 
     /** 正規化された輪郭を FIT_CENTER でオフセット適用前の窓内座標へ変換する。 */
     private fun artworkBoundsInFrame(bounds: FloatArray): RectF {
-        val frameW = overlayWidthPx()
-        val frameH = overlayHeightPx()
-        val scale = minOf(frameW / 780f, frameH / 779f)
+        val scale = fitCenterScale()
+        val (offX, offY) = fitCenterOffsets()
         val drawnW = 780f * scale
         val drawnH = 779f * scale
-        val offX = (frameW - drawnW) / 2f
-        val offY = (frameH - drawnH) / 2f
         return RectF(
             offX + bounds[0] * drawnW, offY + bounds[1] * drawnH,
             offX + bounds[2] * drawnW, offY + bounds[3] * drawnH
+        )
+    }
+
+    /**
+     * subtask 1581 工程3: 拡大枠内での描画矩形。仮想キャンバス座標の
+     * 矩形を、拡大枠内の座標へ写す（窓原点からのオフセットは呼び出し側
+     * が mascotScreenX/Y で付ける）。
+     * - リリース素材: RELEASE_UNIFORM_SCALE の変換後 union を使う。
+     * - 非リリース素材: VISUAL_BOUNDS（780x779 正規化）をキャンバス
+     *   座標へ戻してから写す。
+     * 両者とも、通常枠での FIT_CENTER 描画と画面上の位置・大きさが
+     * 一致する（足元 (400, 699) が同一位置へ来る設計）。
+     */
+    private fun artworkBoundsInExpandedFrame(resId: Int): RectF? {
+        val s = fitCenterScale()
+        val margin = releaseExpandMarginPx().toFloat()
+        val spec = RELEASE_UNIFORM_SCALE[resId]
+        val (left, top, right, bottom) = if (spec != null) {
+            floatArrayOf(spec.unionLeft, spec.unionTop, spec.unionRight, spec.unionBottom)
+        } else {
+            val b = VISUAL_BOUNDS[resId] ?: return null
+            floatArrayOf(b[0] * 780f, b[1] * 779f, b[2] * 780f, b[3] * 779f)
+        }
+        return RectF(
+            margin + (left - RELEASE_VIRTUAL_LEFT) * s,
+            margin + (top - RELEASE_VIRTUAL_TOP) * s,
+            margin + (right - RELEASE_VIRTUAL_LEFT) * s,
+            margin + (bottom - RELEASE_VIRTUAL_TOP) * s
+        )
+    }
+
+    /** キャンバス全体の拡大枠内矩形（尾アンカー用。CANVAS_FULL_BOUNDS 相当）。 */
+    private fun canvasRectInFrame(): RectF {
+        if (!releaseExpandedActive) return artworkBoundsInFrame(CANVAS_FULL_BOUNDS)
+        val s = fitCenterScale()
+        val margin = releaseExpandMarginPx().toFloat()
+        return RectF(
+            margin + (0f - RELEASE_VIRTUAL_LEFT) * s,
+            margin + (0f - RELEASE_VIRTUAL_TOP) * s,
+            margin + (780f - RELEASE_VIRTUAL_LEFT) * s,
+            margin + (779f - RELEASE_VIRTUAL_TOP) * s
         )
     }
 
@@ -5233,8 +6439,8 @@ class MascotService : Service() {
     private fun mascotVisualBoundsOnScreen(): RectF {
         return visualBoundsOnScreen(includePool = false) ?: RectF(
             mascotScreenX().toFloat(), mascotScreenY().toFloat(),
-            (mascotScreenX() + overlayWidthPx()).toFloat(),
-            (mascotScreenY() + overlayHeightPx()).toFloat()
+            (mascotScreenX() + currentFrameWidthPx()).toFloat(),
+            (mascotScreenY() + currentFrameHeightPx()).toFloat()
         )
     }
 
@@ -5270,8 +6476,15 @@ class MascotService : Service() {
     private fun visualBoundsOnScreen(includePool: Boolean): RectF? {
         var result: RectF? = null
         fun include(resId: Int) {
-            val bounds = VISUAL_BOUNDS[resId] ?: return
-            val r = artworkBoundsInFrame(bounds)
+            // subtask 1581 工程3: 拡大モード中は、描画矩形を拡大枠内の
+            // 座標で求める（VISUAL_BOUNDS は通常枠の正規化座標のため、
+            // そのままでは拡大後の描画位置と合わない）。
+            val r = if (releaseExpandedActive) {
+                artworkBoundsInExpandedFrame(resId)
+            } else {
+                val bounds = VISUAL_BOUNDS[resId] ?: return
+                artworkBoundsInFrame(bounds)
+            } ?: return
             val cur = result
             if (cur == null) {
                 result = r
@@ -5428,9 +6641,25 @@ class MascotService : Service() {
         }
     }
 
-    /** 配置に使う安全領域とIME上端を更新し、変化した場合だけ true を返す。 */
-    private fun readPlacementInsets(): Boolean {
+    /** subtask 1743: API 29 専用のインセット再配信ポーリングを開始する。 */
+    private fun startGestureInsetsRedispatchPolling() {
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+            handler.removeCallbacks(gestureInsetsRedispatchPoll)
+            handler.postDelayed(
+                gestureInsetsRedispatchPoll, GESTURE_INSETS_REDISPATCH_INTERVAL_MS
+            )
+        }
+    }
+
+    /**
+     * 配置に使う安全領域と IME 上端を更新し、変化を再評価の保留に
+     * まとめる。ジェスチャー帯の変化は、IME 上端が変わらない場合の
+     * 早期 return より前に検知し、除外更新の予約へ回す（subtask 1768、
+     * 設計判断 (c)。1458 の「IME 不変でも除外が追従する」要件）。
+     */
+    private fun readPlacementInsets() {
         var safeChanged = false
+        var gestureBandsChanged = false
         var metricsImeTop: Int? = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
@@ -5443,13 +6672,42 @@ class MascotService : Service() {
                     val imeType = WindowInsets.Type.ime()
                     val bottom = insets.getInsets(imeType).bottom
                     val bounds = metrics.bounds
+                    // subtask 1768: 取得済みのインセットからジェスチャー
+                    // 帯（四辺）と画面寸法を記録し、前回との差分を検知
+                    // する。記録は updateSystemGestureExclusion 側の
+                    // キャッシュ（subtask 1740 指摘4）を兼ね、読み直し
+                    // （同期 IPC）を避ける。取得に失敗した場合は try の
+                    // 外へ抜けて最後の正常値を維持する。
+                    val gestureInsets = insets.getInsetsIgnoringVisibility(
+                        WindowInsets.Type.systemGestures()
+                    )
+                    val bands = intArrayOf(
+                        gestureInsets.left, gestureInsets.top,
+                        gestureInsets.right, gestureInsets.bottom
+                    )
+                    val prevBands = cachedGestureBands
+                    val prevScreen = cachedGestureBandsScreen
+                    // subtask 1771 (Codex完成品レビュー指摘2): キャッシュ
+                    // 未取得→取得済みの遷移も変化として扱う。従来は
+                    // prevBands/prevScreen が null だと変化なしになり、
+                    // 初回の帯取得に失敗して予約を消費した後、後の
+                    // ポーリングで取得に成功しても値をキャッシュする
+                    // だけで除外更新が予約されなかった。窓が既に正しい
+                    // 隅にあり IME 上端も変わらなければ、次に窓や判定枠
+                    // が変わるまで除外が未設定のまま残る。
+                    gestureBandsChanged = prevBands == null || prevScreen == null ||
+                        (!prevBands.contentEquals(bands) ||
+                            prevScreen.x != bounds.width() ||
+                            prevScreen.y != bounds.height())
+                    cachedGestureBands = bands
+                    cachedGestureBandsScreen = Point(bounds.width(), bounds.height())
                     if (insets.isVisible(imeType) && bottom in 1..bounds.height()) {
                         metricsImeTop = bounds.bottom - bottom
                     }
                 }
             } catch (_: WindowManager.InvalidDisplayException) {
                 // 画面の切替途中。最後に確定した配置のまま次の取得を待つ。
-                return false
+                return
             }
         }
 
@@ -5459,7 +6717,13 @@ class MascotService : Service() {
             null
         }
         val top = metricsImeTop ?: a11yImeTop
-        if (imeTopPx == top) return safeChanged
+        // subtask 1768（設計判断 (c)）: 帯だけの変化（ジェスチャー操作の
+        // 切替等）でも除外を追従させる。窓が動かない場合は
+        // applyWindowGeometry が走らないため、早期 return より前に
+        // ここで予約する。配置再評価の保留とは独立に扱う。
+        if (gestureBandsChanged) requestGestureExclusionUpdate()
+        if (safeChanged || imeTopPx != top) imeReevalPending = true
+        if (imeTopPx == top) return
         imeTopPx = top
         val source = when {
             metricsImeTop != null -> "display-metrics"
@@ -5467,7 +6731,18 @@ class MascotService : Service() {
             else -> "none"
         }
         Log.d("ImeLayout", "source=$source topPx=$top")
-        return true
+        // IME 上端が変われば窓の再配置（refreshImeDrivenLayout →
+        // applyWindowGeometry）が走り、そちらの予約で除外も追従する。
+        // ここでは直接予約しない。
+    }
+
+    /** 呼び出し元のスライド開始・退避が済んだ時点で、同じ窓の再評価を試す。 */
+    private fun postImeLayoutReevaluation(reason: String) {
+        if (!imeReevalPending) return
+        val view = rootView ?: return
+        handler.post {
+            if (rootView === view) refreshImeDrivenLayout(reason)
+        }
     }
 
     /**
@@ -5475,9 +6750,14 @@ class MascotService : Service() {
      * 戻し（左右の辺に沿った上下移動になる）、上の隅では吹き出しの
      * 可用高さだけが変わるため小窓の再配置だけを行う。
      */
-    private fun refreshImeDrivenLayout(reason: String) {
-        if (rootView == null || !isOverlayShown || !positionInitialized) return
-        if (pinchOrResizeActive) return
+    private fun refreshImeDrivenLayout(reason: String, force: Boolean = false) {
+        if (rootView == null) return
+        // 復帰・サイズ変更ではインセットに差がなくても配置を計算し直す。
+        if (force) imeReevalPending = true
+        if (!imeReevalPending || !isOverlayShown || !positionInitialized ||
+            pinchOrResizeActive || isAuxMoving()
+        ) return
+        imeReevalPending = false
         // --- v3.9.6: IME一時避難（subtask 621） ---
         // 下の隅にいる間にキーボードが出たら、同じ側の上の隅へスライドで
         // 一時避難する。避難中も cornerId（保存値）は元の下の隅のまま
@@ -5501,7 +6781,6 @@ class MascotService : Service() {
                 }
                 return
             }
-            if (isAuxMoving()) return
             // 避難中は表示上の上の隅に留まる（小窓の矩形も再計算する）
             // v3.9.7: 安全領域の変化などで目標がずれた場合の追随も、瞬間移動
             // （moveOverlayTo）ではなく必ずスライド経路を通す。本人の
@@ -5519,7 +6798,6 @@ class MascotService : Service() {
             return
         }
         if (imeShown && !cornerIsTop(currentCorner())) {
-            if (isAuxMoving()) return
             imeEvacuated = true
             imeEvacuationFromCorner = currentCorner()
             // v3.9.22 (subtask 1050): 避難は新しい移動のまとまり
@@ -5535,15 +6813,14 @@ class MascotService : Service() {
             )
             return
         }
-        if (isAuxMoving()) return
         val corner = currentCorner()
         val cp = cornerPoint(corner)
         if (cp.first != logicalX || cp.second != logicalY) {
-            if (cornerIsTop(corner) || cp.first != logicalX) {
-                moveOverlayTo(cp.first, cp.second)
-            } else {
-                slideToCorner(corner, horizontalFirst = false)
-            }
+            // subtask 1622: 表示中の窓の元の隅への戻りも、スワイプ時と
+            // 同じスライド経路で滑らかに戻す。従来は上の隅・X方向のずれで
+            // moveOverlayTo（瞬間移動）になっており、下の隅のY方向のずれ
+            // だけがスライドだった。時間は v3.9.6 の体感（180〜340ms）。
+            slideToCorner(corner, horizontalFirst = false)
             return
         }
         layoutAuxiliaryWindows("ime-$reason")
@@ -5705,7 +6982,7 @@ class MascotService : Service() {
         // 尾がこの中心の真上／真下に来るよう、吹き出し自体を中心へ
         // 合わせる方式へ変更した（subtask 954、本人のやり直し指示。
         // 候補生成側のコメントと qc_bubble_reposition_954.md）。
-        val canvasRect = artworkBoundsInFrame(CANVAS_FULL_BOUNDS)
+        val canvasRect = canvasRectInFrame()
         canvasRect.offset(
             mascotScreenX() + artworkOffsetX,
             mascotScreenY() + artworkOffsetY
@@ -6759,6 +8036,16 @@ class MascotService : Service() {
         R.drawable.anim_drag_release_tail7_edit -> 2_667L
         R.drawable.anim_drag_release_flail6_edit -> 1_750L
         R.drawable.anim_drag_release_take5 -> 2_667L
+        // v3.9.36 (subtask 1581 工程3): ①方式で使う _pre 3本。
+        // 画素は union-fit のみで、尺は _gen 版・take5 版と同一
+        // （tuck2 81フレーム・3,375ms、tail7・take5 64フレーム・
+        // 2,667ms。再エンコード時のフレーム数で照合済み）。
+        R.drawable.anim_drag_release_tuck2_pre -> 3_375L
+        R.drawable.anim_drag_release_tail7_pre -> 2_667L
+        R.drawable.anim_drag_release_take5_pre -> 2_667L
+        // subtask 1619: ④びっくりジャンプ r5 take4 の _pre
+        // （64フレーム・2,667ms。尺は生成カット区間と同一）。
+        R.drawable.anim_drag_release_jump4_pre -> 2_667L
         // v3.9.34 (subtask 1394): 対応待ち専用モーション（前足リーチ
         // takeA、133フレーム×41/42ms = 5,542ms）。
         R.drawable.anim_wait_reach -> 5_542L
@@ -7380,6 +8667,14 @@ class MascotService : Service() {
         // v3.5.7: フェードが畳まれたので、小窓のアンカー（描画矩形）は
         // 新素材だけの矩形へ戻す
         fadingOutAssetRes = 0
+        // subtask 1746 (1744 指摘): 旧レイヤーを隠したので、判定枠も
+        // 現在の素材だけで再計算する（フェード中は fadingOutAssetRes
+        // を含めて広げていた分をここで戻す）。
+        layoutGestureView()
+        // subtask 1581 工程3: 表示素材が非リリースに確定したら、
+        // 拡大モードを抜ける（両レイヤーを FIT_CENTER へ戻し、窓を
+        // 通常サイズへ戻す。足元が一致する設計のため跳ねない）。
+        maybeExitReleaseExpanded()
         layoutAuxiliaryWindows("fadeEnd")
         prefetchNext()
     }
@@ -7448,8 +8743,23 @@ class MascotService : Service() {
         }
         val incomingIdx = 1 - settledLayerIdx
         val incoming = layerViews[incomingIdx] ?: return
+        // subtask 1581 工程3修正1 (P2): 入ってくる素材がリリース素材
+        // なら、再生ごとの追加変形の初期化をまず行い、拡大モードへ入る
+        // （入るのはここ＝旧レイヤーの固定が済んだ後。旧レイヤーの行列も
+        // 拡大写像へ切り替える）。初期化は拡大開始とは別で、既に拡大
+        // モード中でも毎回行う（再ドラッグ後の次のリリースで揺れ・押下・
+        // 解放の変形が残るのを防ぐ）。非リリース素材の場合はここでは
+        // 抜けず、フェード完了（completeStateFade）で抜ける。
+        if (resId in DRAG_RELEASE_POOL) {
+            resetReleaseTransformState()
+            enterReleaseExpanded()
+        }
         // 3) 新しい素材をもう一方のレイヤーへ載せる（この時点で表示素材として確定）
         incoming.setImageDrawable(drawable)
+        // subtask 1581 工程3: Drawable の設定と同時に描画行列を適用する
+        // （行列は Drawable と対で決まるため、設定と適用の間に描画が
+        // 入ると1フレームだけ FIT_CENTER で表示されてしまう）。
+        applyLayerMatrix(incoming, resId)
         // v3.5.7: フェードの間、小窓のアンカーは新旧素材の描画矩形の
         // 和集合を使うため、旧素材を退避する（畳むときに 0 へ戻る）
         fadingOutAssetRes = currentAssetRes
@@ -7461,6 +8771,12 @@ class MascotService : Service() {
         if (!animate) {
             fadingOutAssetRes = 0
             pinSettledLayer(incomingIdx)
+            // subtask 1746 (1744 指摘): フェードなしの即時固定でも、
+            // 旧素材を含めて計算した判定枠を現在の素材だけで計算し直す
+            layoutGestureView()
+            // subtask 1581 工程3: フェードなしの即時固定でも、表示素材が
+            // 非リリースに確定したら拡大モードを抜ける。
+            maybeExitReleaseExpanded()
             layoutAuxiliaryWindows("assetSet")
             prefetchNext()
             return
@@ -7515,6 +8831,11 @@ class MascotService : Service() {
         // v3.5.7: フェードを畳んだので和集合アンカー用の旧素材も破棄する
         fadingOutAssetRes = 0
         pinSettledLayer(currentLayerIdx)
+        // subtask 1746 (1744 指摘): 旧レイヤーを隠したので判定枠も再計算する
+        layoutGestureView()
+        // subtask 1581 工程3: フェードを経ずに固定し直した場合も、
+        // 表示素材が非リリースなら拡大モードを抜ける。
+        maybeExitReleaseExpanded()
     }
 
     // ---------- v3.0: ブラウザアクション文の小窓 ----------
@@ -7784,7 +9105,7 @@ class MascotService : Service() {
             onPinchEnd = {
                 finishGestureResize()
                 pinchOrResizeActive = false
-                refreshImeDrivenLayout("resize")
+                refreshImeDrivenLayout("resize", force = true)
                 updateTopFade()
             }
             onSlideResize = { newDp ->
@@ -7798,7 +9119,7 @@ class MascotService : Service() {
             onSlideResizeEnd = {
                 finishGestureResize()
                 pinchOrResizeActive = false
-                refreshImeDrivenLayout("resize")
+                refreshImeDrivenLayout("resize", force = true)
                 updateTopFade()
             }
         }
@@ -7823,14 +9144,97 @@ class MascotService : Service() {
         } else {
             floatArrayOf(TOUCH_IDLE_LEFT, TOUCH_IDLE_TOP, TOUCH_IDLE_RIGHT, TOUCH_IDLE_BOTTOM)
         }
+        // subtask 1742 (1606 指摘): tailgaze の待機プール移籍（subtask
+        // 1736）で、表示中の判定枠は待機枠（左端 0.167）になったが、
+        // tailgaze の描画は左端 0.050 まで届くため、見えている耳・頭の
+        // 一部が判定外になり入力が親ビューに吸収されていた。tailgaze
+        // 表示中だけ、判定枠の左端を描画矩形（VISUAL_BOUNDS の左端）
+        // まで広げる。他3辺は待機枠が描画を覆っている（上 0.026<=0.027、
+        // 右 0.936>=0.9321、下 0.973>=0.8986）ため変更しない。作業枠
+        // （左端 0.026）のときは min のため無変更。拡大モード中は描画が
+        // 仮想キャンバス写像（subtask 1581）で通常枠の正規化座標が
+        // そのまま対応しないため広げない（拡大を抜ける際に再計算される）。
+        // 素材切替のたびに crossfade 側から本関数が呼ばれるため、
+        // tailgaze 終了後は自動で元の枠へ戻る。
+        // subtask 1746 (1744 指摘): クロスフェード中は旧レイヤーが下に
+        // 残って見えているため、フェードアウト中の素材
+        // （fadingOutAssetRes）も判定に含める。含めないと、tailgaze
+        // から別素材への即時クロスフェードで currentAssetRes が切り
+        // 替わった瞬間に枠が基礎枠へ戻り、フェード完了（既定250ms）
+        // まで左にはみ出して見える耳・頭が判定外になる。
+        // fadingOutAssetRes はクロスフェード開始時に旧素材が入り、
+        // 旧レイヤーを隠す経路（completeStateFade／pinCurrentAnim
+        // Layer／フェードなしの即時固定）で 0 へ戻され、その直後に
+        // 本関数で再計算されるため、フェードが畳まれた時点で枠も
+        // 現在の素材だけの形へ戻る。
+        val tailgazeVisible = currentAssetRes == R.drawable.anim_work_tailgaze ||
+            fadingOutAssetRes == R.drawable.anim_work_tailgaze
+        // subtask 1748 (1747 指摘 [P3]): 基礎枠は従来式（subtask 1743
+        // 時点）のまま先に確定し、tailgaze で左端を広げるときだけ、
+        // 基礎枠の右端を固定して幅を再計算する。1746 では右端の独立
+        // 整数化（右端を左端と独立に整数化し、幅を左右座標の差から
+        // 算出）を全状態へ適用したため、広げていない通常枠でも
+        // サイズによって右端が 1px 外へ広がる差分が出た（例：表示枠
+        // 幅 100px・横補正 0 で、待機枠の右端が 92px→93px、作業枠が
+        // 96px→97px）。広げた場合に限れば、79px の例でも右端は
+        // 基礎枠の 73px に固定され、1746 の修正（縮みの解消）は
+        // そのまま保たれる。
+        val baseRectLeft = rect[0]
+        var tailgazeWidened = false
+        if (!releaseExpandedActive && tailgazeVisible) {
+            val bounds = VISUAL_BOUNDS[R.drawable.anim_work_tailgaze]
+            if (bounds != null && bounds[0] < rect[0]) {
+                rect[0] = bounds[0]
+                tailgazeWidened = true
+            }
+        }
         val w = overlayWidthPx()
         val h = overlayHeightPx()
-        val newWidth = ((rect[2] - rect[0]) * w).toInt().coerceAtLeast(1)
+        // 基礎枠（従来式）: 左端と幅をそれぞれ切り捨て、クランプ後の
+        // 左端に幅を足した右端までをここで確定する。
+        val baseLeftPx = (extraLeftPx() + (baseRectLeft * w + artworkOffsetX)).toInt()
+        val baseWidth = ((rect[2] - baseRectLeft) * w).toInt().coerceAtLeast(1)
+        val baseRightPx = baseLeftPx.coerceIn(0, w - baseWidth) + baseWidth
+        val frameLeftPx = (extraLeftPx() + (rect[0] * w + artworkOffsetX)).toInt()
+        // 広げたときだけ右端を基礎枠に固定して幅を引き直し、
+        // 広げていないときは基礎枠の幅そのものを使う（親コミットと
+        // 完全一致）。
+        val newWidth = if (tailgazeWidened) {
+            (baseRightPx - frameLeftPx).coerceAtLeast(1)
+        } else {
+            baseWidth
+        }
         val newHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
-        val newLeft = extraLeftPx() + (rect[0] * w + artworkOffsetX)
-            .toInt().coerceIn(0, w - newWidth)
-        val newTop = extraTopPx() + (rect[1] * h + artworkOffsetY)
-            .toInt().coerceIn(0, h - newHeight)
+        // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、通常枠で従来
+        // どおりクランプした矩形を、拡大窓の座標へ平行移動する。
+        // キャンバス座標へ戻してから写し直す旧式では、丸めが通常時とずれる
+        // 余地があった。平行移動量は、同じキャンバス点の拡大枠内座標 −
+        // 通常枠内座標（= margin − U.left/top·s − offX/offY）。
+        // クランプの上限も拡大枠の寸法にする。
+        val (newLeft, newTop) = if (releaseExpandedActive) {
+            val s = fitCenterScale()
+            val (offX, offY) = fitCenterOffsets()
+            val margin = releaseExpandMarginPx()
+            val frameW = releaseExpandedFrameW
+            val frameH = releaseExpandedFrameH
+            // 通常枠での判定矩形（従来どおりのクランプ）
+            val baseLeft = (rect[0] * w + artworkOffsetX).toInt()
+                .coerceIn(0, w - newWidth)
+            val baseTop = (rect[1] * h + artworkOffsetY).toInt()
+                .coerceIn(0, h - newHeight)
+            val dx = (margin - RELEASE_VIRTUAL_LEFT * s - offX).toInt()
+            val dy = (margin - RELEASE_VIRTUAL_TOP * s - offY).toInt()
+            Pair(
+                (baseLeft + dx).coerceIn(0, frameW - newWidth),
+                (baseTop + dy).coerceIn(0, frameH - newHeight)
+            )
+        } else {
+            Pair(
+                frameLeftPx.coerceIn(0, w - newWidth),
+                (extraTopPx() + (rect[1] * h + artworkOffsetY))
+                    .toInt().coerceIn(0, h - newHeight)
+            )
+        }
         val lp = (view.layoutParams as? FrameLayout.LayoutParams)
             ?: FrameLayout.LayoutParams(dp(48), dp(48))
         // v3.5.5: 矩形が前回と同一なら再設定をスキップする（ドラッグの全 MOVE で
@@ -7846,6 +9250,14 @@ class MascotService : Service() {
         lp.leftMargin = newLeft
         lp.topMargin = newTop
         view.layoutParams = lp
+        // subtask 1740 (1604 指摘3): 当たり範囲が変わったら除外矩形も
+        // 追従させる。待機⇔作業中などの状態切替は、applyWindowGeometry を
+        // 経由しない経路（プール切替・素材切替等）でも判定矩形だけが
+        // 変わるため、ここからも更新する（内容が同じなら何もしない）。
+        // subtask 1768（設計判断 (c)）: LayoutParams を変更した直後の
+        // この位置で予約する。同一矩形スキップの早期 return では
+        // 予約しない（当たり範囲が変わっていないため）。
+        requestGestureExclusionUpdate()
     }
 
     // 実画面サイズ（ステータスバー・ナビバー込み）。FLAG_LAYOUT_IN_SCREEN と基準を揃える。
@@ -7916,6 +9328,11 @@ class MascotService : Service() {
         if (overlayParams == null) return
         if (!positionInitialized) return // 未初期化時は触らない（初回配置は showOverlay 側）
         // v3.5.5: 目標座標は一時変数で計算し、クランプ済みの値だけを反映する
+        // subtask 1581 工程3修正1 (P1-1): 論理座標は常に通常枠の寸法で
+        // クランプする。拡大枠の寸法でクランプすると、下・右の隅では余白分
+        // だけ論理座標を内側へ押し戻してしまう。拡大枠の原点は
+        // applyWindowGeometry が logicalX/Y から算出するため、論理座標が
+        // 正しければ拡大枠も正しい位置に来る。
         val clampedX = logicalX.coerceIn(0, (screenWidthPx() - overlayWidthPx()).coerceAtLeast(0))
         val clampedY = logicalY.coerceIn(0, (screenHeightPx() - overlayHeightPx()).coerceAtLeast(0))
         logicalX = clampedX
@@ -7950,11 +9367,10 @@ class MascotService : Service() {
     }
 
     private fun layoutMascot(dpVal: Int) {
-        val stack = mascotStack ?: return
+        if (mascotStack == null) return
         val w = dp(dpVal)
         baseWidthPx = w
         baseHeightPx = mascotHeightPx(w)
-        stack.layoutParams = FrameLayout.LayoutParams(w, baseHeightPx)
         layoutMascotArtwork()
         touchView?.currentSizeDp = dpVal
         if (positionInitialized) {
@@ -7962,7 +9378,13 @@ class MascotService : Service() {
             logicalX = cp.first
             logicalY = cp.second
         }
-        applyWindowGeometry()
+        // subtask 1581 工程3修正1 (P1-2): 窓・スタック・行列の寸法反映は
+        // syncReleaseExpandedLayout へ一本化する。レイヤーはスタックの
+        // AT_MOST 制約で測られるため、スタックを拡大しないと行列の描画が
+        // スタックの矩形で切れてしまう（sync 内で拡大枠の寸法にする）。
+        // 論理座標が隅へ動いた後で呼ぶこと（拡大原点は論理座標に依存する）。
+        // 通常時はスタックを (w, baseHeightPx) へ戻す（sync 内で同値）。
+        syncReleaseExpandedLayout()
     }
 
     private fun applyMascotSize() {
@@ -8033,6 +9455,40 @@ class MascotService : Service() {
         }
     }
 
+    /** 拡大モード中に保留されたホップ（subtask 1581 工程3修正1、P2）。 */
+    private data class PendingReleaseHop(
+        val hop: ValueAnimator,
+        val durationMs: Long,
+        val browserCompletion: Boolean
+    )
+
+    private var pendingReleaseHop: PendingReleaseHop? = null
+
+    /** 保留したホップがあれば再生する（拡大終了時に呼ぶ）。 */
+    private fun consumePendingReleaseHop() {
+        val pending = pendingReleaseHop ?: return
+        pendingReleaseHop = null
+        // subtask 1581 工程3修正2 (P2-2): ブラウザ完了ホップは、保留中に
+        // 承認待ち等が発生していると古い完了表示を出してしまう。再生時点
+        // でも playBrowserCompletion() と同じ開始条件を通し、通らなければ
+        // 破棄する（反応ホップには開始条件がないのでそのまま再生する）。
+        if (pending.browserCompletion && !canPlayBrowserCompletion()) return
+        playHop(pending.hop, pending.durationMs, pending.browserCompletion)
+    }
+
+    /**
+     * ブラウザ完了ホップを出してよい状態か（subtask 1581 工程3修正2、
+     * P2-2）。受付時（playBrowserCompletion）と、保留したホップの消費時
+     * （consumePendingReleaseHop）の両方で同じ条件を通す。条件を二か所
+     * に直書きすると片方だけ古くなるため、ここに一本化する。
+     * v3.9.22 (subtask 987・989): 承認待ちだけでなくブラウザ対応必須が
+     * 残っている間も完了ホップは出さない（片方の解決で表示を落とさない
+     * ための共通判定）。
+     */
+    private fun canPlayBrowserCompletion(): Boolean =
+        isOverlayShown && !suppressed && !Prefs.isHidden(this) &&
+            !hasUrgentAttention() && glowView != null
+
     /** 通知が届いたときの反応: 呼吸を止めて短く跳ね、終わったら状態に合った呼吸へ戻る。 */
     private fun playReactHop() {
         if (browserCompletionPlaying) return
@@ -8040,17 +9496,21 @@ class MascotService : Service() {
     }
 
     private fun playBrowserCompletion() {
-        // v3.9.22 (subtask 987・989): 承認待ちだけでなくブラウザ
-        // 対応必須が残っている間も完了ホップは出さない（片方の解決で
-        // 表示を落とさないための共通判定）
-        if (!isOverlayShown || suppressed || Prefs.isHidden(this) ||
-            hasUrgentAttention() || glowView == null
-        ) return
+        if (!canPlayBrowserCompletion()) return
         playHop(ValueAnimator.ofFloat(0f, 1f), 500L, browserCompletion = true)
     }
 
     private fun playHop(hop: ValueAnimator, durationMs: Long, browserCompletion: Boolean = false) {
         val wrap = animWrap ?: return
+        // subtask 1581 工程3修正1 (P2): リリース拡大中はホップを保留する。
+        // ホップは animWrap.scaleY/translationY に作用し、拡大中の行列と
+        // 重なる。重ねる仕様は本人確認が必要なため、保留して拡大終了時に
+        // 再生する（最新の1件だけを保持する。古い保留は破棄する）。
+        // cancelReactHop を呼ばないこと（保留を消してしまうため）。
+        if (releaseExpandedActive) {
+            pendingReleaseHop = PendingReleaseHop(hop, durationMs, browserCompletion)
+            return
+        }
         cancelReactHop()
         stopBreathing()
         browserCompletionPlaying = browserCompletion
@@ -8112,13 +9572,42 @@ class MascotService : Service() {
         hop.start()
     }
 
-    private fun cancelReactHop() {
+    /**
+     * 進行中のホップだけを止める（保留分は残す。subtask 1581 工程3修正2、
+     * P2-1）。ホップは animWrap.scaleY/translationY を更新するため、
+     * リリース再生の直前に止めないと、固定行列の外側で縦倍率が変わり
+     * 着地位置も動く。resetReleaseTransformState から呼ぶ。
+     * hopAnimator を先に null へしてから cancel() するため、終了
+     * リスナーは何もしない（呼吸の再開は呼び出し側の流れに任せる）。
+     * ホップが動いていない場合は何もしない（呼吸は触らない）。
+     * subtask 1581 工程3修正3 (P2): 止めたホップがブラウザ完了用
+     * だった場合は、フラグを落として変形を戻した後にグローも再評価
+     * する。終了リスナーは hopAnimator の同一性チェックで抜けるため、
+     * 自然終了時の refreshEffect() が走らず、放っておくと水色グロー
+     * が残る。停止前に browserCompletionPlaying を保存し、停止後に
+     * refreshEffect() を呼ぶのは、removeOverlayViewAnimated() の前例
+     * と同じ形。refreshEffect() の先頭の分岐は browserCompletionPlaying
+     * が false の今は通らないため、ここからの再入はない。
+     */
+    private fun stopInProgressHop() {
         val hop = hopAnimator ?: return
+        val wasCompleting = browserCompletionPlaying
         hopAnimator = null
         browserCompletionPlaying = false
         hop.cancel()
+        // animWrap を素の状態へ戻す（ホップの dip 変形を残さない）。
         stopBreathing()
+        if (wasCompleting) refreshEffect()
+    }
 
+    private fun cancelReactHop() {
+        // subtask 1581 工程3修正1 (P2): 保留中のホップも一緒に消す
+        // （反応ホップが要らなくなった＝ドラッグ開始・窓の破棄など）。
+        // subtask 1581 工程3修正2 (P2-1): 進行中のホップの停止と保留分
+        // の破棄は呼び分けられるようにした。保留だけ残したい呼び出し
+        // 側は stopInProgressHop() を使うこと。
+        pendingReleaseHop = null
+        stopInProgressHop()
     }
 
     /** 上隅の跳ね・伸縮・傾きを合成し、耳が窓の上辺を越えるフレームだけ補正する。 */
@@ -8126,6 +9615,15 @@ class MascotService : Service() {
         val container = artworkContainer ?: return
         val wrap = animWrap ?: return
         val stack = mascotStack ?: return
+        // subtask 1581 工程3: 拡大モード中は上部バウンス補正をしない。
+        // artworkEnvelope は通常枠の座標で、拡大中のスタック寸法と
+        // 合わないため、補正量が誤って出る。enterReleaseExpanded で
+        // コンテナの変形は素の状態（scale 1・shift 0）へ戻してある。
+        if (releaseExpandedActive) {
+            container.scaleY = 1f
+            container.translationY = 0f
+            return
+        }
         val upper = cornerIsTop(currentCorner()) || cornerIsTop(slideFinalCorner) ||
             (dragPhase == DragPhase.DRAGGING && logicalY <= safeAreas().body.top)
         var scale = 1f
@@ -8178,6 +9676,11 @@ class MascotService : Service() {
         dragPhase = DragPhase.DRAGGING
         // v3.9.22 (subtask 1050): 掴み直したら到着リリースの保留は破棄する
         pendingArrivalRelease = null
+        // subtask 1581 工程3修正2 (P2-2): 掴み直したら保留中のホップも
+        // 破棄する（修正1のコメントに書いた仕様を明示的に実装する。
+        // 進行中のホップも止める）。古い保留を残すと、拡大終了時に
+        // 掴み直し前のホップが再生されてしまう。
+        cancelReactHop()
         // v3.6.1: 操作中は不透明へ戻す
         updateTopFade()
         // v3.5.9: 前回ドラッグのリリース速度が残っていたら捨てる（防御）
@@ -8450,6 +9953,9 @@ class MascotService : Service() {
         cancelCornerSlide(preserveRelease = true)
         slideStartX = logicalX
         slideStartY = logicalY
+        // subtask 1751: 到着時の目標変更によるスライド継続は、この
+        // スライドの到着で数え直す
+        slideArrivalContinuationCount = 0
         slideFinalCorner = targetCorner
         slideTemporary = temporary
         slideImeVariant = useImeEvacVariant
@@ -8582,24 +10088,71 @@ class MascotService : Service() {
         val arrivedId = slideArrivalId
         slideArrivalId = 0L
         val arrivedImeVariant = slideImeVariant
+        // subtask 1751: 到着確定で目標が動いていた場合に、スライド継続
+        // 側で一時移動の印を復元するために控える
+        val arrivedTemporary = slideTemporary
         arrivalFinishInProgress = true
-        // 到着時には移動を確定する。途中でIMEや画面領域が変わっても、
-        // 目標との差を再びアニメーション区間へ追加しない。
+        // 到着時には移動を確定する。まず継続（追加区間）の要否を判定し、
+        // 最終確定の場合だけ隅の保存と配置切り替えを行ってから、目標
+        // との差が丸め誤差の範囲なら即時確定する（subtask 1751・1753）。
         slideFinalCorner = -1
         slideAxis = null
         val temporaryArrival = slideTemporary || imeEvacuated
         slideTemporary = false
+        val cp = cornerPoint(target)
+        val settleDx = cp.first - logicalX
+        val settleDy = cp.second - logicalY
+        // subtask 1753: 継続の要否を先に判定する（Codex先生レビュー
+        // subtask 1752 の要修正3）。従来は目標との差を調べる前に
+        // cornerId と Prefs を保存し、素材とタッチ領域の配置も切り替え
+        // ていたため、追加区間の移動中に掴み直したり退避したりすると、
+        // 最終到着前に新しい隅が保存済みになった。隅の保存と配置切り
+        // 替えは、最終確定の時にだけ行う。
+        val settlesHere = (settleDx == 0 && settleDy == 0) ||
+            (kotlin.math.abs(settleDx) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
+                kotlin.math.abs(settleDy) <= ARRIVAL_SETTLE_TOLERANCE_PX) ||
+            slideArrivalContinuationCount >= MAX_ARRIVAL_CONTINUATIONS
+        if (!settlesHere) {
+            // subtask 1751: 移動中にシステムバーやカットアウトが
+            // 変わり、目標の隅自体が動いていた。到着として確定
+            // せず、現在位置から新しい目標へスライドを継続する
+            // （Codex先生レビュー subtask 1750 の指摘2）。到着
+            // 処理（遅延素材の消費など）は継続先の到着で行う
+            // ため、ここでは到着の印を戻して区間だけを積み直す。
+            // 隅の保存と配置切り替えは行わない（subtask 1753）。
+            slideArrivalContinuationCount++
+            arrivalFinishInProgress = false
+            slideFinalCorner = target
+            slideTemporary = arrivedTemporary
+            slideArrivalId = arrivedId
+            Log.d(
+                "SlideMotion",
+                "continue to updated target=$target" +
+                    " dx=$settleDx dy=$settleDy" +
+                    " count=$slideArrivalContinuationCount"
+            )
+            slideSegments.add(cp.first to cp.second)
+            startNextSlideSegment()
+            return
+        }
+        // 最終確定: ここで初めて隅を保存し、素材とタッチ領域の配置を
+        // 切り替える（subtask 1753）。
         if (!temporaryArrival && cornerId != target) {
             cornerId = target
             Prefs.setCornerId(this, target)
             layoutMascotArtwork()
             layoutGestureView()
         }
-        val cp = cornerPoint(target)
-        if (cp.first == logicalX && cp.second == logicalY) {
-            layoutAuxiliaryWindows("corner-arrived")
-        } else {
-            moveOverlayTo(cp.first, cp.second)
+        when {
+            settleDx == 0 && settleDy == 0 ->
+                layoutAuxiliaryWindows("corner-arrived")
+            else ->
+                // 丸め誤差の範囲（補間の roundToInt と cornerPoint の
+                // dp 換算で各軸2px以内）は従来どおり即時確定する。
+                // 継続回数の上限を超えた場合も、目標が揺れ続けて
+                // いる異常事態として即時確定へ倒す（上の settlesHere
+                // 判定で最終確定に倒れている）。
+                moveOverlayTo(cp.first, cp.second)
         }
         scheduleCornerAuxRelayout()
         // v3.9.8: スライド中に遅延した表示更新を到着後に適用する
@@ -8812,6 +10365,7 @@ class MascotService : Service() {
                 refreshAnimState()
             }
         }
+        refreshImeDrivenLayout("slide-arrival")
     }
 
     /**
@@ -9088,6 +10642,8 @@ class MascotService : Service() {
             // なっていたら復帰処理へ合流させる（P1-1／P1-2 の保険）
             ensureReleaseNotStuck("cancelCornerSlide")
         }
+        // slideToCorner から呼ばれる場合もあるため、再評価は post で試す。
+        postImeLayoutReevaluation("slide-cancel")
     }
 
 
@@ -9126,6 +10682,19 @@ class MascotService : Service() {
         if (cornerSlideAnimator != null) return 1f
         if (pinchOrResizeActive) return 1f
         if (bubbleAttached || browserTextAttached) return 1f
+        // subtask 1581 工程3修正1 (P2): 拡大モード中は不透明を保つ。
+        // 描画矩形がクリップ全体の変換後 union（最終フレームよりずっと
+        // 上まで届く）で計算されるため、上隅のリリース中に通常の判定を
+        // すると、着地した最終フレーム自体は上端ゾーンの外でも半透明化へ
+        // 向かってしまう（Codexレビュー指摘）。
+        if (releaseExpandedActive) return 1f
+        // subtask 1581 工程3修正1 (P2): 着地直後のクロスフェード中は、
+        // 旧リリースレイヤーが退場するまでフェード判断を保留する。
+        // 拡大を抜けた直後でも、旧レイヤーの退場が済むまでは描画矩形が
+        // クリップ全体の変換後 union のままのため、同じく着地後だけ
+        // 薄くなる場合がある。フェード完了で旧レイヤーは退場し、描画矩形
+        // は待機素材のものへ戻るため、保留はその250ms間だけ。
+        if (stateFadeInProgress && fadingOutAssetRes in DRAG_RELEASE_POOL) return 1f
         val zonePx = realScreenSize().y * TOP_FADE_ZONE_FRACTION
         return if (mascotVisualBoundsOnScreen().top <= zonePx) TOP_FADE_ALPHA else 1f
     }
@@ -9330,6 +10899,13 @@ class MascotService : Service() {
                         " at=${SystemClock.uptimeMillis()}"
                 )
                 pinCurrentAnimLayer()
+                // subtask 1581 工程3修正1 (P2): 同一インスタンスの
+                // 再始動（ケース3）は crossfadeToDrawable を通らないため、
+                // ここで再生ごとの変形初期化と拡大モードへの進入を行う。
+                // 前のリリースで窓が拡大したまま再ドラッグした場合、
+                // 初期化を飛ばすと揺れ・押下・解放の変形が残る。
+                resetReleaseTransformState()
+                enterReleaseExpanded()
                 finishedDrawable = null
                 // v3.9.29 レビュー修正 (subtask 1314): 明示的な再生し
                 // 直しなので、打ち切り記録からも外す（このインスタンス
@@ -9899,6 +11475,14 @@ class MascotService : Service() {
      * 範囲内でのみクランプしてアンカーそのものへ合わせる。
      * 付け根が届かない場合は尾が斜めになるが、先端はアンカー
      * に合う（検証は qc_bubble_tail_review_fix_977.md）。
+     * subtask 1437（2026-11-26、本人の回答で仕様確定）：尾の
+     * 先端がもっとキャラに向いて見えるよう、傾きを付ける。
+     * 先端は従来どおりアンカー（マスコットの中心）へ正確に
+     * 置き、付け根中心だけを吹き出しの中心側へ最大 6dp 寄せ
+     * る。従来は付け根も先端もアンカーに一致するため通常
+     * ケースでは尾が左右対称の真っ直ぐな三角にしか見えな
+     * かった（詳細は関数内のコメント。検証は
+     * qc_bubble_tail_angle_1437.md）。
      */
     private fun positionBubbleTail(bubble: Rect, anchorCenterX: Float) {
         val drawable = bubbleOutlineDrawable ?: return
@@ -9917,7 +11501,33 @@ class MascotService : Service() {
         }
         val minCx = dp(BUBBLE_CORNER_RADIUS_DP + BUBBLE_TAIL_BASE_HALF_DP)
         val maxCx = (bubble.width() - minCx).coerceAtLeast(minCx)
-        val cx = (anchorCenterX - bubble.left).coerceIn(minCx.toFloat(), maxCx.toFloat())
+        val anchorLocalX = anchorCenterX - bubble.left
+        // subtask 1437（2026-11-26、本人の回答で仕様確定）: 尾を
+        // 先端がマスコット中心へ「くいっと」傾く形にする。従来は
+        // 付け根中心も先端もアンカーに一致させるため、吹き出しが
+        // アンカー中心合わせで置かれる通常ケースでは先端と付け根
+        // のずれが 0 になり、尾は左右対称の真っ直ぐな三角にしか
+        // 見えなかった（斜めになるのは付け根が角丸クランプに当
+        // たる subtask 977 のケースだけ）。加えて尾は突出 5dp・
+        // 付け根半幅 7dp と短く太く、数dpのずれでは向きが読め
+        // ない。本人からは「向きは合っているが、先がもっと
+        // キャラに向いてほしい」との回答があったため、先端は
+        // 従来どおりアンカー（マスコットの中心）へ正確に置いた
+        // まま、付け根中心だけを吹き出しの中心側へ寄せて傾きを
+        // 作る。寄せ量は、アンカーの窓中心からのずれの半分を
+        // 上限 BUBBLE_TAIL_LEAN_MAX_DP で頭打ちにしたもの。
+        // アンカーが窓中心にある場合は寄せ量 0 で従来どおり
+        // 真っ直ぐになる。付け根の出る辺・角丸クランプの範囲・
+        // 先端の狙いはすべて従来どおり。付け根がアンカーへ届
+        // かないケース（977）でも、先端の狙いと傾きの向きは
+        // 従来と変わらず、付け根はクランプ範囲内に収まる
+        // （境界付近では寄せの分だけ数pxずれる）。
+        val lean = ((anchorLocalX - bubble.width() / 2f) *
+            BUBBLE_TAIL_LEAN_FRACTION).coerceIn(
+            -dp(BUBBLE_TAIL_LEAN_MAX_DP).toFloat(),
+            dp(BUBBLE_TAIL_LEAN_MAX_DP).toFloat()
+        )
+        val cx = (anchorLocalX - lean).coerceIn(minCx.toFloat(), maxCx.toFloat())
         drawable.tailSide = if (above) {
             BubbleOutlineDrawable.TailSide.BOTTOM
         } else {
@@ -11423,6 +13033,26 @@ class MascotService : Service() {
         /** v3.9.22 再レビュー修正: 解決済み要求の墓標の保持上限。 */
         private const val MAX_RESOLVED_BROWSER_ACTIONS = 128
 
+        /** subtask 1621 fix2 (P4): マスク中の窓の不透明度。0f ではなく
+         *  0.02f にする。AOSP では alpha=0 のレイヤーは入力上も不可視
+         *  になり、マスク中のタップが背面アプリへ抜ける。0.02f なら
+         *  レイヤーは入力可視のままでタップは本体へ届き、旧バッファの
+         *  残像は 2% で目には見えない。 */
+        private const val RESIZE_MASK_ALPHA = 0.02f
+        /** subtask 1621 fix2 (P3): 復帰ゲートの描画回数（2回目の描画）。 */
+        private const val RESIZE_MASK_DRAW_GATE = 2
+        /** subtask 1621 fix2: 描画が来ない異常時の保険復帰までの時間。 */
+        private const val RESIZE_MASK_INSURANCE_MS = 300L
+        /** subtask 1621 fix2 (P2): 復帰失敗時の再試行の間隔。 */
+        private const val RESIZE_MASK_RETRY_DELAY_MS = 50L
+        /** subtask 1621 fix2 (P2): 復帰失敗時の再試行の上限回数。 */
+        private const val RESIZE_MASK_MAX_RETRIES = 6
+        /** subtask 1621 fix3 (P2): 回復（再生成）ラウンドの遅延。
+         *  再試行を使い切った後、窓の回復をもう一度だけ試すまでの待ち時間。 */
+        private const val RESIZE_MASK_RECOVERY_DELAY_MS = 1000L
+        /** subtask 1621 fix3 (P2): 回復ラウンドの上限回数（1回だけ）。 */
+        private const val RESIZE_MASK_MAX_RECOVERY_ROUNDS = 1
+
         /** v3.9.22 レビュー8回目修正（subtask 1118、P1-2）: 墓標1件に
          *  残す解決済みの回のキー（識別情報）の上限。 */
         private const val MAX_RESOLVED_ROUND_KEYS = 16
@@ -11693,6 +13323,15 @@ class MascotService : Service() {
          *  実移動距離（dp）。IME開閉に伴う追随の微小スライドでは発火
          *  させない（旧・到着モーションの下限 24dp を踏襲。subtask 922）。 */
         private const val RELEASE_MOTION_MIN_TRAVEL_DP = 24
+        /** subtask 1751: 到着確定で即時反映してよい、目標との差の上限
+         *  （px、各軸）。補間の roundToInt と cornerPoint の dp 換算の
+         *  丸め誤差は各軸2px以内に収まるため、これを超える差は
+         *  「移動中に目標の隅自体が動いた」とみなしてスライドを
+         *  継続する（Codex先生レビュー subtask 1750 の指摘2）。 */
+        private const val ARRIVAL_SETTLE_TOLERANCE_PX = 2
+        /** subtask 1751: 目標変更による到着スライド継続の上限回数。
+         *  超えた場合は目標が揺れ続ける異常事態として即時確定へ倒す。 */
+        private const val MAX_ARRIVAL_CONTINUATIONS = 3
         /** v3.9.6: 同一ファイル名のダウンロード完了を二重表示しない間隔（subtask 278）。 */
         private const val DOWNLOAD_DEDUPE_WINDOW_MS = 600_000L
 
@@ -11734,6 +13373,10 @@ class MascotService : Service() {
         /** v3.9.22 (subtask 1051): 仮抑制の安全網の期限。 */
         private const val PROVISIONAL_SUPPRESS_TIMEOUT_MS = 4_000L
         private const val IME_POLL_INTERVAL_MS = 250L
+        /** subtask 1743: API 29 のインセット再配信ポーリングの間隔。 */
+        private const val GESTURE_INSETS_REDISPATCH_INTERVAL_MS = 2_000L
+        /** subtask 1771: 窓の移動後に再配信を予約するまでの静止待ち (ms)。 */
+        private const val GESTURE_INSETS_REDISPATCH_SETTLE_MS = 150L
 
         /**
          * v3.9.19: 通知リスナーの健全性チェックの間隔（subtask 936）。
@@ -11861,6 +13504,19 @@ class MascotService : Service() {
          *  v3.9.20（subtask 954）で突出量が 5dp へ変わり、斜辺は
          *  約35.5°になる。付け根の全幅は不変。 */
         private const val BUBBLE_TAIL_BASE_HALF_DP = 7
+        /** subtask 1437: 尾の傾き（付け根を吹き出し中心側へ寄せる
+         * 量）の上限dp。先端はアンカー（マスコット中心）に置いた
+         * まま、付け根をこの量まで中心側へずらして、先端がキャラ
+         * の方へ「くいっと」傾いて見える形にする（本人の希望、
+         * 2026-11-26）。突出 5dp に対して 6dp の寄せで、先端の
+         * 向きは鉛直から約50°傾く。 */
+        private const val BUBBLE_TAIL_LEAN_MAX_DP = 6
+        /** subtask 1437: 付け根の寄せ量を決める割合。アンカーの
+         * 窓中心からのずれ（px）にこの割合を掛けた量を、上限
+         * （BUBBLE_TAIL_LEAN_MAX_DP）で頭打ちにして寄せる。
+         * アンカーが窓中心に近いほど傾きは小さくなり、中心では
+         * 0（真っ直ぐ）になる。 */
+        private const val BUBBLE_TAIL_LEAN_FRACTION = 0.5f
         private const val BUBBLE_BODY_TEXT_SP = 14f
 
         /** v3.5.7: 小窓の安全領域マージンdp（システムバー・カットアウトを除いた領域へさらに取る余白）。 */
@@ -11954,6 +13610,23 @@ class MascotService : Service() {
             R.drawable.anim_drag_release_tail7_edit to floatArrayOf(0.1077f, 0.0000f, 0.8474f, 1.0000f),
             R.drawable.anim_drag_release_flail6_edit to floatArrayOf(0.1487f, 0.0077f, 0.7897f, 0.9872f),
             R.drawable.anim_drag_release_take5 to floatArrayOf(0.2359f, 0.0077f, 0.7910f, 0.9923f),
+            // v3.9.36 (subtask 1581 工程3): ①方式で使う _pre 3本。値は
+            // 再エンコード済み WebP 本体から alpha>10 の union で実測
+            // （subtask_1581_step3_encode_pre_report.json）。
+            // tuck2_pre・tail7_pre は union-fit の union と一致し、
+            // _gen 版と同一の値。take5_pre は WebP ロッシーのため
+            // メタデータの union (200.6, 6.0, 579.4, 773.0) と 1px
+            // だけ違い、実ファイルの実測 (201, 6, 579, 773) を採用する。
+            R.drawable.anim_drag_release_tuck2_pre to floatArrayOf(0.1654f, 0.0077f, 0.8346f, 0.9923f),
+            R.drawable.anim_drag_release_tail7_pre to floatArrayOf(0.1769f, 0.0077f, 0.8231f, 0.9923f),
+            R.drawable.anim_drag_release_take5_pre to floatArrayOf(0.2577f, 0.0077f, 0.7423f, 0.9923f),
+            // subtask 1619: jump4_pre。本人の確定が take4 から
+            // take1 へ変わったため差し替え（2026-11-27）。実ファイル
+            // の実測 union (83, 6, 697, 772) を正規化した値
+            // （encode_pre_report_jump4）。メタデータの union
+            // (83, 6, 697, 773) とは WebP ロッシーのため下端が
+            // 1px だけ違う。
+            R.drawable.anim_drag_release_jump4_pre to floatArrayOf(0.1064f, 0.0077f, 0.8936f, 0.9910f),
             // v3.9.16: 旧・到着素材の等速化に合わせて実測した値
             // （耳・見回し・くんくんは作り直し、しっぽ・前足は試作851採用）
             // v3.9.17: 到着再生の廃止に伴い、アイドルプールの短尺
@@ -12030,7 +13703,11 @@ class MascotService : Service() {
          *  フレーム＝デフォポーズのためループ再生でも段差が出ない。
          *  尺は約2.1秒と短いため、長尺9本の合間に短いジェスチャが
          *  挟まる形のローテーションになる。各 *2 は由来の長尺版の
-         *  直後に置いた。 */
+         *  直後に置いた。
+         *  subtask 1480（subtask 1736 で現行ラインへ移植）:
+         *  anim_work_tailgaze を作業中プールから移籍し、17本体制に
+         *  した。しっぽを気にして振り向く所作で、作業中より待機の
+         *  文脈に合う（8コマの目視で確認）。 */
         private val IDLE_POOL: List<Int> = listOf(
             R.drawable.anim_idle_main,
             R.drawable.anim_idle_eartilt,
@@ -12050,11 +13727,16 @@ class MascotService : Service() {
             // 伸び take1（220フレーム・9,167ms）と片足ちょいちょい take2
             // （230フレーム・9,583ms）。伸び take2 は控えのため入れない。
             R.drawable.anim_idle_frontpaw_stretch,
-            R.drawable.anim_idle_frontpaw_choichoi
+            R.drawable.anim_idle_frontpaw_choichoi,
+            // subtask 1480（subtask 1736 で移植）: 作業中プールから移籍。
+            R.drawable.anim_work_tailgaze
         )
 
         /** v3.0: 作業中プール。v3.5: 9本体制へ拡張（タイピング引き直しが
-         *  anim_work_main の後継。scan/tap/focus/patapata/tailgaze を追加）。 */
+         *  anim_work_main の後継。scan/tap/focus/patapata/tailgaze を追加）。
+         *  subtask 1480（subtask 1736 で現行ラインへ移植）: tailgaze を
+         *  待機プールへ移籍し、8本体制に戻す。しっぽを気にして振り向く
+         *  所作で、作業中の文脈より待機に合う。 */
         private val WORKING_POOL: List<Int> = listOf(
             R.drawable.anim_work_main,
             R.drawable.anim_work_think,
@@ -12063,8 +13745,7 @@ class MascotService : Service() {
             R.drawable.anim_work_scan,
             R.drawable.anim_work_tap,
             R.drawable.anim_work_focus,
-            R.drawable.anim_work_patapata,
-            R.drawable.anim_work_tailgaze
+            R.drawable.anim_work_patapata
         )
 
         /**
@@ -12197,15 +13878,103 @@ class MascotService : Service() {
          * 64フレーム、通常工程＋アンカー補正で仕上げ）を追加する。
          * v3.9.34 の3本は再生対象から外すだけで、リソース自体は
          * 互換のため残す。
+         * v3.9.36 (subtask 1581 工程3): ①方式（表示側一律拡大）へ
+         * 移行し、プールを「編集前」素材へ差し替えた。_gen・_edit・
+         * take5 の仕上げ済み版は、終盤40%へ幾何補正が掛かっている
+         * ため行列を掛けると二重補正になる。代わりに使うのは、
+         * v3.9.34 版 WebP（_edit 枠の編集前ソース）と、PNG マスター
+         * を union-fit のみで再エンコードした _pre 3本
+         * （anim_drag_release_{tuck2,tail7,take5}_pre）。
+         * 仕上げ済み版のリソースと VISUAL_BOUNDS・animDurationMs の
+         * エントリは互換のため残す（再生対象からは外す）。
+         * subtask 1619: ④びっくりジャンプ第5ラウンド take4
+         * （生成 f0〜f63 の逆再生64フレーム、本人のカット型で
+         * 仕上げ）を _pre として追加。変換後 union (59.1, -168.5,
+         * 712.1, 749.3) は仮想キャンバスの内側のため
+         * RELEASE_VIRTUAL_* は不変。
          */
         private val DRAG_RELEASE_POOL: List<Int> = listOf(
             DRAG_RELEASE_RES,
-            R.drawable.anim_drag_release_tuck2_gen,
-            R.drawable.anim_drag_release_tail7_gen,
-            R.drawable.anim_drag_release_tuck2_edit,
-            R.drawable.anim_drag_release_tail7_edit,
-            R.drawable.anim_drag_release_flail6_edit,
-            R.drawable.anim_drag_release_take5
+            R.drawable.anim_drag_release_tuck2_pre,
+            R.drawable.anim_drag_release_tail7_pre,
+            R.drawable.anim_drag_release_tuck2,
+            R.drawable.anim_drag_release_tail7,
+            R.drawable.anim_drag_release_flail6,
+            R.drawable.anim_drag_release_take5_pre,
+            R.drawable.anim_drag_release_jump4_pre
+        )
+
+        // ---------- subtask 1581 工程3: リリース①方式（表示側一律拡大） ----------
+        //
+        // 設計は design_consult_release_uniform_scale_20261126.md
+        // （Codex先生の設計相談）。再生レイヤーごとに固定の描画行列
+        // （ScaleType.MATRIX＋imageMatrix）を適用する。倍率とアンカーは
+        // 工程2の実測（subtask_1581_step2_metadata.json）で、素材登録時に
+        // 自動計測した値の生成済み定数表として持つ。
+        //
+        // 変換: 素材座標 p → 仮想キャンバス座標 C + k×(p − A)。
+        //   k = 677 / 最終フレーム外接矩形の高さ
+        //   A = 最終フレーム外接矩形の (中心x, 下端)
+        //   C = (400, 699) … 基本ポーズの足元（待機ポーズの足元と同一位置）
+        // これにより全8本の変換後最終フレームは高さ 677・下端 699・
+        // 中心x 400 に揃い、着地後の待機ポーズと大きさが一致する。
+        //
+        // 注意: この表の k・アンカーは「編集前」素材に対する値。
+        // 現在のプール WebP（v3.9.34 版＋_pre 再エンコード版）にだけ
+        // 掛けること。仕上げ済み版（_gen・_edit・take5）には掛けては
+        // いけない（二重補正になる）。プールは上記のとおり編集前素材
+        // へ差し替えてある。
+        //
+        // 仮想キャンバス（全8本の変換後 union の全体外接）は
+        // x −2.5〜820.3、y −397.7〜785.0（幅 822.8 × 高さ 1182.7）。
+        // subtask 1619 で追加した jump4 の変換後 union もこの
+        // 範囲の内側に収まるため、値は据え置き。
+        // リリース再生中は表示窓をこの範囲＋余白へ広げる。
+        // 余白はグロー（12dp）＋artworkOffset 分を吸収する 20dp。
+        private const val RELEASE_VIRTUAL_LEFT = -2.5f
+        private const val RELEASE_VIRTUAL_TOP = -397.7f
+        private const val RELEASE_VIRTUAL_RIGHT = 820.3f
+        private const val RELEASE_VIRTUAL_BOTTOM = 785.0f
+        private const val RELEASE_EXPAND_MARGIN_DP = 20
+        private const val RELEASE_BASE_FOOT_X = 400f
+        private const val RELEASE_BASE_FOOT_Y = 699f
+
+        /** 1枠分の行列パラメータ。union は変換後の全フレーム外接矩形。 */
+        private data class ReleaseUniformScale(
+            val scale: Float,
+            val anchorX: Float,
+            val anchorY: Float,
+            val unionLeft: Float,
+            val unionTop: Float,
+            val unionRight: Float,
+            val unionBottom: Float
+        )
+
+        private val RELEASE_UNIFORM_SCALE: Map<Int, ReleaseUniformScale> = mapOf(
+            R.drawable.anim_drag_release to ReleaseUniformScale(
+                1.011958f, 398.5f, 694.0f, 94.9f, -2.3f, 723.3f, 785.0f
+            ),
+            R.drawable.anim_drag_release_tuck2_pre to ReleaseUniformScale(
+                1.139505f, 371.6f, 701.0f, 123.5f, -93.0f, 718.5f, 781.0f
+            ),
+            R.drawable.anim_drag_release_tail7_pre to ReleaseUniformScale(
+                1.448187f, 380.5f, 739.1f, 49.5f, -362.6f, 778.0f, 748.1f
+            ),
+            R.drawable.anim_drag_release_tuck2 to ReleaseUniformScale(
+                1.084936f, 409.0f, 736.0f, 116.8f, -93.0f, 640.9f, 739.1f
+            ),
+            R.drawable.anim_drag_release_tail7 to ReleaseUniformScale(
+                1.340594f, 347.5f, 777.0f, 46.8f, -342.6f, 820.3f, 701.7f
+            ),
+            R.drawable.anim_drag_release_flail6 to ReleaseUniformScale(
+                1.437367f, 396.0f, 769.0f, -2.5f, -397.7f, 701.8f, 700.4f
+            ),
+            R.drawable.anim_drag_release_take5_pre to ReleaseUniformScale(
+                1.302080f, 394.1f, 771.2f, 147.9f, -297.3f, 641.3f, 701.4f
+            ),
+            R.drawable.anim_drag_release_jump4_pre to ReleaseUniformScale(
+                1.061999f, 383.8f, 752.7f, 80.6f, -94.0f, 732.5f, 720.5f
+            )
         )
 
         /** v3.5.1: ゆらゆら揺れの最大角（度）。掴まれている間だけ付ける
