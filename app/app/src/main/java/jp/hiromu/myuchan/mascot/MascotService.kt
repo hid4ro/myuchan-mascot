@@ -691,8 +691,7 @@ class MascotService : Service() {
     // --- 単一窓の形状管理（v2.6 で導入、v2.6.2 で本体窓＝表示枠のみに変更） ---
     /**
      * マスコットの画面上の左上座標（px）。Prefs の保存位置と対応する論理座標で、
-     * v2.6.2 ではウィンドウの実座標（overlayParams.x/y）と常に一致する
-     * （本体窓は表示枠のみのサイズで、窓内オフセットを持たない）。
+     * 通常表示枠の原点を表す。拡大中の窓原点と素材の描画補正は別に保持する。
      * v3.5.5: 初期化済みかどうかは座標の符号ではなく positionInitialized で
      * 管理する。旧実装は -1 を未初期化の印に流用していたため、ドラッグや
      * ピンチ焦点補正で座標が一時的に負になると「未初期化」と誤認され、
@@ -2794,7 +2793,7 @@ class MascotService : Service() {
         // のクランプで新画面の端まで跳んで見えるため、新画面の範囲内
         // へクランプした現在位置を始点として確定してからスライドを
         // 始める（Codex先生レビュー subtask 1750 の指摘3）。
-        clampOverlayPosition()
+        if (positionInitialized) moveOverlayTo(logicalX, logicalY)
         // subtask 1622: 回転後の元の隅への置き直しも、スワイプ時と同じ
         // スライド経路で滑らかに戻す（従来は moveOverlayTo の瞬間移動
         // だった）。表示中の窓の再配置なので即時配置ではなく
@@ -4415,8 +4414,9 @@ class MascotService : Service() {
     private fun scheduleCornerAuxRelayout() {
         val view = rootView ?: return
         val gen = ++cornerAuxRelayoutGen
+        val moveGen = slideGeneration
         view.postOnAnimation {
-            if (gen != cornerAuxRelayoutGen) return@postOnAnimation
+            if (gen != cornerAuxRelayoutGen || moveGen != slideGeneration) return@postOnAnimation
             if (cornerAuxRelayoutExecutedGen == gen) return@postOnAnimation
             cornerAuxRelayoutExecutedGen = gen
             if (rootView !== view) return@postOnAnimation
@@ -5010,9 +5010,7 @@ class MascotService : Service() {
             Prefs.setCornerId(this, cornerId)
         }
         val initialPosition = cornerPoint(cornerId)
-        logicalX = initialPosition.first
-        logicalY = initialPosition.second
-        positionInitialized = true
+        setLogicalPosition(initialPosition.first, initialPosition.second)
         bubblePlacement = BubblePlacement.NONE
         bubbleWidthPx = 0
         bubbleHeightPx = 0
@@ -5084,8 +5082,12 @@ class MascotService : Service() {
             useScreenCoordinates()
             // v2.5.2: ウィンドウ自体の不透明度を明示する（alpha 衛生。デフォルト1f を固定する）
             alpha = 1f
-            // v2.2: OSのウィンドウ遷移アニメーションで本体がスライドして見えないようにする
             windowAnimations = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                // 位置変更をラップする OS 側のアニメーションも止める。
+                // リサイズ直後のグライドを Surface へ毎フレーム反映できるようにする。
+                setCanPlayMoveAnimation(false)
+            }
             // v2.6.2: 窓の実座標は論理座標そのもの（表示枠のみの窓でオフセットなし）
             x = if (logicalX >= 0) logicalX else 0
             y = if (logicalY >= 0) logicalY else 0
@@ -5169,10 +5171,13 @@ class MascotService : Service() {
         syncBrowserTextWindow()
         // v3.9.0: 初期配置は隅の座標へ（保存座標は隅の決定にだけ使い、
         // 静止位置そのものは常に隅になる。仕様書 §64）
+        val initialPlacementGen = slideGeneration
         container.post {
             if (rootView !== container || !isOverlayShown) return@post
-            val cp = cornerPoint(cornerId)
-            moveOverlayTo(cp.first, cp.second)
+            if (slideGeneration == initialPlacementGen) {
+                val cp = cornerPoint(cornerId)
+                moveOverlayTo(cp.first, cp.second)
+            }
             // v3.6.4: 初期座標が確定したこの時点で、レイアウト確定後の
             // 小窓再配置を予約する（新規生成経路のカバー。仕様書 §48）
             requestAuxRelayoutAfterRestore()
@@ -5186,9 +5191,8 @@ class MascotService : Service() {
     //
     // 【座標の約束】Prefs に保存する位置と、ドラッグ・ピンチ・クランプ等の全ての
     // 計算は「マスコットの画面上の左上」を表す論理座標（logicalX/logicalY）で行う。
-    // v2.6.2 では本体窓は表示枠のみのサイズであり、ウィンドウ（overlayParams）の
-    // 実座標・実寸は論理座標・表示枠寸法と常に一致する。applyWindowGeometry が
-    // その唯一の反映点になる。
+    // 通常時は本体窓と表示枠が一致する。離し再生中は applyWindowGeometry が
+    // 拡大窓の原点と、それに対応する窓内の描画原点を一緒に更新する。
     //
     // 【変遷】v2.6 ではリザーブが吹き出しの表示状態に連動し、表示・消去のたびに
     // 窓の位置・サイズが変わっていた。その変更は WindowManager 側で先に有効化
@@ -5266,22 +5270,37 @@ class MascotService : Service() {
     private fun currentFrameHeightPx(): Int =
         if (releaseExpandedActive) releaseExpandedFrameH else overlayHeightPx()
 
-    /** 拡大枠の寸法と原点（Triple<幅, 高さ, Pair<原点x, 原点y>>）。 */
-    private fun releaseExpandedGeometry(): Triple<Int, Int, Pair<Int, Int>> {
+    private data class ReleaseWindowGeometry(
+        val width: Int,
+        val height: Int,
+        val x: Int,
+        val y: Int,
+        val canvasX: Float,
+        val canvasY: Float
+    )
+
+    /** 窓を画面内へ寄せた分と窓原点の丸め誤差を、窓内の描画原点で吸収する。 */
+    private fun releaseExpandedGeometry(): ReleaseWindowGeometry {
         val s = fitCenterScale()
         val (offX, offY) = fitCenterOffsets()
         val margin = releaseExpandMarginPx()
+        val screen = realScreenSize()
+        val screenW = screen.x.coerceAtLeast(1)
+        val screenH = screen.y.coerceAtLeast(1)
         val frameW = kotlin.math.ceil(
             (RELEASE_VIRTUAL_RIGHT - RELEASE_VIRTUAL_LEFT) * s + 2 * margin
-        ).toInt()
+        ).toInt().coerceIn(1, screenW)
         val frameH = kotlin.math.ceil(
             (RELEASE_VIRTUAL_BOTTOM - RELEASE_VIRTUAL_TOP) * s + 2 * margin
-        ).toInt()
+        ).toInt().coerceIn(1, screenH)
         val originX = (logicalX + offX - margin + RELEASE_VIRTUAL_LEFT * s)
-            .roundToInt()
+            .roundToInt().coerceIn(0, screenW - frameW)
         val originY = (logicalY + offY - margin + RELEASE_VIRTUAL_TOP * s)
-            .roundToInt()
-        return Triple(frameW, frameH, Pair(originX, originY))
+            .roundToInt().coerceIn(0, screenH - frameH)
+        return ReleaseWindowGeometry(
+            frameW, frameH, originX, originY,
+            (logicalX - originX) + offX, (logicalY - originY) + offY
+        )
     }
 
     /** 拡大モード中か。 */
@@ -5292,6 +5311,9 @@ class MascotService : Service() {
     private var releaseExpandedOriginY = 0
     private var releaseExpandedFrameW = 0
     private var releaseExpandedFrameH = 0
+    /** 通常素材のキャンバス原点を拡大窓内へ写した座標（丸め前）。 */
+    private var releaseCanvasOriginX = 0f
+    private var releaseCanvasOriginY = 0f
 
     /**
      * subtask 1621: 拡大の進入・退出で窓をリサイズする瞬間だけ窓の
@@ -5348,9 +5370,8 @@ class MascotService : Service() {
     private fun applyLayerMatrix(layer: ImageView?, resId: Int) {
         if (layer == null || !releaseExpandedActive) return
         val s = fitCenterScale()
-        val margin = releaseExpandMarginPx().toFloat()
-        val ox = margin - RELEASE_VIRTUAL_LEFT * s
-        val oy = margin - RELEASE_VIRTUAL_TOP * s
+        val ox = releaseCanvasOriginX
+        val oy = releaseCanvasOriginY
         val m = android.graphics.Matrix()
         val spec = RELEASE_UNIFORM_SCALE[resId]
         if (spec != null) {
@@ -5959,11 +5980,11 @@ class MascotService : Service() {
         consumePendingReleaseHop()
     }
 
-    /** 表示素材が非リリースに確定していたら拡大モードを抜ける。 */
+    /** 表示素材が非リリースに確定した後、拡大モードを抜ける。 */
     private fun maybeExitReleaseExpanded() {
-        if (releaseExpandedActive && currentAssetRes !in DRAG_RELEASE_POOL) {
-            exitReleaseExpanded()
-        }
+        if (!releaseExpandedActive || currentAssetRes in DRAG_RELEASE_POOL) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE && isAuxMoving()) return
+        exitReleaseExpanded()
     }
 
     /**
@@ -6043,11 +6064,16 @@ class MascotService : Service() {
         // 原点はキャラの描画位置（足元）で合わせたもので、論理座標
         // （logicalX/Y）は通常枠の原点のまま書き換えない。
         if (releaseExpandedActive) {
-            val (expFrameW, expFrameH, expOrigin) = releaseExpandedGeometry()
-            releaseExpandedFrameW = expFrameW
-            releaseExpandedFrameH = expFrameH
-            releaseExpandedOriginX = expOrigin.first
-            releaseExpandedOriginY = expOrigin.second
+            val geometry = releaseExpandedGeometry()
+            val matrixChanged = geometry.canvasX != releaseCanvasOriginX ||
+                geometry.canvasY != releaseCanvasOriginY
+            releaseExpandedFrameW = geometry.width
+            releaseExpandedFrameH = geometry.height
+            releaseExpandedOriginX = geometry.x
+            releaseExpandedOriginY = geometry.y
+            releaseCanvasOriginX = geometry.canvasX
+            releaseCanvasOriginY = geometry.canvasY
+            if (matrixChanged) refreshReleaseMatrices()
         }
         // subtask 1581 工程3: 拡大モード中は拡大枠の寸法・原点を使う。
         val frameW = if (releaseExpandedActive) releaseExpandedFrameW else overlayWidthPx()
@@ -6080,13 +6106,17 @@ class MascotService : Service() {
         params.y = y
         // マスコット（wrap）を窓内の正しい位置へ置く（v2.6.2 ではオフセット 0）
         animWrap?.let { wrap ->
-            val lp = (wrap.layoutParams as? FrameLayout.LayoutParams)
-                ?: FrameLayout.LayoutParams(frameW, frameH)
-            lp.width = frameW
-            lp.height = frameH
-            lp.leftMargin = extraLeft
-            lp.topMargin = extraTop
-            wrap.layoutParams = lp
+            val current = wrap.layoutParams as? FrameLayout.LayoutParams
+            if (current == null || current.width != frameW || current.height != frameH ||
+                current.leftMargin != extraLeft || current.topMargin != extraTop
+            ) {
+                val lp = current ?: FrameLayout.LayoutParams(frameW, frameH)
+                lp.width = frameW
+                lp.height = frameH
+                lp.leftMargin = extraLeft
+                lp.topMargin = extraTop
+                wrap.layoutParams = lp
+            }
         }
         // v3.6.6: 先に本体窓を確定させる（§50。順序の意図は冒頭の
         // コメント参照）。失敗したら小窓側は触らずに打ち切る
@@ -6402,7 +6432,6 @@ class MascotService : Service() {
      */
     private fun artworkBoundsInExpandedFrame(resId: Int): RectF? {
         val s = fitCenterScale()
-        val margin = releaseExpandMarginPx().toFloat()
         val spec = RELEASE_UNIFORM_SCALE[resId]
         val (left, top, right, bottom) = if (spec != null) {
             floatArrayOf(spec.unionLeft, spec.unionTop, spec.unionRight, spec.unionBottom)
@@ -6411,10 +6440,10 @@ class MascotService : Service() {
             floatArrayOf(b[0] * 780f, b[1] * 779f, b[2] * 780f, b[3] * 779f)
         }
         return RectF(
-            margin + (left - RELEASE_VIRTUAL_LEFT) * s,
-            margin + (top - RELEASE_VIRTUAL_TOP) * s,
-            margin + (right - RELEASE_VIRTUAL_LEFT) * s,
-            margin + (bottom - RELEASE_VIRTUAL_TOP) * s
+            releaseCanvasOriginX + left * s,
+            releaseCanvasOriginY + top * s,
+            releaseCanvasOriginX + right * s,
+            releaseCanvasOriginY + bottom * s
         )
     }
 
@@ -6422,37 +6451,34 @@ class MascotService : Service() {
     private fun canvasRectInFrame(): RectF {
         if (!releaseExpandedActive) return artworkBoundsInFrame(CANVAS_FULL_BOUNDS)
         val s = fitCenterScale()
-        val margin = releaseExpandMarginPx().toFloat()
         return RectF(
-            margin + (0f - RELEASE_VIRTUAL_LEFT) * s,
-            margin + (0f - RELEASE_VIRTUAL_TOP) * s,
-            margin + (780f - RELEASE_VIRTUAL_LEFT) * s,
-            margin + (779f - RELEASE_VIRTUAL_TOP) * s
+            releaseCanvasOriginX,
+            releaseCanvasOriginY,
+            releaseCanvasOriginX + 780f * s,
+            releaseCanvasOriginY + 779f * s
         )
     }
 
-    /** 配置する隅・サイズが変わったときだけ、2枚の素材レイヤーに同じ補正を適用する。 */
-    private fun layoutMascotArtwork() {
-        // 基準ポーズは統一キャンバスで揃っている（仕様書 §36.1）。
-        // 個々の素材の最外周を基準にすると耳やしっぽの動きの幅に応じて
-        // 基準ポーズまでずれるため、全素材が収まる共通の補正量を使う。
+    /** 共通キャンバスの余白を、指定した隅に合わせて詰める量。 */
+    private fun artworkOffsetForCorner(corner: Int): Pair<Float, Float> {
         val bounds = artworkBoundsInFrame(ARTWORK_MOTION_BOUNDS)
         val w = overlayWidthPx()
         val h = overlayHeightPx()
-        val corner = currentCorner()
-        // 1px は輪郭データの丸め・補間用。割合分は押下時の拡大と解放時の反動用。
-        artworkOffsetX = artworkEdgeOffset(
+        return artworkEdgeOffset(
             bounds.left, bounds.right, w, cornerIsLeft(corner), 1f + w * 0.035f
-        )
-        artworkOffsetY = artworkEdgeOffset(
+        ) to artworkEdgeOffset(
             bounds.top, bounds.bottom, h, cornerIsTop(corner), 1f + h * 0.015f
         )
-        artworkEnvelope.set(bounds)
-        artworkEnvelope.offset(artworkOffsetX, artworkOffsetY)
+    }
+
+    private fun applyArtworkOffset(x: Float, y: Float) {
+        artworkEnvelope.offset(x - artworkOffsetX, y - artworkOffsetY)
+        artworkOffsetX = x
+        artworkOffsetY = y
         for (layer in layerViews) {
             layer ?: continue
-            layer.translationX = artworkOffsetX
-            layer.translationY = artworkOffsetY
+            layer.translationX = x
+            layer.translationY = y
         }
     }
 
@@ -6761,8 +6787,9 @@ class MascotService : Service() {
     private fun postImeLayoutReevaluation(reason: String) {
         if (!imeReevalPending) return
         val view = rootView ?: return
+        val gen = slideGeneration
         handler.post {
-            if (rootView === view) refreshImeDrivenLayout(reason)
+            if (rootView === view && slideGeneration == gen) refreshImeDrivenLayout(reason)
         }
     }
 
@@ -9312,14 +9339,8 @@ class MascotService : Service() {
         val newHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
         // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、通常枠で従来
         // どおりクランプした矩形を、拡大窓の座標へ平行移動する。
-        // キャンバス座標へ戻してから写し直す旧式では、丸めが通常時とずれる
-        // 余地があった。平行移動量は、同じキャンバス点の拡大枠内座標 −
-        // 通常枠内座標（= margin − U.left/top·s − offX/offY）。
-        // クランプの上限も拡大枠の寸法にする。
+        // 描画行列と同じ窓原点を使い、画面端の配置補正にも追従する。
         val (newLeft, newTop) = if (releaseExpandedActive) {
-            val s = fitCenterScale()
-            val (offX, offY) = fitCenterOffsets()
-            val margin = releaseExpandMarginPx()
             val frameW = releaseExpandedFrameW
             val frameH = releaseExpandedFrameH
             // 通常枠での判定矩形（従来どおりのクランプ）
@@ -9327,11 +9348,11 @@ class MascotService : Service() {
                 .coerceIn(0, w - newWidth)
             val baseTop = (rect[1] * h + artworkOffsetY).toInt()
                 .coerceIn(0, h - newHeight)
-            val dx = (margin - RELEASE_VIRTUAL_LEFT * s - offX).toInt()
-            val dy = (margin - RELEASE_VIRTUAL_TOP * s - offY).toInt()
+            val dx = logicalX - releaseExpandedOriginX
+            val dy = logicalY - releaseExpandedOriginY
             Pair(
-                (baseLeft + dx).coerceIn(0, frameW - newWidth),
-                (baseTop + dy).coerceIn(0, frameH - newHeight)
+                (baseLeft + dx).coerceIn(0, (frameW - newWidth).coerceAtLeast(0)),
+                (baseTop + dy).coerceIn(0, (frameH - newHeight).coerceAtLeast(0))
             )
         } else {
             Pair(
@@ -9423,35 +9444,26 @@ class MascotService : Service() {
     private fun overlayHeightPx(): Int =
         baseHeightPx.takeIf { it > 0 } ?: mascotHeightPx(overlayWidthPx())
 
-    /**
-     * 論理座標（マスコットの画面上の左上）を画面内へクランプし、本体窓へ反映する。
-     * v2.6: 判定ビューは本体窓の中にあるため、位置確定に伴う追随配置は
-     * applyWindowGeometry が窓内座標で完結させる。別窓の吹き出し・定型文パネルは
-     * applyWindowGeometry 経由（吹き出し）と、ここ（パネル）で追随する。
-     */
-    private fun clampOverlayPosition() {
-        if (overlayParams == null) return
-        if (!positionInitialized) return // 未初期化時は触らない（初回配置は showOverlay 側）
-        // v3.5.5: 目標座標は一時変数で計算し、クランプ済みの値だけを反映する
-        // subtask 1581 工程3修正1 (P1-1): 論理座標は常に通常枠の寸法で
-        // クランプする。拡大枠の寸法でクランプすると、下・右の隅では余白分
-        // だけ論理座標を内側へ押し戻してしまう。拡大枠の原点は
-        // applyWindowGeometry が logicalX/Y から算出するため、論理座標が
-        // 正しければ拡大枠も正しい位置に来る。
-        val clampedX = logicalX.coerceIn(0, (screenWidthPx() - overlayWidthPx()).coerceAtLeast(0))
-        val clampedY = logicalY.coerceIn(0, (screenHeightPx() - overlayHeightPx()).coerceAtLeast(0))
-        logicalX = clampedX
-        logicalY = clampedY
-        applyWindowGeometry()
+    /** 通常表示枠を基準に、画面内の論理座標を確定する。 */
+    private fun setLogicalPosition(x: Int, y: Int) {
+        val screen = realScreenSize()
+        logicalX = x.coerceIn(0, (screen.x - overlayWidthPx()).coerceAtLeast(0))
+        logicalY = y.coerceIn(0, (screen.y - overlayHeightPx()).coerceAtLeast(0))
+        positionInitialized = true
     }
 
-    private fun moveOverlayTo(x: Int, y: Int) {
+    private fun moveOverlayTo(
+        x: Int,
+        y: Int,
+        offsetX: Float = artworkOffsetX,
+        offsetY: Float = artworkOffsetY
+    ) {
         if (overlayParams == null) return
-        logicalX = x
-        logicalY = y
-        // v3.5.5: 明示的な配置は座標の確定として扱う
-        positionInitialized = true
-        clampOverlayPosition()
+        setLogicalPosition(x, y)
+        if (offsetX != artworkOffsetX || offsetY != artworkOffsetY) {
+            applyArtworkOffset(offsetX, offsetY)
+        }
+        applyWindowGeometry()
     }
 
     private fun dragOverlayBy(dx: Int, dy: Int) {
@@ -9466,29 +9478,36 @@ class MascotService : Service() {
         }
         val topLeft = cornerPoint(Prefs.CORNER_TOP_LEFT)
         val bottomRight = cornerPoint(Prefs.CORNER_BOTTOM_RIGHT)
-        logicalX = (logicalX + dx).coerceIn(topLeft.first, bottomRight.first)
-        logicalY = (logicalY + dy).coerceIn(topLeft.second, bottomRight.second)
-        clampOverlayPosition()
+        moveOverlayTo(
+            (logicalX + dx).coerceIn(topLeft.first, bottomRight.first),
+            (logicalY + dy).coerceIn(topLeft.second, bottomRight.second)
+        )
     }
 
     private fun layoutMascot(dpVal: Int) {
         if (mascotStack == null) return
+        val corner = currentCorner()
+        val displayCorner = if (imeEvacuated) cornerOf(cornerIsLeft(corner), true) else corner
+        val oldCorner = cornerPoint(displayCorner)
+        // 隅でのリサイズはその隅を支点にする。移動が中断された直後は
+        // 現在位置を維持し、サイズ確定後の再配置はスライドに任せる。
+        val anchored = positionInitialized && dragPhase != DragPhase.DRAGGING &&
+            kotlin.math.abs(oldCorner.first - logicalX) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
+            kotlin.math.abs(oldCorner.second - logicalY) <= ARRIVAL_SETTLE_TOLERANCE_PX
         val w = dp(dpVal)
         baseWidthPx = w
         baseHeightPx = mascotHeightPx(w)
-        layoutMascotArtwork()
+        artworkEnvelope.set(artworkBoundsInFrame(ARTWORK_MOTION_BOUNDS))
+        artworkEnvelope.offset(artworkOffsetX, artworkOffsetY)
+        if (anchored || !isOverlayShown) {
+            val (x, y) = artworkOffsetForCorner(corner)
+            applyArtworkOffset(x, y)
+        }
         touchView?.currentSizeDp = dpVal
         if (positionInitialized) {
-            val cp = cornerPoint(currentCorner())
-            logicalX = cp.first
-            logicalY = cp.second
+            val position = if (anchored) cornerPoint(displayCorner) else logicalX to logicalY
+            setLogicalPosition(position.first, position.second)
         }
-        // subtask 1581 工程3修正1 (P1-2): 窓・スタック・行列の寸法反映は
-        // syncReleaseExpandedLayout へ一本化する。レイヤーはスタックの
-        // AT_MOST 制約で測られるため、スタックを拡大しないと行列の描画が
-        // スタックの矩形で切れてしまう（sync 内で拡大枠の寸法にする）。
-        // 論理座標が隅へ動いた後で呼ぶこと（拡大原点は論理座標に依存する）。
-        // 通常時はスタックを (w, baseHeightPx) へ戻す（sync 内で同値）。
         syncReleaseExpandedLayout()
     }
 
@@ -9496,6 +9515,7 @@ class MascotService : Service() {
         if (mascotStack == null) return
         cancelCornerSlide()
         layoutMascot(Prefs.effectiveSizeDp(this))
+        if (isOverlayShown && !overlayFadingOut) refreshImeDrivenLayout("size", force = true)
     }
 
     private fun finishGestureResize() {
@@ -9918,9 +9938,13 @@ class MascotService : Service() {
         onPressedUp()
         pendingPoolKey = null
         pendingPool = emptyList()
-        if (wasDragging &&
-            DRAG_RELEASE_POOL.isNotEmpty() && assetsAnimated && rootView != null
-        ) {
+        val playRelease =
+            wasDragging && DRAG_RELEASE_POOL.isNotEmpty() && assetsAnimated && rootView != null
+        // 古い OS では窓の移動アニメーションを止める公開 API がない。
+        // 先に移動を開始し、拡大が必要な素材の反映は到着まで既存の保留経路へ流す。
+        val deferExpansion = playRelease && !releaseExpandedActive &&
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        if (playRelease && !deferExpansion) {
             // v3.5.5: 通常切替経路（switchAnimPool）ではなく専用経路へ。
             // 通常経路は同一素材だと showAsset の早期リターンで start() しか
             // 呼ばれず、再生中・再生後の Drawable がフレーム0へ戻らないため、
@@ -9930,7 +9954,7 @@ class MascotService : Service() {
             // 属さない）として到着識別子を0に戻す
             currentReleaseArrivalId = 0L
             playReleaseFromStart()
-        } else {
+        } else if (!playRelease) {
             dragPhase = DragPhase.NONE
             val (key, pool) = resolveAnimPool()
             switchAnimPool(key, pool)
@@ -9945,6 +9969,10 @@ class MascotService : Service() {
                     directDiagonal = dragAxis == SlideAxis.DIAGONAL
                 )
             }
+        }
+        if (deferExpansion) {
+            currentReleaseArrivalId = 0L
+            playReleaseFromStart()
         }
         dragAxis = null
         // v3.6.1: ドラッグ終了（離しモーション中は RELEASE のため不透明の
@@ -10114,19 +10142,6 @@ class MascotService : Service() {
         // 従来どおり継続中の素材のままで、キャッシュは到着まで使わない。
         if (useImeEvacVariant) prefetchReleaseDrawable()
         val targetPoint = cornerPoint(targetCorner)
-        // 実移動が無い呼び出し（既に目標の隅にいる復帰・吸着など）では
-        // 保留プールの消費も行わない（finishSlideToCorner 側の
-        // slideMoved 判定で担保する）。
-        if (targetPoint.first == logicalX && targetPoint.second == logicalY) {
-            Log.d(
-                "SlideMotion",
-                "no-op target=$targetCorner" +
-                    " temporary=$temporary imeVariant=$useImeEvacVariant"
-            )
-            finishSlideToCorner()
-            updateTopFade()
-            return
-        }
         // v3.9.8: スライド自体は素直な滑りのみ。バリエーションは移動中に
         // 出さない（設計転換の経緯は上の見出しコメント参照）。
         // v3.9.17: 到着後モーションも廃止し、到着後は状態プールへ復帰する。
@@ -10154,7 +10169,7 @@ class MascotService : Service() {
 
     /**
      * 溜まっている経由点（slideSegments）へのグライドを開始する。
-     * 経由点が無ければ到着処理へ。
+     * 窓の論理座標に加え、素材の描画補正も同じ進捗で補間する。
      * v3.9.38 (subtask 1874): 区間ごとのアニメーターをやめ、始点（現在の
      * 表示座標）から終点までの経路全体を、1本のアニメーターと共通の
      * 経過時間で駆動する。従来は区間ごとに Decelerate で減速し切って
@@ -10170,24 +10185,34 @@ class MascotService : Service() {
      * も到着処理も行わない。
      */
     private fun startNextSlideSegment() {
-        // 経路の組み立て: 始点は現在の論理座標（＝画面に表示中の座標）。
-        // 経由点・終点は clampOverlayPosition と同じ規則で画面内へ補正
+        // 経路の始点には最後に反映した論理座標と描画補正を使う。
+        // 経由点・終点は setLogicalPosition と同じ規則で画面内へ補正
         // してから確定する（移動前の終点確定）。連続する同一点は落とす。
+        val view = rootView ?: return
+        val fromOffsetX = artworkOffsetX
+        val fromOffsetY = artworkOffsetY
+        val (targetOffsetX, targetOffsetY) = if (slideTemporary || imeEvacuated) {
+            fromOffsetX to fromOffsetY
+        } else {
+            artworkOffsetForCorner(slideFinalCorner)
+        }
+        val offsetMoves = targetOffsetX != fromOffsetX || targetOffsetY != fromOffsetY
         val rawPoints = ArrayList<Pair<Int, Int>>()
         rawPoints.add(logicalX to logicalY)
         while (true) {
             val p = slideSegments.pollFirst() ?: break
             rawPoints.add(p)
         }
-        val maxX = (screenWidthPx() - overlayWidthPx()).coerceAtLeast(0)
-        val maxY = (screenHeightPx() - overlayHeightPx()).coerceAtLeast(0)
+        val screen = realScreenSize()
+        val maxX = (screen.x - overlayWidthPx()).coerceAtLeast(0)
+        val maxY = (screen.y - overlayHeightPx()).coerceAtLeast(0)
         val points = ArrayList<Pair<Int, Int>>(rawPoints.size)
         for (p in rawPoints) {
             val cp = p.first.coerceIn(0, maxX) to p.second.coerceIn(0, maxY)
             if (points.isEmpty() || points[points.size - 1] != cp) points.add(cp)
         }
-        if (points.size < 2) {
-            // 実移動なし（既に終点にいる）。従来どおり到着処理へ。
+        if (points.size < 2 && !offsetMoves) {
+            // 論理座標も素材の描画補正も同じなら、到着処理だけを行う。
             slidePathPoints = emptyList()
             slidePathCumLengths = FloatArray(0)
             slidePathTotalLength = 0f
@@ -10233,36 +10258,31 @@ class MascotService : Service() {
         animator.duration = glideDur
         animator.interpolator = glideInterp
         animator.addUpdateListener { anim ->
-            if (cornerSlideAnimator !== anim || gen != slideGeneration) {
+            if (rootView !== view || cornerSlideAnimator !== anim || gen != slideGeneration) {
                 return@addUpdateListener
             }
             val f = anim.animatedValue as Float
-            val pos = slidePathPositionAt(f)
-            logicalX = pos.first
-            logicalY = pos.second
-            clampOverlayPosition()
+            val (x, y) = slidePathPositionAt(f)
+            moveOverlayTo(
+                x, y,
+                if (f >= 1f) targetOffsetX else fromOffsetX + (targetOffsetX - fromOffsetX) * f,
+                if (f >= 1f) targetOffsetY else fromOffsetY + (targetOffsetY - fromOffsetY) * f
+            )
         }
         animator.addListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
-                if (cornerSlideAnimator !== animation ||
+                if (rootView !== view || cornerSlideAnimator !== animation ||
                     gen != slideGeneration
                 ) return
                 cornerSlideAnimator = null
-                // 終了時は最後に描いた座標をそのまま確定座標として
-                // 引き継ぐ。経路の終点は開始時に補正込みで確定してあり、
-                // 最終フレームの座標と一致するため、到着処理側で座標が
-                // 跳ぶことはない（丸めの最終調整として終点を明示する）。
-                if (slidePathPoints.size >= 2) {
-                    val endPoint = slidePathPoints[slidePathPoints.size - 1]
-                    logicalX = endPoint.first
-                    logicalY = endPoint.second
-                    clampOverlayPosition()
-                }
+                // 座標と描画補正は最後の更新フレームから引き継ぐ。
                 finishSlideToCorner()
             }
 
             override fun onAnimationCancel(animation: Animator) {
-                if (cornerSlideAnimator === animation) cornerSlideAnimator = null
+                if (rootView === view && cornerSlideAnimator === animation &&
+                    gen == slideGeneration
+                ) cornerSlideAnimator = null
             }
         })
         cornerSlideAnimator = animator
@@ -10292,7 +10312,7 @@ class MascotService : Service() {
             (a.second + (b.second - a.second) * t).roundToInt()
     }
 
-    /** 辺スライドの到着処理。隅の座標で確定して保存し、小窓を最終再配置する。
+    /** 辺スライドの最終座標を引き継ぐ。到着できた隅を保存し、小窓を最終再配置する。
      *  v3.9.6: 一時的なスライド（IME避難）と避難中の到着は、隅IDと保存値を
      *  書き換えない（subtask 621。避難中にフリックや吸着が割り込んでも、
      *  保存済みの下の隅が上段に化けないための安全側の倒し方）。 */
@@ -10309,9 +10329,7 @@ class MascotService : Service() {
         // 側で一時移動の印を復元するために控える
         val arrivedTemporary = slideTemporary
         arrivalFinishInProgress = true
-        // 到着時には移動を確定する。まず継続（追加区間）の要否を判定し、
-        // 最終確定の場合だけ隅の保存と配置切り替えを行ってから、目標
-        // との差が丸め誤差の範囲なら即時確定する（subtask 1751・1753）。
+        // 継続の要否を判定し、許容範囲に到着したときだけ隅を保存する。
         slideFinalCorner = -1
         slideAxis = null
         val temporaryArrival = slideTemporary || imeEvacuated
@@ -10319,30 +10337,11 @@ class MascotService : Service() {
         val cp = cornerPoint(target)
         val settleDx = cp.first - logicalX
         val settleDy = cp.second - logicalY
-        // subtask 1753: 継続の要否を先に判定する（Codex先生レビュー
-        // subtask 1752 の要修正3）。従来は目標との差を調べる前に
-        // cornerId と Prefs を保存し、素材とタッチ領域の配置も切り替え
-        // ていたため、追加区間の移動中に掴み直したり退避したりすると、
-        // 最終到着前に新しい隅が保存済みになった。隅の保存と配置切り
-        // 替えは、最終確定の時にだけ行う。
-        // subtask 1897（解消確認レビュー指摘1）: 許容範囲の判定は
-        // ここで1回だけ行い、到着確定と上書きの要否の両方で使う。
-        // 継続上限に到達しても、残差が許容範囲内なら表示座標を
-        // 引き継ぐ。上書きするのは許容範囲外かつ上限到達の異常時だけ。
         val withinTolerance =
             kotlin.math.abs(settleDx) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
                 kotlin.math.abs(settleDy) <= ARRIVAL_SETTLE_TOLERANCE_PX
-        val settlesHere = (settleDx == 0 && settleDy == 0) ||
-            withinTolerance ||
-            slideArrivalContinuationCount >= MAX_ARRIVAL_CONTINUATIONS
-        if (!settlesHere) {
-            // subtask 1751: 移動中にシステムバーやカットアウトが
-            // 変わり、目標の隅自体が動いていた。到着として確定
-            // せず、現在位置から新しい目標へスライドを継続する
-            // （Codex先生レビュー subtask 1750 の指摘2）。到着
-            // 処理（遅延素材の消費など）は継続先の到着で行う
-            // ため、ここでは到着の印を戻して区間だけを積み直す。
-            // 隅の保存と配置切り替えは行わない（subtask 1753）。
+        if (!withinTolerance && slideArrivalContinuationCount < MAX_ARRIVAL_CONTINUATIONS) {
+            // インセット等で目標が変わったら、最後に反映した位置から続ける。
             slideArrivalContinuationCount++
             arrivalFinishInProgress = false
             slideFinalCorner = target
@@ -10350,43 +10349,27 @@ class MascotService : Service() {
             slideArrivalId = arrivedId
             Log.d(
                 "SlideMotion",
-                "continue to updated target=$target" +
-                    " dx=$settleDx dy=$settleDy" +
+                "continue to updated target=$target dx=$settleDx dy=$settleDy" +
                     " count=$slideArrivalContinuationCount"
             )
-            slideSegments.add(cp.first to cp.second)
+            slideSegments.add(cp)
             startNextSlideSegment()
             return
         }
-        // 最終確定: ここで初めて隅を保存し、素材とタッチ領域の配置を
-        // 切り替える（subtask 1753）。
-        if (!temporaryArrival && cornerId != target) {
+
+        // 継続上限では現在位置を維持する。次の安全領域変更などで再評価する。
+        if (!withinTolerance) {
+            imeReevalPending = false
+            if (pendingArrivalRelease?.targetCorner == target) pendingArrivalRelease = null
+            Log.d("SlideMotion", "hold at continuation cap target=$target dx=$settleDx dy=$settleDy")
+        } else if (!temporaryArrival && cornerId != target) {
             cornerId = target
             Prefs.setCornerId(this, target)
-            layoutMascotArtwork()
-            layoutGestureView()
         }
-        val continuationCapExceeded =
-            slideArrivalContinuationCount >= MAX_ARRIVAL_CONTINUATIONS
-        when {
-            settleDx == 0 && settleDy == 0 ->
-                layoutAuxiliaryWindows("corner-arrived")
-            continuationCapExceeded && !withinTolerance ->
-                // 継続回数の上限を超えた場合だけは、目標が揺れ続けて
-                // いる異常事態として、再計算した隅座標へ即時確定へ
-                // 倒す（上の settlesHere 判定で最終確定に倒れている）。
-                // 許容範囲内の残差ではこの分岐に入らない（subtask 1897）。
-                moveOverlayTo(cp.first, cp.second)
-            else ->
-                // subtask 1892（Codex先生レビュー指摘1）＋ 1897:
-                // 丸め誤差の範囲（補間の roundToInt と cornerPoint の
-                // dp 換算で各軸2px以内）の差では、再計算した隅座標で
-                // 論理座標を上書きしない。継続上限に到達した場合も
-                // 同じ（許容範囲内なら表示座標を引き継ぐ）。最後に
-                // 画面へ反映した座標（グライドの経路終点）をそのまま
-                // 確定座標とし、到着処理で座標が跳ぶ余地を無くす。
-                layoutAuxiliaryWindows("corner-arrived")
-        }
+        // 旧 OS で移動中にフェードが終わった場合、ここで窓を通常枠へ戻す。
+        if (!stateFadeInProgress) maybeExitReleaseExpanded()
+        layoutGestureView()
+        layoutAuxiliaryWindows("corner-arrived")
         scheduleCornerAuxRelayout()
         // v3.9.8: スライド中に遅延した表示更新を到着後に適用する
         // （クロスフェード→再生終了処理の順。クロスフェードが入った場合、
@@ -10508,7 +10491,7 @@ class MascotService : Service() {
             // 消えていた。1050 の原因2）。先行リリースがまだ再生中の
             // 到着でも登録し、復帰時に消費する（原因1）。登録した要求
             // は、この関数の末尾で条件を満たせば即時再生する。
-            val arrivalEligible = arrivedImeVariant &&
+            val arrivalEligible = withinTolerance && arrivedImeVariant &&
                 travelPx >= dp(RELEASE_MOTION_MIN_TRAVEL_DP) &&
                 arrivedId != 0L
             val satisfiedByDeferredEnd = deferredReleaseEnded &&
@@ -13261,6 +13244,7 @@ class MascotService : Service() {
                     // v3.5.9: ドラッグ終了時は、状態リセット（サンプル消去）の
                     // 前に UP 地点を最終サンプルとして速度を確定させる
                     val releaseVelocity = if (finishedState == GestureState.DRAGGING) {
+                        emitDragDelta(event.rawX - lastRawX, event.rawY - lastRawY)
                         addVelocitySample(event.eventTime, event.rawX, event.rawY)
                         computeReleaseVelocity(event.eventTime)
                     } else {
