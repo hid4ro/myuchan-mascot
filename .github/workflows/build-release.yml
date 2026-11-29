@@ -12,6 +12,18 @@ name: build-release
 #   keystore restore and again on the built APK): any mismatch fails the
 #   job. A standard debug keystore has the same DN and file size as the
 #   permanent key, so only the fingerprint can tell them apart.
+# - Round 2 (sub 1976): runs #1 and #2 proved that AGP's built-in debug
+#   signing does NOT use the keystore restored to
+#   $HOME/.android/debug.keystore on the GitHub-hosted runner (each run
+#   signed with a different auto-generated debug key, while the restore
+#   assert verified the restored file itself). The repo defines no
+#   signingConfigs anywhere, and local builds never use Gradle
+#   (build-manual.sh signs with apksigner and the repo-root
+#   debug.keystore). So this workflow passes the restored keystore path
+#   to Gradle explicitly (GITHUB_ENV + -D system property) and a CI-only
+#   init script points the debug signing config at it. The init script
+#   also prints the default storeFile AGP had chosen, so the build log
+#   shows where AGP was looking.
 
 on:
   workflow_dispatch:
@@ -81,10 +93,65 @@ jobs:
             echo "  actual:   $RESTORED_SHA256" >&2
             exit 1
           fi
+          # Hand the restored keystore path to the build step (round 2):
+          # AGP's default debug signing does not pick this file up on the
+          # runner, so the path is passed explicitly.
+          echo "PERMANENT_KEYSTORE_PATH=$HOME/.android/debug.keystore" >> "$GITHUB_ENV"
+          echo "PERMANENT_KEYSTORE_PATH exported for the build step"
+
+      - name: Prepare CI signing override (init script)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ci-signing"
+          cat > "$RUNNER_TEMP/ci-signing/permanent-debug-signing.init.gradle" <<'GRADLE_EOF'
+          // CI only (sub 1976, round 2): point AGP's built-in debug signing
+          // config at the permanent keystore restored by the workflow.
+          // Local builds never use this script (and never use Gradle at
+          // all: build-manual.sh signs with apksigner + repo-root keystore).
+          allprojects { proj ->
+              proj.afterEvaluate {
+                  def androidExt = proj.extensions.findByName('android')
+                  if (androidExt != null) {
+                      def debugConfig = androidExt.signingConfigs.findByName('debug')
+                      if (debugConfig != null) {
+                          def keystorePath = System.getProperty('PERMANENT_KEYSTORE_PATH')
+                          if (keystorePath == null || keystorePath.isEmpty()) {
+                              keystorePath = System.getenv('PERMANENT_KEYSTORE_PATH')
+                          }
+                          println "ci-signing: AGP default debug storeFile = ${debugConfig.storeFile}"
+                          if (keystorePath != null && !keystorePath.isEmpty()) {
+                              debugConfig.storeFile = new File(keystorePath)
+                              debugConfig.storePassword = 'android'
+                              debugConfig.keyAlias = 'androiddebugkey'
+                              debugConfig.keyPassword = 'android'
+                              println "ci-signing: debug storeFile overridden -> ${debugConfig.storeFile}"
+                          } else {
+                              println 'ci-signing: PERMANENT_KEYSTORE_PATH not set; leaving default debug signing'
+                          }
+                      }
+                  }
+              }
+          }
+          GRADLE_EOF
+          echo "init script written: $RUNNER_TEMP/ci-signing/permanent-debug-signing.init.gradle"
 
       - name: Build signed debug APK
         working-directory: app
-        run: gradle :app:assembleDebug --stacktrace
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${PERMANENT_KEYSTORE_PATH:-}" ]; then
+            echo "ERROR: PERMANENT_KEYSTORE_PATH is not set (restore step did not publish it)." >&2
+            exit 1
+          fi
+          echo "HOME=$HOME"
+          echo "ANDROID_USER_HOME=${ANDROID_USER_HOME:-<unset>}"
+          echo "PERMANENT_KEYSTORE_PATH=$PERMANENT_KEYSTORE_PATH"
+          ls -la "$HOME/.android/" || true
+          gradle :app:assembleDebug --stacktrace \
+            -I "$RUNNER_TEMP/ci-signing/permanent-debug-signing.init.gradle" \
+            -DPERMANENT_KEYSTORE_PATH="$PERMANENT_KEYSTORE_PATH"
 
       - name: Verify signing certificate fingerprint
         shell: bash
