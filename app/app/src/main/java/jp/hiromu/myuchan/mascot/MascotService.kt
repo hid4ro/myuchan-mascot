@@ -47,6 +47,7 @@ import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
@@ -837,15 +838,31 @@ class MascotService : Service() {
      *  実座標は cornerPoint() が画面・本体サイズ・キーボード状態から
      *  毎回計算する。-1 は未確定（showOverlay で決定する）。 */
     private var cornerId: Int = -1
-    /** スライドの残り区間。対角フリックは1区間で両軸を補間する。 */
+    /** スライドの経由点キュー。開始時に現在の表示座標を始点として
+     *  経路（slidePathPoints）へ組み立てる。対角フリックは経由点を
+     *  持たず、1本の直線で両軸を補間する。 */
     private val slideSegments = java.util.ArrayDeque<Pair<Int, Int>>()
+    /** v3.9.38 (subtask 1874): スライドの世代。新しいグライドの開始と
+     *  取り消しのたびに進める。アニメーターのリスナーは開始時点の世代を
+     *  保持し、世代が進んでいたら座標の書き戻しも到着処理も行わない
+     *  （中断された旧アニメーションのコールバックから座標を書き戻さない
+     *  ためのガード。Codex先生の診断 codex_move_diagnosis_20261129.md）。 */
+    private var slideGeneration = 0L
+    /** v3.9.38 (subtask 1874): 進行中グライドの経路（始点＋経由点＋終点）
+     *  と、その累積距離。終点は開始時に画面内補正込みで確定する。
+     *  グライドは区間ごとのアニメーターではなく、この経路全体を1本の
+     *  アニメーターと共通の経過時間で駆動する。 */
+    private var slidePathPoints: List<Pair<Int, Int>> = emptyList()
+    private var slidePathCumLengths = FloatArray(0)
+    private var slidePathTotalLength = 0f
     /** 辺スライド全体の最終的な行き先の隅。-1 はスライド中でない。 */
     private var slideFinalCorner: Int = -1
     /** v3.9.6: このスライドが一時的な移動（IME避難）で、到着しても
      *  隅IDと保存値を書き換えないことを表す（subtask 621）。 */
     private var slideTemporary = false
-    /** スライド1区間の時間とイージング。v3.9.8 からは区間ごとに距離から
-     *  決める（slideDurationMs）ため、ここは直近区間の記録として保持する。 */
+    /** スライド（グライド全体）の時間とイージング。v3.9.8 からは距離
+     *  から決める（slideDurationMs）ため、ここは直近グライドの記録として
+     *  保持する。v3.9.38 からは区間ごとではなく経路全体の値。 */
     private var slideAnimDurationMs: Long = FLICK_SLIDE_DURATION_MS
     private var slideAnimInterpolator: android.animation.TimeInterpolator =
         DecelerateInterpolator()
@@ -2096,6 +2113,10 @@ class MascotService : Service() {
     private var bubbleOutlineDrawable: BubbleOutlineDrawable? = null
     /** v3.9.16: 吹き出しカード本体（尾の帯分の上マージン調整用。subtask 915）。 */
     private var bubbleCardView: View? = null
+    // subtask 1909: 1907 で持っていた「尾が先端を倒す向き」の
+    // 状態（bubbleTailLeanSign）は廃止した。付け根のずらしを
+    // 画面中央からの距離の連続関数にしたため、符号の切替自体が
+    // 無くなり、状態を持たなくて済む（尾レビュー指摘2）
 
     // --- v3.8: 状態エフェクト（仕様書 §57） ---
     /** v3.9.6: 状態エフェクトのグロー描画ビュー（本体窓の子。キャラの
@@ -6859,8 +6880,11 @@ class MascotService : Service() {
         val full = !moving && bodyBounds != null
         val gap = dp(BUBBLE_GAP_DP)
         // v3.9.20: 吹き出しの縦間隔は専用の bubbleGap（subtask 954）。
-        // gap はステータス小窓の横間隔（statusInnerEdge）用に残す
-        val bubbleGap = dp(BUBBLE_VERTICAL_GAP_DP)
+        // gap はステータス小窓の横間隔（statusInnerEdge）用に残す。
+        // subtask 1909（尾レビュー指摘3）: bubbleGap は候補生成の
+        // 中で場面ごとに決める（通常は BUBBLE_VERTICAL_GAP_DP、
+        // 縦の空きが小さい場面では段階的に詰める）ため、ここでは
+        // 固定しない
         val safe = safeAreas().auxiliary
         // v3.6.3: アンカー／排除矩形は、表示中1素材の外接矩形ではなく
         // 現プール全素材＋表示中素材の和集合（auxVisualBoundsOnScreen）
@@ -7021,9 +7045,73 @@ class MascotService : Service() {
             safe.bottom
         }
 
+        // subtask 1909（Codex先生の尾レビュー指摘1）: 尾の長さと
+        // 表示可否は、確定したカード辺とキャラの不透明外接矩形との
+        // 実際の隙間から決める。従来は縦間隔20dp＋余白4dp の固定
+        // 見積もりだったが、段の外側の境界（rowOuterEdge）は本体窓
+        // やステータス小窓の端も使うため、実際の隙間は場面で変わる
+        // （段の端が8dp張り出せば実際の隙間は32dpになり、固定長
+        // 16dpの尾では先端と輪郭の間隔が約16dpへ広がってしまう）。
+        /** カード辺から不透明外接矩形までの実際の隙間px。 */
+        fun actualBubbleGapPx(r: Rect): Int = if (cornerTop) {
+            r.top - (visualRect.bottom - visualMargin)
+        } else {
+            (visualRect.top + visualMargin) - r.bottom
+        }
+
+        /** 実際の隙間から尾の長さを決める（0＝尾なし）。
+         *  先端と輪郭の間隔は隙間の35%を 6〜9dp に収めたものとし、
+         *  長さは残り（6〜28dp に収める）。隙間が 12dp 未満では
+         *  尾を出さない。 */
+        fun tailLengthForGapPx(gapPx: Int): Int {
+            if (gapPx < dp(BUBBLE_TAIL_MIN_ACTUAL_GAP_DP)) return 0
+            val clearance = (gapPx * BUBBLE_TAIL_TIP_CLEARANCE_FRACTION)
+                .roundToInt()
+                .coerceIn(
+                    dp(BUBBLE_TAIL_TIP_CLEARANCE_MIN_DP),
+                    dp(BUBBLE_TAIL_TIP_CLEARANCE_MAX_DP)
+                )
+            return (gapPx - clearance).coerceIn(
+                dp(BUBBLE_TAIL_LENGTH_MIN_DP),
+                dp(BUBBLE_TAIL_LENGTH_MAX_DP)
+            )
+        }
+
+        /** 尾の帯を含む実窓（カード＋尾側への帯）が障害物・
+         *  ステータス小窓と交差しないこと。候補を採用する時点で
+         *  判定し、通らなければ尾の短縮→非表示を試してから
+         *  次の候補へ進む（指摘1。従来の反映直前の最終確認は
+         *  この判定へ一本化し、重複させない）。 */
+        fun tailBandAdoptable(r: Rect, tailLenPx: Int, status: Rect?): Boolean {
+            if (tailLenPx <= 0) return true
+            val ext = Rect(r)
+            if (cornerTop) ext.top -= tailLenPx else ext.bottom += tailLenPx
+            return ext.avoidsObstacles() &&
+                (status == null || !Rect.intersects(ext, status))
+        }
+
+        /** 候補のカード矩形に対して、尾の長さ（短縮・非表示の
+         *  フォールバック込み）を決める。 */
+        fun adoptTailLengthPx(r: Rect, status: Rect?): Int {
+            val fullLen = tailLengthForGapPx(actualBubbleGapPx(r))
+            if (fullLen <= 0) return 0
+            if (tailBandAdoptable(r, fullLen, status)) return fullLen
+            val shortLen = fullLen / 2
+            return if (shortLen >= dp(BUBBLE_TAIL_LENGTH_MIN_DP) &&
+                tailBandAdoptable(r, shortLen, status)
+            ) {
+                shortLen
+            } else {
+                0
+            }
+        }
+
         var chosenBubble: Rect? = null
         var chosenBubbleLines = 0
         var chosenBubbleCapW = 0
+        // subtask 1909: 採用した候補の尾の長さと実際の隙間
+        var chosenBubbleTailLenPx = 0
+        var chosenBubbleGapPx = 0
         var chosenStatus: Rect? = null
         var statusDiag = ""
         var bubbleDiag = ""
@@ -7052,6 +7140,17 @@ class MascotService : Service() {
                 } else {
                     minOf(frameRect.top, visualRect.top, chosenStatus?.top ?: frameRect.top)
                 }
+                // subtask 1909（尾レビュー指摘3）: 縦間隔は一律20dpに
+                // せず、通常の20dpで収まらない狭い場面では段階的に
+                // 詰めて試す（20→14→8dp）。間隔を詰めた分だけ
+                // 実際の隙間が小さくなり、尾はその隙間から長さが
+                // 決まる（短縮・非表示は adoptTailLengthPx 側）。
+                val gapOptionsPx = intArrayOf(
+                    dp(BUBBLE_VERTICAL_GAP_DP),
+                    dp(BUBBLE_VERTICAL_GAP_NARROW_DP),
+                    dp(BUBBLE_VERTICAL_GAP_MIN_DP)
+                )
+                for (bubbleGap in gapOptionsPx) {
                 val availH = if (cornerTop) {
                     bubbleBottomLimit - (rowOuterEdge + bubbleGap)
                 } else {
@@ -7097,6 +7196,10 @@ class MascotService : Service() {
                                 chosenBubble = r
                                 chosenBubbleLines = Int.MAX_VALUE
                                 chosenBubbleCapW = capW
+                                // subtask 1909: 尾は実際の隙間から
+                                // 決め、帯の交差も採用時点で判定する
+                                chosenBubbleGapPx = actualBubbleGapPx(r)
+                                chosenBubbleTailLenPx = adoptTailLengthPx(r, chosenStatus)
                             }
                             expandedDiag = " expandedCorner(full=" +
                                 "${fullSize.first}x${fullSize.second}," +
@@ -7131,6 +7234,10 @@ class MascotService : Service() {
                                 chosenBubble = r
                                 chosenBubbleLines = lines
                                 chosenBubbleCapW = capW
+                                // subtask 1909: 尾は実際の隙間から
+                                // 決め、帯の交差も採用時点で判定する
+                                chosenBubbleGapPx = actualBubbleGapPx(r)
+                                chosenBubbleTailLenPx = adoptTailLengthPx(r, chosenStatus)
                                 break
                             }
                         }
@@ -7140,6 +7247,10 @@ class MascotService : Service() {
                 } else {
                     bubbleDiag = "bubbleCorner corner=$cornerForLayout" +
                         " availH=$availH capW=$capW noSpace"
+                }
+                // subtask 1909: 候補が採用できたら、より詰めた間隔は
+                // 試さない（通常の20dpを優先する）
+                if (chosenBubble != null) break
                 }
             }
         } else {
@@ -7191,36 +7302,15 @@ class MascotService : Service() {
             // する（設計メモの「収まらない場合は保留」）
             chosenBubble = null
         }
-        // v3.9.20 レビュー修正（subtask 977、P2-2）: 尾の帯を含む
-        // 実際の窓での最終確認。ここまでの判定はすべてカード矩形
-        // で行われるが、窓は反映時に尾の帯（BUBBLE_TAIL_HALF_DP）
-        // だけ本体側へ伸びる。吹き出し窓はタッチを受けるため、
-        // 帯の透明部分も含め、伸ばした後の窓が障害物・ステータス
-        // 小窓と交差しないことを最後に確かめる。交差する場合は
-        // 従来どおり吹き出しを保留にする。なお尾の先端が
+        // v3.9.20 レビュー修正（subtask 977、P2-2）で入れた「尾の帯を
+        // 含む実窓の最終確認」は、subtask 1909（尾レビュー指摘1）で
+        // 候補を採用する時点の判定（tailBandAdoptable）へ前倒しした。
+        // 採用時点で尾の短縮→非表示まで試せるため、帯が理由で吹き
+        // 出し全体を保留にしなくて済む。最終確認としてここに残すと
+        // 同じ判定が二重になるため置かない。なお尾の先端が
         // visualRect の余白（4dp）へ入り込むのは設計どおりの
         // 不変条件のため、visualRect と安全領域の判定はカード
         // 矩形のまま変えない（帯は本体側＝内向きにしか伸びない）。
-        val tailBandBubble = chosenBubble
-        if (tailBandBubble != null) {
-            val extendedWindow = Rect(tailBandBubble)
-            val tailBandPx = dp(BUBBLE_TAIL_HALF_DP)
-            // 帯の伸びる向きは反映側の bubblePlacement と同じ規則
-            // （カード中心が visual 中心より上なら ABOVE＝下端を、
-            // 下なら BELOW＝上端を伸ばす）
-            if (tailBandBubble.centerY().toFloat() <= visual.centerY()) {
-                extendedWindow.bottom += tailBandPx
-            } else {
-                extendedWindow.top -= tailBandPx
-            }
-            val tailWindowOk = extendedWindow.avoidsObstacles() &&
-                (chosenStatus == null ||
-                    !Rect.intersects(extendedWindow, chosenStatus))
-            if (!tailWindowOk) {
-                chosenBubble = null
-                chosenBubbleLines = 0
-            }
-        }
         if (wantBubble) {
             val b = chosenBubble
             if (b != null) {
@@ -7231,26 +7321,28 @@ class MascotService : Service() {
                 } else {
                     BubblePlacement.BELOW
                 }
-                // v3.9.16: 尾の帯を窓へ足す（subtask 915）。尾はカード
-                // から BUBBLE_TAIL_HALF_DP だけ出す設計のため、窓は
-                // カードより尾側へその分だけ高くする。ABOVE（吹き出し
-                // が本体の上）では下端を、BELOW（吹き出しが本体の下）
-                // では上端を伸ばす。
+                // v3.9.16: 尾の帯を窓へ足す（subtask 915）。窓は
+                // カードより尾側へ尾の長さだけ高くする。ABOVE
+                // （吹き出しが本体の上）では下端を、BELOW（吹き出し
+                // が本体の下）では上端を伸ばす。
                 // 伸ばすのは検証（安全領域・本体との非交差）の後だが、
                 // 帯を含む実際の窓と障害物・ステータス小窓との交差は
-                // 直前の最終確認（subtask 977、P2-2）で別途確かめて
-                // ある。それ以外の判定はカード矩形のまま行われる。
-                // v3.9.20（subtask 954）: 突出 5dp・縦間隔 2dp となり、
-                // 尾の先端は間隔を 3dp だけ越えて本体の描画矩形の
-                // 余白（4dp）の内側に触れる（不透明ピクセルには
-                // 届かない。従来の不変条件を維持）。
+                // 候補の採用時点で判定済み（subtask 1909、
+                // tailBandAdoptable）。それ以外の判定はカード矩形の
+                // まま行われる。
+                // subtask 1907: 先端は visualRect へ届かなくなる
+                // （輪郭の手前で止まる）。不変条件はより強い形で
+                // 保たれる。subtask 1909: 尾の長さは固定16dpでは
+                // なく、採用した候補の実際の隙間から決めた長さ
+                // （chosenBubbleTailLenPx。0 のときは尾なしで窓も
+                // 伸ばさない）。
                 // 窓の寸法（bubbleWidthPx / bubbleHeightPx）は伸ばした
                 // 後の窓全体の寸法にする。
-                val tailHalf = dp(BUBBLE_TAIL_HALF_DP)
+                val tailLen = chosenBubbleTailLenPx
                 if (bubblePlacement == BubblePlacement.ABOVE) {
-                    b.bottom += tailHalf
+                    b.bottom += tailLen
                 } else {
-                    b.top -= tailHalf
+                    b.top -= tailLen
                 }
                 bubbleWidthPx = b.width()
                 bubbleHeightPx = b.height()
@@ -7259,7 +7351,20 @@ class MascotService : Service() {
                     // がずれないように、確定した幅キャップ・行数で測り直す）
                     measureBubbleWithLines(chosenBubbleCapW, chosenBubbleLines)
                 }
-                if (full) positionBubbleTail(b, tailAnchorCenterX)
+                if (full) {
+                    // subtask 1907: 尾の狙い点の縦位置（キャラの
+                    // 不透明外接矩形の上端から高さの30%＝頭〜
+                    // おでこ付近）。不透明外接矩形は visualRect
+                    // （余白4dpを含む）から余白を除いたもの。
+                    val marginPx = dp(AUX_VISUAL_MARGIN_DP)
+                    val aimScreenY = visualRect.top + marginPx +
+                        (visualRect.height() - 2 * marginPx) *
+                        BUBBLE_TAIL_AIM_TOP_FRACTION
+                    positionBubbleTail(
+                        b, tailAnchorCenterX, aimScreenY,
+                        tailLen, chosenBubbleGapPx
+                    )
+                }
                 bubbleParams?.let { p ->
                     p.width = b.width()
                     p.height = b.height()
@@ -9920,17 +10025,51 @@ class MascotService : Service() {
     // 本人の追加指示で離しモーションを1回再生する（finishSlideToCorner
     // 参照）。旧・到着素材5本はアイドルプールの短尺バリエーションへ
     // 振り分けた。
+    // v3.9.38: 移動のぎこちなさと移動後の瞬間移動への対応（subtask
+    // 1874、Codex先生の診断 codex_move_diagnosis_20261129.md。先生は
+    // 本人の実機録画で、横移動が途中で約0.4秒止まった直後に約370〜
+    // 620px飛ぶこと、横に動く区間が約0.1秒へ集中することを確認した）。
+    // 区間ごとにアニメーターを分け、各区間が Decelerate で減速し切って
+    // から次区間が始まる従来構造をやめ、経路全体を1本のアニメーターと
+    // 共通の経過時間で駆動する単一グライドへ作り替えた。終点は開始時に
+    // 補正込みで確定し、終了時は最後に描いた座標をそのまま確定座標と
+    // して引き継ぐ。中断された旧アニメーションのコールバックは世代
+    // （slideGeneration）で弾く。詳細は startNextSlideSegment 参照。
+    // なお高さの膨らみとポーズ連動は v3.9.8 の本人方針（スライド中は
+    // 再生中のアニメーションを切り替えない・軌跡の膨らみなし）により
+    // グライドと連動させていない。今回の単一時計化は x・y の駆動を
+    // 1本化するもので、この方針は変えていない。
     /**
-     * v3.9.8: 区間の移動距離から、その区間の時間を決める。スライド自体は
-     * 全パターン共通の「素直な滑り」（直線＋減速）で、時間は v3.9.6 の
-     * 体感（180〜340ms）寄りに戻した（v3.9.7 の距離比例・上限780ms・
-     * 倍率・IME最低520msは、実機で「全体に遅くなった」と評価された）。
-     * イージングも全区間 Decelerate で統一する（呼び出し側）。
+     * v3.9.8: 移動距離から時間を決める。スライド自体は全パターン共通の
+     * 「素直な滑り」で、時間は v3.9.6 の体感（180〜340ms）寄りに戻した
+     * （v3.9.7 の距離比例・上限780ms・倍率・IME最低520msは、実機で
+     * 「全体に遅くなった」と評価された）。
+     * v3.9.38 (subtask 1874): 区間の距離ではなく経路の総距離を渡し、
+     * グライド全体の時間を決める。イージングはグライド全体へ1回だけ
+     * 効かせ、発進と停止の両端だけを緩める（呼び出し側）。
+     * subtask 1892（Codex先生レビュー指摘3）: 基本式のままでは、長い
+     * 複数区間の経路を340msへ収めた時にピーク速度が上がりすぎる
+     * （L字経路2520pxで最大197px/フレーム。横区間の冒頭100msの進み
+     * 割合も旧構造とほぼ同じ59.6%で、横移動への集中を拾えていな
+     * かった）。AccelerateDecelerate の最大傾斜は π/2 なので、ピーク
+     * 速度は (π/2)×総距離÷時間 で決まる。ピークが目標値
+     * SLIDE_PEAK_SPEED_LIMIT_PX_PER_MS（60fps公称で130px/フレーム）
+     * を超える長い経路では、ピークが収まるまで時間を延ばす（上限は
+     * SLIDE_DURATION_MAX_MS で560ms）。560msで打ち切るため、
+     * 約2,781pxを超える経路では計算上のピーク速度は目標値を上回る
+     * （「上限」ではなく「目標値」が正確。解消確認レビューの追加指摘）。
+     * 短い移動では床が効かないため、従来のキビキビ感は落とさない。
      */
     private fun slideDurationMs(distancePx: Float): Long {
         val density = resources.displayMetrics.density.coerceAtLeast(0.1f)
         val distanceDp = distancePx / density
-        return (180f + distanceDp * 0.30f).coerceIn(180f, 340f).toLong()
+        val baseMs = (180f + distanceDp * 0.30f).coerceIn(180f, 340f)
+        val peakFloorMs = (Math.PI.toFloat() / 2f) * distancePx /
+            SLIDE_PEAK_SPEED_LIMIT_PX_PER_MS
+        return maxOf(
+            baseMs,
+            minOf(peakFloorMs, SLIDE_DURATION_MAX_MS.toFloat())
+        ).toLong()
     }
 
     /**
@@ -10013,66 +10152,144 @@ class MascotService : Service() {
         if (logicalX != target.first || logicalY != target.second) slideSegments.add(target)
     }
 
-    /** 辺スライドの次の1区間を開始する。区間が尽きたら到着処理へ。 */
+    /**
+     * 溜まっている経由点（slideSegments）へのグライドを開始する。
+     * 経由点が無ければ到着処理へ。
+     * v3.9.38 (subtask 1874): 区間ごとのアニメーターをやめ、始点（現在の
+     * 表示座標）から終点までの経路全体を、1本のアニメーターと共通の
+     * 経過時間で駆動する。従来は区間ごとに Decelerate で減速し切って
+     * から次区間が始まるため、経由点で一度止まって見え、移動も各区間の
+     * 冒頭約0.1秒へ集中して「ぎこちない」動きになっていた（Codex先生の
+     * 診断 codex_move_diagnosis_20261129.md）。イージングはグライド全体
+     * へ1回だけ効かせ、発進と停止の両端だけを緩める。時間は経路の
+     * 総距離から決める。終点は開始時に画面内補正込みで確定し、終了時は
+     * 最後に描いた座標（＝終点そのもの）を確定座標として
+     * finishSlideToCorner へ引き継ぐため、到着時の吸着で跳ぶ余地が無い。
+     * リスナーはアニメーターの同一性に加えて世代（slideGeneration）でも
+     * 照合し、中断された旧アニメーションのコールバックは座標の書き戻し
+     * も到着処理も行わない。
+     */
     private fun startNextSlideSegment() {
-        val next = slideSegments.pollFirst()
-        if (next == null) {
+        // 経路の組み立て: 始点は現在の論理座標（＝画面に表示中の座標）。
+        // 経由点・終点は clampOverlayPosition と同じ規則で画面内へ補正
+        // してから確定する（移動前の終点確定）。連続する同一点は落とす。
+        val rawPoints = ArrayList<Pair<Int, Int>>()
+        rawPoints.add(logicalX to logicalY)
+        while (true) {
+            val p = slideSegments.pollFirst() ?: break
+            rawPoints.add(p)
+        }
+        val maxX = (screenWidthPx() - overlayWidthPx()).coerceAtLeast(0)
+        val maxY = (screenHeightPx() - overlayHeightPx()).coerceAtLeast(0)
+        val points = ArrayList<Pair<Int, Int>>(rawPoints.size)
+        for (p in rawPoints) {
+            val cp = p.first.coerceIn(0, maxX) to p.second.coerceIn(0, maxY)
+            if (points.isEmpty() || points[points.size - 1] != cp) points.add(cp)
+        }
+        if (points.size < 2) {
+            // 実移動なし（既に終点にいる）。従来どおり到着処理へ。
+            slidePathPoints = emptyList()
+            slidePathCumLengths = FloatArray(0)
+            slidePathTotalLength = 0f
             finishSlideToCorner()
             return
         }
-        val startX = logicalX
-        val startY = logicalY
-        if (startX == next.first && startY == next.second) {
-            startNextSlideSegment()
-            return
+        val cum = FloatArray(points.size)
+        var total = 0f
+        for (i in 1 until points.size) {
+            total += kotlin.math.hypot(
+                (points[i].first - points[i - 1].first).toFloat(),
+                (points[i].second - points[i - 1].second).toFloat()
+            )
+            cum[i] = total
         }
-        // v3.9.8: 時間は区間の距離から決めるが、上限は v3.9.6 の体感
-        // （340ms）までに抑える。軌跡は膨らませず、直線の素直な滑りだけ。
-        val segDx = (next.first - startX).toFloat()
-        val segDy = (next.second - startY).toFloat()
-        val segLen = kotlin.math.hypot(segDx, segDy)
-        val segDur = slideDurationMs(segLen)
-        val segInterp = DecelerateInterpolator()
-        slideAnimDurationMs = segDur
-        slideAnimInterpolator = segInterp
+        slidePathPoints = points
+        slidePathCumLengths = cum
+        slidePathTotalLength = total
+        // v3.9.8: 時間は距離から決めるが、上限は v3.9.6 の体感（340ms）
+        // までに抑える。v3.9.38 では区間ではなく経路の総距離で決める。
+        // ただし subtask 1892 以降、長い経路ではピーク速度の床が効いて
+        // 340ms を超える場合がある（slideDurationMs 参照）。
+        // 軌跡は膨らませず、経由点を通る素直な滑りだけ。
+        val glideDur = slideDurationMs(total)
+        val glideInterp = AccelerateDecelerateInterpolator()
+        slideAnimDurationMs = glideDur
+        slideAnimInterpolator = glideInterp
         slideMoved = true
+        slideAxis = slideAxisFor(
+            (points[points.size - 1].first - points[0].first).toFloat(),
+            (points[points.size - 1].second - points[0].second).toFloat()
+        )
+        val gen = ++slideGeneration
         Log.d(
             "SlideMotion",
-            "segment from=$startX,$startY to=${next.first},${next.second}" +
-                " distancePx=${segLen.roundToInt()} durationMs=$segDur" +
-                " imeVariant=$slideImeVariant"
+            "glide from=${points[0].first},${points[0].second}" +
+                " to=${points[points.size - 1].first},${points[points.size - 1].second}" +
+                " waypoints=${points.size - 2}" +
+                " distancePx=${total.roundToInt()} durationMs=$glideDur" +
+                " gen=$gen imeVariant=$slideImeVariant"
         )
         val animator = ValueAnimator.ofFloat(0f, 1f)
-        animator.duration = segDur
-        animator.interpolator = segInterp
+        animator.duration = glideDur
+        animator.interpolator = glideInterp
         animator.addUpdateListener { anim ->
-            if (cornerSlideAnimator !== anim) return@addUpdateListener
+            if (cornerSlideAnimator !== anim || gen != slideGeneration) {
+                return@addUpdateListener
+            }
             val f = anim.animatedValue as Float
-            // 対角の区間は同じ進捗で両軸を補間する。v3.9.8: 軌跡の
-            // 膨らみは入れない（v3.9.17で到着後モーションも廃止済み）。
-            logicalX = (startX + (next.first - startX) * f).roundToInt()
-            logicalY = (startY + (next.second - startY) * f).roundToInt()
+            val pos = slidePathPositionAt(f)
+            logicalX = pos.first
+            logicalY = pos.second
             clampOverlayPosition()
         }
         animator.addListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
-                if (cornerSlideAnimator !== animation) return
+                if (cornerSlideAnimator !== animation ||
+                    gen != slideGeneration
+                ) return
                 cornerSlideAnimator = null
-                startNextSlideSegment()
+                // 終了時は最後に描いた座標をそのまま確定座標として
+                // 引き継ぐ。経路の終点は開始時に補正込みで確定してあり、
+                // 最終フレームの座標と一致するため、到着処理側で座標が
+                // 跳ぶことはない（丸めの最終調整として終点を明示する）。
+                if (slidePathPoints.size >= 2) {
+                    val endPoint = slidePathPoints[slidePathPoints.size - 1]
+                    logicalX = endPoint.first
+                    logicalY = endPoint.second
+                    clampOverlayPosition()
+                }
+                finishSlideToCorner()
             }
 
             override fun onAnimationCancel(animation: Animator) {
                 if (cornerSlideAnimator === animation) cornerSlideAnimator = null
             }
         })
-        slideAxis = when {
-            startY == next.second -> SlideAxis.HORIZONTAL
-            startX == next.first -> SlideAxis.VERTICAL
-            else -> SlideAxis.DIAGONAL
-        }
         cornerSlideAnimator = animator
         layoutAuxiliaryWindows("corner-slide-start")
         animator.start()
+    }
+
+    /**
+     * v3.9.38 (subtask 1874): グライド経路上の、進捗 f（0〜1）に対応する
+     * 座標。経路の総距離に対する弧長で補間するため、経由点の前後でも
+     * 進み方が途切れない（共通の経過時間で x・y を更新する）。
+     */
+    private fun slidePathPositionAt(f: Float): Pair<Int, Int> {
+        val points = slidePathPoints
+        if (points.size < 2) return logicalX to logicalY
+        val total = slidePathTotalLength
+        if (total <= 0f) return points[points.size - 1]
+        val d = f.coerceIn(0f, 1f) * total
+        var i = 1
+        while (i < points.size - 1 && slidePathCumLengths[i] < d) i++
+        val segStart = slidePathCumLengths[i - 1]
+        val segLen = slidePathCumLengths[i] - segStart
+        val t = if (segLen <= 0f) 0f else ((d - segStart) / segLen).coerceIn(0f, 1f)
+        val a = points[i - 1]
+        val b = points[i]
+        return (a.first + (b.first - a.first) * t).roundToInt() to
+            (a.second + (b.second - a.second) * t).roundToInt()
     }
 
     /** 辺スライドの到着処理。隅の座標で確定して保存し、小窓を最終再配置する。
@@ -10108,9 +10325,15 @@ class MascotService : Service() {
         // ていたため、追加区間の移動中に掴み直したり退避したりすると、
         // 最終到着前に新しい隅が保存済みになった。隅の保存と配置切り
         // 替えは、最終確定の時にだけ行う。
+        // subtask 1897（解消確認レビュー指摘1）: 許容範囲の判定は
+        // ここで1回だけ行い、到着確定と上書きの要否の両方で使う。
+        // 継続上限に到達しても、残差が許容範囲内なら表示座標を
+        // 引き継ぐ。上書きするのは許容範囲外かつ上限到達の異常時だけ。
+        val withinTolerance =
+            kotlin.math.abs(settleDx) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
+                kotlin.math.abs(settleDy) <= ARRIVAL_SETTLE_TOLERANCE_PX
         val settlesHere = (settleDx == 0 && settleDy == 0) ||
-            (kotlin.math.abs(settleDx) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
-                kotlin.math.abs(settleDy) <= ARRIVAL_SETTLE_TOLERANCE_PX) ||
+            withinTolerance ||
             slideArrivalContinuationCount >= MAX_ARRIVAL_CONTINUATIONS
         if (!settlesHere) {
             // subtask 1751: 移動中にシステムバーやカットアウトが
@@ -10143,16 +10366,26 @@ class MascotService : Service() {
             layoutMascotArtwork()
             layoutGestureView()
         }
+        val continuationCapExceeded =
+            slideArrivalContinuationCount >= MAX_ARRIVAL_CONTINUATIONS
         when {
             settleDx == 0 && settleDy == 0 ->
                 layoutAuxiliaryWindows("corner-arrived")
-            else ->
-                // 丸め誤差の範囲（補間の roundToInt と cornerPoint の
-                // dp 換算で各軸2px以内）は従来どおり即時確定する。
-                // 継続回数の上限を超えた場合も、目標が揺れ続けて
-                // いる異常事態として即時確定へ倒す（上の settlesHere
-                // 判定で最終確定に倒れている）。
+            continuationCapExceeded && !withinTolerance ->
+                // 継続回数の上限を超えた場合だけは、目標が揺れ続けて
+                // いる異常事態として、再計算した隅座標へ即時確定へ
+                // 倒す（上の settlesHere 判定で最終確定に倒れている）。
+                // 許容範囲内の残差ではこの分岐に入らない（subtask 1897）。
                 moveOverlayTo(cp.first, cp.second)
+            else ->
+                // subtask 1892（Codex先生レビュー指摘1）＋ 1897:
+                // 丸め誤差の範囲（補間の roundToInt と cornerPoint の
+                // dp 換算で各軸2px以内）の差では、再計算した隅座標で
+                // 論理座標を上書きしない。継続上限に到達した場合も
+                // 同じ（許容範囲内なら表示座標を引き継ぐ）。最後に
+                // 画面へ反映した座標（グライドの経路終点）をそのまま
+                // 確定座標とし、到着処理で座標が跳ぶ余地を無くす。
+                layoutAuxiliaryWindows("corner-arrived")
         }
         scheduleCornerAuxRelayout()
         // v3.9.8: スライド中に遅延した表示更新を到着後に適用する
@@ -10571,6 +10804,13 @@ class MascotService : Service() {
         cornerAuxRelayoutGen++
         // v3.9.0: 辺スライドの残り区間と最終行き先も破棄する（§64）
         slideSegments.clear()
+        // v3.9.38 (subtask 1874): 世代を進め、経路も破棄する。中断された
+        // アニメーターの遅延コールバック（cancel の後に届く終了通知を
+        // 含む）は、世代不一致で座標の書き戻しも到着処理も行わない。
+        slideGeneration++
+        slidePathPoints = emptyList()
+        slidePathCumLengths = FloatArray(0)
+        slidePathTotalLength = 0f
         slideFinalCorner = -1
         slideTemporary = false
         slideImeVariant = false
@@ -11241,7 +11481,7 @@ class MascotService : Service() {
             strokeColor = 0xFFCCCCCC.toInt(),
             strokeWidthPx = dp(1).toFloat(),
             cornerRadiusPx = dp(BUBBLE_CORNER_RADIUS_DP).toFloat(),
-            tailBandPx = dp(BUBBLE_TAIL_HALF_DP).toFloat(),
+            initialTailBandPx = dp(BUBBLE_TAIL_LENGTH_DP).toFloat(),
             tailBaseHalfPx = dp(BUBBLE_TAIL_BASE_HALF_DP).toFloat()
         )
         frame.background = outline
@@ -11483,17 +11723,53 @@ class MascotService : Service() {
      * ケースでは尾が左右対称の真っ直ぐな三角にしか見えな
      * かった（詳細は関数内のコメント。検証は
      * qc_bubble_tail_angle_1437.md）。
+     * subtask 1907（2026-11-29、三者面談の統合仕様で 1437 を
+     * 置き換え）：本人の実機指摘「尾がキャラのほうを向いて
+     * いない。先のほうがくいっと曲がるイメージ」を受け、尾を
+     * 勾玉型へ作り替えた。統合仕様（tail_integration_20261129.md、
+     * くろにゃん案が基軸）の要点：
+     * - 狙い点はキャラの横中央・上から30%（頭〜おでこ）。
+     *   呼び出し側が画面座標で算出して aimScreenY として渡す
+     * - 付け根は狙い点の真下・真上に置かず、隙間 D（縦間隔＋
+     *   visualRect の余白＝24dp）の 0.8 倍（19dp）だけ、先端が
+     *   倒れる向きと反対側へずらす
+     * - 先端は付け根から長さ L（16dp）を、法線から狙い点への
+     *   角度 θ の 0.6 倍（12〜35度に制限）の方向へ進んだ点。
+     *   先端は狙い点そのものには置かず、輪郭の手前で止める
+     *   （残り約8〜9dp。従来の「先端＝アンカー」からは変更）
+     * - 真下付近（アンカーが窓中心から 12dp 以内）では先端の
+     *   倒れる向きを前回値に維持し、切替えには 8dp の遊びを
+     *   入れる。初回の向きは画面中央側から外へ流す向き
+     * ぴーたんの「法線と狙い方向の角度が55°を超えたら側面の
+     * 辺から出す」案は、本アプリの吹き出し配置が上下のみで
+     * 側面の辺から出す配置自体が無いため適用しない（θ が
+     * 大きいケースは曲げ角の上限 35度で受ける）。同じく
+     * 「上下の隙間が12dp未満なら左右の辺へ」は、縦間隔を
+     * 20dp に固定したため該当しない。
+     * subtask 1909（2026-11-29、Codex先生の尾レビューへの対応）：
+     * - 尾の長さと付け根ずらしは、固定の隙間 D=24dp ではなく
+     *   呼び出し側が候補採用時に確定した実際の隙間
+     *   （actualGapPx）から決める。長さ自体も採用時点で確定した
+     *   tailLenPx を受け取る（短縮・尾なしのフォールバック込み）
+     * - 付け根のずらしは符号の状態を持たず、吹き出し中心の
+     *   画面中央からの距離で連続的に決める。中央付近では
+     *   ゼロへ寄るため、左右切替時に付け根が跳ばない
+     * - 曲げ角 φ の下限クランプも、θ が小さい範囲では
+     *   ゼロへなめらかに寄せる形へ変え、先端も跳ばない
      */
-    private fun positionBubbleTail(bubble: Rect, anchorCenterX: Float) {
+    private fun positionBubbleTail(
+        bubble: Rect, anchorCenterX: Float, aimScreenY: Float,
+        tailLenPx: Int, actualGapPx: Int
+    ) {
         val drawable = bubbleOutlineDrawable ?: return
-        val half = dp(BUBBLE_TAIL_HALF_DP)
+        val tailLen = tailLenPx
         val above = bubblePlacement == BubblePlacement.ABOVE
-        // カードの位置：BELOW のときだけ尾の帯（half）だけ下へずらす。
-        // ABOVE のときはカードを窓の上端に置く。
+        // カードの位置：BELOW のときだけ尾の帯（tailLen）だけ下へ
+        // ずらす。ABOVE のときはカードを窓の上端に置く。
         val card = bubbleCardView
         val cardLp = card?.layoutParams as? FrameLayout.LayoutParams
         if (cardLp != null) {
-            val wantTop = if (above) 0 else half
+            val wantTop = if (above) 0 else tailLen
             if (cardLp.topMargin != wantTop) {
                 cardLp.topMargin = wantTop
                 card.layoutParams = cardLp
@@ -11502,44 +11778,100 @@ class MascotService : Service() {
         val minCx = dp(BUBBLE_CORNER_RADIUS_DP + BUBBLE_TAIL_BASE_HALF_DP)
         val maxCx = (bubble.width() - minCx).coerceAtLeast(minCx)
         val anchorLocalX = anchorCenterX - bubble.left
-        // subtask 1437（2026-11-26、本人の回答で仕様確定）: 尾を
-        // 先端がマスコット中心へ「くいっと」傾く形にする。従来は
-        // 付け根中心も先端もアンカーに一致させるため、吹き出しが
-        // アンカー中心合わせで置かれる通常ケースでは先端と付け根
-        // のずれが 0 になり、尾は左右対称の真っ直ぐな三角にしか
-        // 見えなかった（斜めになるのは付け根が角丸クランプに当
-        // たる subtask 977 のケースだけ）。加えて尾は突出 5dp・
-        // 付け根半幅 7dp と短く太く、数dpのずれでは向きが読め
-        // ない。本人からは「向きは合っているが、先がもっと
-        // キャラに向いてほしい」との回答があったため、先端は
-        // 従来どおりアンカー（マスコットの中心）へ正確に置いた
-        // まま、付け根中心だけを吹き出しの中心側へ寄せて傾きを
-        // 作る。寄せ量は、アンカーの窓中心からのずれの半分を
-        // 上限 BUBBLE_TAIL_LEAN_MAX_DP で頭打ちにしたもの。
-        // アンカーが窓中心にある場合は寄せ量 0 で従来どおり
-        // 真っ直ぐになる。付け根の出る辺・角丸クランプの範囲・
-        // 先端の狙いはすべて従来どおり。付け根がアンカーへ届
-        // かないケース（977）でも、先端の狙いと傾きの向きは
-        // 従来と変わらず、付け根はクランプ範囲内に収まる
-        // （境界付近では寄せの分だけ数pxずれる）。
-        val lean = ((anchorLocalX - bubble.width() / 2f) *
-            BUBBLE_TAIL_LEAN_FRACTION).coerceIn(
-            -dp(BUBBLE_TAIL_LEAN_MAX_DP).toFloat(),
-            dp(BUBBLE_TAIL_LEAN_MAX_DP).toFloat()
-        )
-        val cx = (anchorLocalX - lean).coerceIn(minCx.toFloat(), maxCx.toFloat())
+        // subtask 1909: 尾の帯は採用した候補の長さに合わせる
+        // （Drawable 側の帯も同じ値へ更新する）
+        drawable.tailBandPx = tailLen.toFloat()
+        if (tailLen <= 0) {
+            // 尾なし（実際の隙間が小さい・帯が障害物に当たる等で
+            // 採用時点で尾なしになった候補）。カードだけを描く。
+            // 出現アニメーションの横基点は従来どおりアンカーへ
+            // 合わせておく
+            drawable.tailSide = BubbleOutlineDrawable.TailSide.NONE
+            drawable.tailCenterXPx = anchorLocalX.coerceIn(
+                minCx.toFloat(), maxCx.toFloat()
+            )
+            drawable.tailTipXPx = anchorLocalX
+                .coerceIn(0f, bubble.width().toFloat())
+            drawable.tailTipYPx = null
+            return
+        }
+        // subtask 1909（尾レビュー指摘2）: 付け根のずらしを連続化
+        // する。1907 は「倒れる向き（符号）」の状態を持ち、固定
+        // 19dp のずらしを符号反転で切り替えていたため、切替時に
+        // 付け根が約38dp・先端が約31dp 飛んでいた。ずらし量を
+        // 「吹き出し中心の画面中央からの距離」の連続関数にし、
+        // 中央付近ではゼロへ寄せる（くろにゃん案の連続化）。
+        // 符号の切替そのものが無くなるため、不感帯・ヒステリシス
+        // の状態（bubbleTailLeanSign）も不要になった。
+        // ずらしの最大量は、実際の隙間（actualGapPx）の 0.8 倍を
+        // 40dp で頭打ちにしたもの（1907 の D=24dp 固定から、指摘1
+        // の実際の隙間へ変更）。
+        val density = resources.displayMetrics.density.coerceAtLeast(0.1f)
+        val screenCenterX = resources.displayMetrics.widthPixels / 2f
+        val leanFactor = ((screenCenterX - bubble.centerX().toFloat()) /
+            dp(BUBBLE_TAIL_SHIFT_TAPER_DP).toFloat()).coerceIn(-1f, 1f)
+        val maxShiftPx = ((actualGapPx / density) *
+            BUBBLE_TAIL_ROOT_SHIFT_FRACTION)
+            .coerceAtMost(BUBBLE_TAIL_ROOT_SHIFT_MAX_DP.toFloat()) * density
+        // 付け根中心：狙い点の真下・真上から、画面中央側へ
+        // ずらす（先端は中央側から外へ流れる向きに倒れる。
+        // 1907 の初回の向き付けと同じ）。付け根が角丸の直線部分へ
+        // 収まる範囲へのクランプは従来どおり（角丸半径＋w/2 以上
+        // 角から離す、という統合仕様にも一致する）。
+        val cx = (anchorLocalX + leanFactor * maxShiftPx)
+            .coerceIn(minCx.toFloat(), maxCx.toFloat())
+        // 先端：付け根から法線方向へ L を、狙い点への角度 θ の
+        // 0.6 倍（12〜35度）だけ倒して進んだ点（くろにゃんの
+        // tailPath の決め方）。θ が 5度未満なら符号は倒れる向き
+        // から決める（法線まわりで符号が反転するため、辺ごとに
+        // 換算する）。付け根の画面座標は、帯を含む窓矩形から
+        // カード端を逆算する。
+        val rootScreenX = bubble.left + cx
+        val rootScreenY = if (above) {
+            (bubble.bottom - tailLen).toFloat()
+        } else {
+            (bubble.top + tailLen).toFloat()
+        }
+        val nx = 0f
+        val ny = if (above) 1f else -1f
+        val ux = anchorCenterX - rootScreenX
+        val uy = aimScreenY - rootScreenY
+        val theta = kotlin.math.atan2(nx * uy - ny * ux, nx * ux + ny * uy)
+        val deg = (Math.PI / 180.0).toFloat()
+        // subtask 1909（指摘2）: 曲げ角 φ も連続化する。1907 は
+        // 下限12度へクランプし、θ が小さいときは符号を倒れる向き
+        // から決めていたため、θ の符号が替わる点で φ が -12度から
+        // +12度へ跳び、先端が飛んでいた。θ の 0.6 倍が下限未満の
+        // 範囲では、下限×(割合)^1.5 でゼロへなめらかに寄せる
+        // （θ=0 では真っ直ぐ）。付け根の連続化と合わせて、左右
+        // 切替時に付け根・先端のどちらも跳ばない。
+        val rawBendDeg = kotlin.math.abs(theta) / deg * BUBBLE_TAIL_BEND_FRACTION
+        val phiMagDeg = if (rawBendDeg >= BUBBLE_TAIL_BEND_MIN_DEG) {
+            rawBendDeg.coerceAtMost(BUBBLE_TAIL_BEND_MAX_DEG)
+        } else {
+            BUBBLE_TAIL_BEND_MIN_DEG * Math.pow(
+                (rawBendDeg / BUBBLE_TAIL_BEND_MIN_DEG).toDouble(), 1.5
+            ).toFloat()
+        }
+        val phi = kotlin.math.sign(theta) * phiMagDeg * deg
+        val tipScreenX = rootScreenX + tailLen * (nx * kotlin.math.cos(phi) -
+            ny * kotlin.math.sin(phi))
+        val tipScreenY = rootScreenY + tailLen * (nx * kotlin.math.sin(phi) +
+            ny * kotlin.math.cos(phi))
         drawable.tailSide = if (above) {
             BubbleOutlineDrawable.TailSide.BOTTOM
         } else {
             BubbleOutlineDrawable.TailSide.TOP
         }
         drawable.tailCenterXPx = cx
-        // v3.9.20 レビュー修正（subtask 977、P2-1）: 先端は付け根
-        // 中心のクランプ（角丸の直線部分）を受けず、アンカー
-        // そのものへ合わせる。クランプは窓の範囲内だけに留める
-        // ため、付け根が届かない配置でも先端はアンカーに合う
-        drawable.tailTipXPx = (anchorCenterX - bubble.left)
+        // 先端は付け根中心のクランプ（角丸の直線部分）を受けず、
+        // 窓の範囲内でのみ寄せる（subtask 977 の分離は維持）。
+        // 出現アニメーションの横基点（tailTipXPx の読み手）は、
+        // 算出された実際の先端を指すようになる。
+        drawable.tailTipXPx = (tipScreenX - bubble.left)
             .coerceIn(0f, bubble.width().toFloat())
+        drawable.tailTipYPx = (tipScreenY - bubble.top)
+            .coerceIn(0f, bubble.height().toFloat())
     }
 
     // v3.5.7: 吹き出しの実寸確定と配置は layoutAuxiliaryWindows へ一元化
@@ -13332,6 +13664,15 @@ class MascotService : Service() {
         /** subtask 1751: 目標変更による到着スライド継続の上限回数。
          *  超えた場合は目標が揺れ続ける異常事態として即時確定へ倒す。 */
         private const val MAX_ARRIVAL_CONTINUATIONS = 3
+        /** subtask 1892: グライドのピーク速度の目標値（px/ms）。
+         *  60fps公称では130px/フレームに相当する。所要時間は
+         *  SLIDE_DURATION_MAX_MS（560ms）で打ち切るため、約2,781pxを
+         *  超える経路では計算上のピーク速度はこの値を上回る（「上限」
+         *  ではなく「目標値」が正確。subtask 1897 の解消確認レビュー
+         *  の追加指摘）。根拠は slideDurationMs 側のコメント参照。 */
+        private const val SLIDE_PEAK_SPEED_LIMIT_PX_PER_MS = 7.8f
+        /** subtask 1892: ピーク速度の床で所要時間を延ばす場合の上限。 */
+        private const val SLIDE_DURATION_MAX_MS = 560L
         /** v3.9.6: 同一ファイル名のダウンロード完了を二重表示しない間隔（subtask 278）。 */
         private const val DOWNLOAD_DEDUPE_WINDOW_MS = 600_000L
 
@@ -13460,8 +13801,23 @@ class MascotService : Service() {
          *  矩形（visualRect）への入り込み量で、余白
          *  （AUX_VISUAL_MARGIN_DP=4）以内に収まるため、先端がプール
          *  和集合の不透明外接矩形へ届かない従来の不変条件を維持
-         *  できる（根拠は qc_bubble_reposition_954.md）。 */
-        private const val BUBBLE_VERTICAL_GAP_DP = 2
+         *  できる（根拠は qc_bubble_reposition_954.md）。
+         *  subtask 1907（2026-11-29）: 勾玉型の尾（長さ16dp）が
+         *  入る距離を確保するため 2→20 へ広げる。カード端から
+         *  キャラの不透明外接矩形までの距離は、本間隔＋visualRect
+         *  の余白（4dp）＝24dp で、三者面談の統合仕様
+         *  （tail_integration_20261129.md）の寸法（尾の長さ＝
+         *  隙間×0.65、先端は輪郭の6〜10dp手前）の土台になる。
+         *  954 の「寄せて」は尾が短い三角だった頃の調整で、尾が
+         *  橋渡しする形になった分、距離の役割が変わった。
+         *  subtask 1909（2026-11-29）: 通常時の間隔として維持し、
+         *  縦の空きが小さい場面では下記の段階値まで詰めて試す
+         *  （一律適用の廃止。尾レビュー指摘3）。 */
+        private const val BUBBLE_VERTICAL_GAP_DP = 20
+        /** subtask 1909: 狭い場面で段階的に詰める縦間隔dp。
+         *  候補生成は 20→14→8 の順に試し、採用できたら止める。 */
+        private const val BUBBLE_VERTICAL_GAP_NARROW_DP = 14
+        private const val BUBBLE_VERTICAL_GAP_MIN_DP = 8
 
         /**
          * v2.3: 吹き出し本文の最大行数。名前行を廃した分、v2.2までの5行から8行へ拡大。
@@ -13497,26 +13853,77 @@ class MascotService : Service() {
          *  短縮する。付け根半幅（7dp）は不変のため斜辺は約35.5°に
          *  なる。縦間隔（2dp）との差 3dp が visualRect の余白
          *  （4dp）以内に収まり、尾先端が不透明画素へ届かない
-         *  不変条件を維持する。 */
-        private const val BUBBLE_TAIL_HALF_DP = 5
+         *  不変条件を維持する。
+         *  subtask 1907（2026-11-29）: 勾玉型の尾の長さ L として
+         *  5→16 へ伸ばし、定数名も実態に合わせて改名した。根拠は
+         *  三者面談の統合仕様（tail_integration_20261129.md）：
+         *  カード端からキャラの不透明外接矩形までの隙間
+         *  D＝縦間隔20＋余白4＝24dp に対し、L＝D×0.65＝15.6 を
+         *  16 に丸めた。先端は曲げ角ぶんだけ浅くなり、輪郭までの
+         *  残りは約8〜9dp（仕様の6〜10dpの範囲内）。窓の拡張量も
+         *  この値で、先端は visualRect へ届かなくなるため、先端が
+         *  不透明画素へ触れない不変条件は従来より強い形で保たれる。
+         *  subtask 1909（2026-11-29）: 実際の尾の長さは固定では
+         *  なく、候補採用時に確定した実際の隙間から
+         *  tailLengthForGapPx が決める（下記の定数群）。この値は
+         *  標準の隙間（24dp）のときの長さとして、Drawable の
+         *  初期の帯幅にだけ使う。 */
+        private const val BUBBLE_TAIL_LENGTH_DP = 16
+        /** subtask 1909: 尾を出すのに必要な実際の隙間の下限dp。
+         *  これ未満では尾なしにする（短縮・非表示の最終段）。 */
+        private const val BUBBLE_TAIL_MIN_ACTUAL_GAP_DP = 12
+        /** subtask 1909: 先端とキャラ輪郭の間隔の決め方。実際の
+         *  隙間の35%を 6〜9dp に収めたものを間隔とし、残りが
+         *  尾の長さになる（隙間24dpでは間隔8dp・長さ16dpで
+         *  1907 の寸法と一致する）。 */
+        private const val BUBBLE_TAIL_TIP_CLEARANCE_FRACTION = 0.35f
+        private const val BUBBLE_TAIL_TIP_CLEARANCE_MIN_DP = 6
+        private const val BUBBLE_TAIL_TIP_CLEARANCE_MAX_DP = 9
+        /** subtask 1909: 尾の長さの範囲dp。統合仕様の上限28と、
+         *  帯の交差で短縮するときの下限6。 */
+        private const val BUBBLE_TAIL_LENGTH_MIN_DP = 6
+        private const val BUBBLE_TAIL_LENGTH_MAX_DP = 28
         /** v3.9.19: 尾の付け根の半幅dp（subtask 928）。当初は突出量
          *  と同値にして尾の斜辺を45°に保った（付け根の全幅は14dp）。
          *  v3.9.20（subtask 954）で突出量が 5dp へ変わり、斜辺は
-         *  約35.5°になる。付け根の全幅は不変。 */
+         *  約35.5°になる。付け根の全幅は不変。
+         *  subtask 1907: 勾玉型の根元の全幅 w として継続使用する。
+         *  統合仕様の w＝L×0.9＝14.4 は 14 に丸め、範囲（14〜20dp）
+         *  の下限に一致する。 */
         private const val BUBBLE_TAIL_BASE_HALF_DP = 7
-        /** subtask 1437: 尾の傾き（付け根を吹き出し中心側へ寄せる
-         * 量）の上限dp。先端はアンカー（マスコット中心）に置いた
-         * まま、付け根をこの量まで中心側へずらして、先端がキャラ
-         * の方へ「くいっと」傾いて見える形にする（本人の希望、
-         * 2026-11-26）。突出 5dp に対して 6dp の寄せで、先端の
-         * 向きは鉛直から約50°傾く。 */
-        private const val BUBBLE_TAIL_LEAN_MAX_DP = 6
-        /** subtask 1437: 付け根の寄せ量を決める割合。アンカーの
-         * 窓中心からのずれ（px）にこの割合を掛けた量を、上限
-         * （BUBBLE_TAIL_LEAN_MAX_DP）で頭打ちにして寄せる。
-         * アンカーが窓中心に近いほど傾きは小さくなり、中心では
-         * 0（真っ直ぐ）になる。 */
-        private const val BUBBLE_TAIL_LEAN_FRACTION = 0.5f
+        /** subtask 1907: 付け根のずらし量を決める割合。付け根は
+         *  狙い点の真下・真上に置かず、隙間の 0.8 倍だけ画面
+         *  中央側へずらす（くろにゃん案）。ずらした付け根から
+         *  狙い点への角度 θ が生まれ、その 0.6 倍が先端の曲げ角
+         *  になる。subtask 1909: 隙間は固定の24dpではなく候補
+         *  採用時に確定した実際の隙間を使う。 */
+        private const val BUBBLE_TAIL_ROOT_SHIFT_FRACTION = 0.8f
+        /** subtask 1907: 付け根のずらし量の上限dp（統合仕様）。
+         *  subtask 1909: 下限（12dp）は連続化で不要になったため
+         *  置かない。ずらしは画面中央付近でゼロへ寄る。 */
+        private const val BUBBLE_TAIL_ROOT_SHIFT_MAX_DP = 40
+        /** subtask 1909: 付け根のずらしの連続化の物差しdp。
+         *  吹き出し中心が画面中央からこの距離だけ離れたら、
+         *  ずらし量は最大（実際の隙間×0.8）に達する。中央では
+         *  ゼロ。左右切替時に付け根が跳ばないための形
+         *  （尾レビュー指摘2）。 */
+        private const val BUBBLE_TAIL_SHIFT_TAPER_DP = 96
+        /** subtask 1907: 先端の曲げ角の決め方（くろにゃん案）。
+         *  辺の法線から狙い点への角度 θ の 0.6 倍を、12〜35度に
+         *  制限したものが先端の曲げ角 φ。
+         *  subtask 1909: θ の 0.6 倍が下限12度未満の範囲では、
+         *  下限×(割合)^1.5 でゼロへなめらかに寄せる（θ の符号が
+         *  替わる点で φ が跳ばないようにするため。指摘2）。
+         *  1907 の不感帯・ヒステリシス（BEND_HOLD／CENTER_HOLD／
+         *  SIDE_HYSTERESIS）は、符号の切替自体が無くなったため
+         *  廃止した。 */
+        private const val BUBBLE_TAIL_BEND_FRACTION = 0.6f
+        private const val BUBBLE_TAIL_BEND_MIN_DEG = 12f
+        private const val BUBBLE_TAIL_BEND_MAX_DEG = 35f
+        /** subtask 1907: 狙い点の縦位置。キャラの不透明外接矩形
+         *  （visualRect から余白を除いたもの）の上端から高さの
+         *  30% の点（頭〜おでこ付近。統合仕様の三者一致）。 */
+        private const val BUBBLE_TAIL_AIM_TOP_FRACTION = 0.3f
         private const val BUBBLE_BODY_TEXT_SP = 14f
 
         /** v3.5.7: 小窓の安全領域マージンdp（システムバー・カットアウトを除いた領域へさらに取る余白）。 */

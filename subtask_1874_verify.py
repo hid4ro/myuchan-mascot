@@ -1,0 +1,740 @@
+#!/usr/bin/env python3
+"""subtask 1874（v3.9.38 移動のぎこちなさ＋移動後の瞬間移動の修正）の構造検証。
+
+Codex先生の診断（codex_move_diagnosis_20261129.md）への対応を、
+MascotService.kt / version.properties のソースパターンで検査する。
+あわせて新しいグライドの経路計算（弧長補間＋AccelerateDecelerate）と
+旧構造（区間ごと Decelerate）を Python で再現し、次を数値で確認する
+（実機・実行時検証ではなく、計算ロジックの再現確認）。
+
+- 新: 経由点で止まらない（接続点のフレーム間移動量が 0 にならない）
+- 新: 始点・終点が正確で、フレーム間の飛び（瞬間移動）が無い
+- 旧: 区間冒頭 約0.1秒へ移動が集中し、経由点で実質停止する（診断の再現）
+
+回帰として subtask_1768_verify.py（44件）も実行し、版上げで変わる
+バージョンピン1件を除く全件が引き続き合格することを確認する。
+
+subtask 1892（Codex先生レビュー指摘への対応）で追加・修正した点:
+- コメント除去を状態機械へ作り替え、正規表現の二重バックスラッシュ
+  （検査が旧コードを検出できない偽陽性）を修正した
+- 到着処理の上書き経路（指摘1）、取消時の無効化順序（指摘2）、
+  時間設定のピーク速度の床（指摘3）を構造検査に追加した
+- 数値再現に「軸ごとの冒頭100msの進み割合」と「軸ごとの最大
+  px/フレーム」の物差しを追加し、新旧を比較するようにした
+
+subtask 1897（解消確認レビュー指摘1の再修正）で追加・修正した点:
+- 到着処理の上書き分岐を「継続上限かつ許容範囲外」に絞り、境界
+  ケース（継続3回・残差2px・1px）の決定表検査を追加した
+- 速度定数のコメントを「上限」から「目標値」へ直し、560ms打ち切りで
+  約2,781pxを超える経路では計算上7.8px/msを超える旨を明記した
+- 旧コードのパターン検査は文字列リテラルの中身を除いたテキストで
+  行い、文字列内の旧記述への偽陽性を解消した（実証付き）
+
+subtask 1909（Codex先生の尾レビュー指摘1〜4への対応）で追加した点:
+- 尾の長さを候補採用時に確定する実際の隙間から決める構造
+  （tailLengthForGapPx／tailBandAdoptable）と、縦間隔の段階試行
+  （20→14→8dp）、付け根ずらしと曲げ角の連続化を構造検査に追加
+- 指摘4の直接検算として、代表ケースの先端の隙間（輪郭までの
+  残りdp）と左右切替時の座標の動き（1dp刻みの掃引で最大の
+  段差）を Python で再現して数値確認する（旧方式の段差も再現）
+
+使い方: python3 subtask_1874_verify.py
+終了コード 0 = 全件合格。
+"""
+
+import math
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).parent
+SERVICE = ROOT / "app/app/src/main/java/jp/hiromu/myuchan/mascot/MascotService.kt"
+DRAWABLE = ROOT / "app/app/src/main/java/jp/hiromu/myuchan/mascot/BubbleOutlineDrawable.kt"
+VERSION = ROOT / "version.properties"
+
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append((name, ok, detail))
+    print(f"[{'OK' if ok else 'NG'}] {name}" + (f" -- {detail}" if detail else ""))
+
+
+def strip_comments(source):
+    # コメント中の旧記述を呼び出しとして数えない（文字列は保持する）。
+    # subtask 1892（Codex先生レビュー指摘4）: 従来の正規表現方式は、
+    # 行コメント内に引用符があると文字列として読み違えてコメント本文
+    # やブロックコメントが残る偽陽性があった。状態機械で走査し、
+    # コメントは改行数だけを残して確実に除去する（ブロックコメント
+    # の入れ子にも対応）。
+    out = []
+    i, n = 0, len(source)
+    while i < n:
+        if source.startswith("//", i):
+            j = source.find("\n", i)
+            i = n if j < 0 else j
+        elif source.startswith("/*", i):
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if source.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif source.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            out.append("\n" * source.count("\n", i, j))
+            i = j
+        elif source.startswith('"""', i):
+            j = source.find('"""', i + 3)
+            j = n if j < 0 else j + 3
+            out.append(source[i:j])
+            i = j
+        elif source[i] in "\"'":
+            q = source[i]
+            j = i + 1
+            while j < n:
+                if source[j] == "\\":
+                    j += 2
+                    continue
+                if source[j] == q:
+                    j += 1
+                    break
+                j += 1
+            out.append(source[i:j])
+            i = j
+        else:
+            out.append(source[i])
+            i += 1
+    return "".join(out)
+
+
+def strip_string_literals(source):
+    # 文字列・文字リテラルの中身を空白で置き換える（改行と長さを維持）。
+    # subtask 1897（解消確認レビューの追加指摘）: 旧コード検査は
+    # コメント除去後のテキストへ正規表現を当てるため、文字列リテラル
+    # 内の旧記述（例: ログ文中の "DecelerateInterpolator()"）にも
+    # 反応する偽陽性があった。旧コードのパターン検査だけは、文字列の
+    # 中身を除いたテキストで行う。引用符自体は残すため、抽出位置や
+    # 行番号は変わらない。
+    out = []
+    i, n = 0, len(source)
+    while i < n:
+        if source.startswith('"""', i):
+            j = source.find('"""', i + 3)
+            j = n if j < 0 else j + 3
+            seg = source[i:j]
+            out.append('"""' + ''.join(' ' if c != '\n' else '\n'
+                                       for c in seg[3:-3]) + '"""')
+            i = j
+        elif source[i] in "\"'":
+            q = source[i]
+            j = i + 1
+            closed = False
+            while j < n:
+                if source[j] == "\\":
+                    j += 2
+                    continue
+                if source[j] == q:
+                    j += 1
+                    closed = True
+                    break
+                j += 1
+            body = source[i + 1:j - 1] if closed else source[i + 1:j]
+            out.append(q + ''.join(' ' if c != '\n' else '\n' for c in body)
+                       + (q if closed else ''))
+            i = j
+        else:
+            out.append(source[i])
+            i += 1
+    return "".join(out)
+
+
+def function(code, name):
+    m = re.search(rf"^    (?:private |override )fun {name}\b.*?^    }}", code, re.M | re.S)
+    return m[0] if m else ""
+
+
+def ordered(body, *markers):
+    offset = 0
+    for marker in markers:
+        offset = body.find(marker, offset)
+        if offset < 0:
+            return False
+        offset += len(marker)
+    return True
+
+
+# ---------- 数値再現: グライドの経路計算 ----------
+def accel_decel(t):
+    # android.view.animation.AccelerateDecelerateInterpolator
+    return math.cos((t + 1) * math.pi) / 2.0 + 0.5
+
+
+def decelerate(t):
+    # android.view.animation.DecelerateInterpolator (factor 1.0)
+    return 1.0 - (1.0 - t) ** 2
+
+
+def build_path(points):
+    cum = [0.0]
+    for i in range(1, len(points)):
+        cum.append(cum[-1] + math.hypot(
+            points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]))
+    return cum, cum[-1]
+
+
+def path_position(points, cum, total, f):
+    # MascotService.slidePathPositionAt の再現
+    d = min(max(f, 0.0), 1.0) * total
+    i = 1
+    while i < len(points) - 1 and cum[i] < d:
+        i += 1
+    seg_start = cum[i - 1]
+    seg_len = cum[i] - seg_start
+    t = 0.0 if seg_len <= 0 else min(max((d - seg_start) / seg_len, 0.0), 1.0)
+    a, b = points[i - 1], points[i]
+    return (round(a[0] + (b[0] - a[0]) * t), round(a[1] + (b[1] - a[1]) * t))
+
+
+def slide_duration_ms_old(distance_px, density=2.625):
+    # subtask 1874 時点の MascotService.slideDurationMs（基本式のみ）の再現。
+    # 旧構造の再現と比較の基準に使う。
+    dist_dp = distance_px / density
+    return int(min(max(180.0 + dist_dp * 0.30, 180.0), 340.0))
+
+
+def slide_duration_ms(distance_px, density=2.625):
+    # subtask 1892 以降の MascotService.slideDurationMs の再現
+    # （基本式＋ピーク速度の床、上限 SLIDE_DURATION_MAX_MS）。
+    base = min(max(180.0 + (distance_px / density) * 0.30, 180.0), 340.0)
+    peak_floor = (math.pi / 2.0) * distance_px / 7.8
+    return int(max(base, min(peak_floor, 560.0)))
+
+
+def simulate_new(points, fps=60):
+    cum, total = build_path(points)
+    dur = slide_duration_ms(total) / 1000.0
+    frames = max(int(dur * fps), 1)
+    return [path_position(points, cum, total, accel_decel(i / frames))
+            for i in range(frames + 1)]
+
+
+def simulate_old(points, fps=60):
+    # 旧構造: 区間ごとの ValueAnimator + Decelerate を直列につなぐ
+    # （時間は subtask 1874 時点の基本式で区間ごとに決める）
+    out = [points[0]]
+    for s in range(len(points) - 1):
+        a, b = points[s], points[s + 1]
+        seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
+        dur = slide_duration_ms_old(seg_len) / 1000.0
+        frames = max(int(dur * fps), 1)
+        for i in range(1, frames + 1):
+            f = decelerate(i / frames)
+            out.append((round(a[0] + (b[0] - a[0]) * f),
+                        round(a[1] + (b[1] - a[1]) * f)))
+    return out
+
+
+def displacements(positions):
+    return [math.hypot(positions[i][0] - positions[i - 1][0],
+                       positions[i][1] - positions[i - 1][1])
+            for i in range(1, len(positions))]
+
+
+def axis_max_per_frame(positions):
+    # subtask 1892: 軸ごとの最大 px/フレーム
+    return tuple(
+        max(abs(positions[i][a] - positions[i - 1][a])
+            for i in range(1, len(positions)))
+        for a in (0, 1)
+    )
+
+
+def axis_share_at(positions, points, seconds=0.1, fps=60):
+    # subtask 1892: 軸ごとの「冒頭 seconds 秒でその軸の全移動量の
+    # 何割を進んだか」。全移動量が 0 の軸は 0 とする。
+    k = min(int(round(seconds * fps)), len(positions) - 1)
+    shares = []
+    for a in (0, 1):
+        total_a = abs(points[-1][a] - points[0][a])
+        moved_a = abs(positions[k][a] - positions[0][a])
+        shares.append(moved_a / total_a if total_a > 0 else 0.0)
+    return tuple(shares)
+
+
+def arrival_action(settle_dx, settle_dy, continuation_count):
+    # finishSlideToCorner の分岐を Python で写した決定表（仕様の確認用）。
+    # 許容範囲は各軸2px（ARRIVAL_SETTLE_TOLERANCE_PX）、上限は3回
+    # （MAX_ARRIVAL_CONTINUATIONS）。戻り値は "inherit"（表示座標を
+    # 引き継ぐ）、"overwrite"（再計算した隅座標へ上書き）、
+    # "continue"（到着確定せずスライドを継続）のいずれか。
+    within = (abs(settle_dx) <= 2 and abs(settle_dy) <= 2)
+    cap = continuation_count >= 3
+    settles = (settle_dx == 0 and settle_dy == 0) or within or cap
+    if not settles:
+        return "continue"
+    if settle_dx == 0 and settle_dy == 0:
+        return "inherit"
+    if cap and not within:
+        return "overwrite"
+    return "inherit"
+
+
+def arrival_action_old(settle_dx, settle_dy, continuation_count):
+    # subtask 1892 時点（旧）の分岐。継続上限では許容範囲内でも
+    # 上書きしていたため、境界ケース (2px, 1px, 3回目) は "overwrite"
+    # になり、解消確認レビューで未解消と判定された。
+    cap = continuation_count >= 3
+    settles = (settle_dx == 0 and settle_dy == 0) or \
+        (abs(settle_dx) <= 2 and abs(settle_dy) <= 2) or cap
+    if not settles:
+        return "continue"
+    if settle_dx == 0 and settle_dy == 0:
+        return "inherit"
+    if cap:
+        return "overwrite"
+    return "inherit"
+
+
+def tail_length_for_gap(gap_dp):
+    # MascotService.tailLengthForGapPx の再現（dp単位、密度非依存）。
+    # 実際の隙間が 12dp 未満なら尾なし（0）。先端と輪郭の間隔は
+    # 隙間の35%を 6〜9dp に収めたもの、長さは残り（6〜28dp）。
+    if gap_dp < 12:
+        return 0
+    clearance = min(max(round(gap_dp * 0.35), 6), 9)
+    return min(max(gap_dp - clearance, 6), 28)
+
+
+def tail_bend_deg(theta_deg):
+    # positionBubbleTail の曲げ角 φ の再現（subtask 1909 の連続化）。
+    # θ の 0.6 倍が下限12度以上ならその値（上限35度）、未満なら
+    # 下限×(割合)^1.5 でゼロへ寄せる。符号は θ の符号を引き継ぐ。
+    raw = abs(theta_deg) * 0.6
+    if raw >= 12.0:
+        mag = min(raw, 35.0)
+    else:
+        mag = 12.0 * (raw / 12.0) ** 1.5
+    return math.copysign(mag, theta_deg)
+
+
+def tail_tip(gap_dp, anchor_x, bubble_center_x, screen_center_x,
+             char_h_dp=156.0):
+    # positionBubbleTail の再現（dp単位、吹き出しが本体の上＝
+    # ABOVE 配置）。付け根はカード下辺（y=0）、狙い点はアンカー
+    # の x で、不透明外接矩形の上端＋高さの30%（y=隙間＋0.3×高さ）。
+    # 戻り値は (付け根x, 先端x, 先端の縦の進み) で、先端と輪郭の
+    # 間隔は gap_dp − 縦の進み。
+    length = tail_length_for_gap(gap_dp)
+    if length <= 0:
+        return None
+    lean_factor = min(max((screen_center_x - bubble_center_x) / 96.0, -1.0), 1.0)
+    max_shift = min(gap_dp * 0.8, 40.0)
+    root_x = anchor_x + lean_factor * max_shift
+    aim_y = gap_dp + 0.3 * char_h_dp
+    theta = math.degrees(math.atan2(-(anchor_x - root_x), aim_y))
+    phi = math.radians(tail_bend_deg(theta))
+    tip_x = root_x - length * math.sin(phi)
+    tip_forward = length * math.cos(phi)
+    return (root_x, tip_x, tip_forward)
+
+
+def tail_tip_old(gap_dp, anchor_x, bubble_center_x, screen_center_x,
+                 char_h_dp=156.0):
+    # subtask 1907 の方式の再現（固定 D=24dp・長さ16dp・ずらし
+    # 19dp の符号反転、φ は下限12度クランプ＋符号は倒れる向き）。
+    # 左右切替時の段差の対照に使う。
+    length = 16.0
+    lean = -1.0 if bubble_center_x <= screen_center_x else 1.0
+    root_x = anchor_x - lean * 19.0
+    aim_y = gap_dp + 0.3 * char_h_dp
+    theta = math.degrees(math.atan2(-(anchor_x - root_x), aim_y))
+    raw = abs(theta) * 0.6
+    phi_mag = min(max(raw, 12.0), 35.0)
+    phi = math.radians(math.copysign(phi_mag, theta if abs(theta) >= 5 else -lean))
+    tip_x = root_x - length * math.sin(phi)
+    return (root_x, tip_x, length * math.cos(phi))
+
+
+def main():
+    service_src = SERVICE.read_text(encoding="utf-8")
+    drawable_src = DRAWABLE.read_text(encoding="utf-8")
+    code = strip_comments(service_src)
+    # subtask 1897: 旧コードのパターン検査だけは、文字列リテラルの
+    # 中身も除いたテキストで行う（文字列内の旧記述への偽陽性を防ぐ）。
+    code_ns = strip_string_literals(code)
+    version = VERSION.read_text(encoding="utf-8")
+
+    # --- 版 ---
+    check(
+        "version.properties が 95 / 3.9.38",
+        "versionCode=95" in version and "versionName=3.9.38" in version,
+    )
+
+    # --- 世代ガード ---
+    check("slideGeneration フィールドがある", "private var slideGeneration = 0L" in code)
+    start = function(code, "startNextSlideSegment")
+    # subtask 1897: 旧コードのパターン検査は文字列の中身を除いた
+    # テキストで行う（ログ文中の旧記述への偽陽性を防ぐ）。
+    start_ns = function(code_ns, "startNextSlideSegment")
+    cancel = function(code, "cancelCornerSlide")
+    check("startNextSlideSegment が存在する", bool(start))
+    check(
+        "グライド開始で世代を進めて保持する",
+        "val gen = ++slideGeneration" in start,
+    )
+    check(
+        "cancelCornerSlide が世代を進める",
+        "slideGeneration++" in cancel,
+    )
+    check(
+        "cancelCornerSlide が経路を破棄する",
+        "slidePathPoints = emptyList()" in cancel,
+    )
+    # --- subtask 1892: レビュー指摘1・2・3の構造確認 ---
+    check(
+        "cancelCornerSlide は世代前進と参照クリアの後に cancel する（指摘2）",
+        ordered(cancel, "slideGeneration++", "cornerSlideAnimator = null",
+                "animator?.cancel()"),
+    )
+    finish = function(code, "finishSlideToCorner")
+    check("finishSlideToCorner が存在する", bool(finish))
+    check(
+        "到着処理で隅座標へ上書きするのは継続上限の異常時だけ（指摘1）",
+        finish.count("moveOverlayTo(cp.first, cp.second)") == 1
+        and "continuationCapExceeded" in finish,
+        f"moveOverlayTo(cp) 出現 {finish.count('moveOverlayTo(cp.first, cp.second)')} 回",
+    )
+    # --- subtask 1897: 解消確認レビュー指摘1の境界ケース ---
+    # 従来の「moveOverlayTo の出現回数だけ」の検査では、継続3回目・
+    # 残差 (2px, 1px) の入力でも通ってしまう（上書き分岐の条件を
+    # 見ていないため）。上書き分岐が「上限到達かつ許容範囲外」に
+    # 絞られていることと、許容範囲の判定が settleDx/settleDy から
+    # 導かれていることを構造で確認する。
+    check(
+        "到着処理: 上書き分岐は継続上限かつ許容範囲外の時だけ（境界ケース）",
+        re.search(r"continuationCapExceeded\s*&&\s*!withinTolerance\s*->",
+                  finish) is not None
+        and re.search(
+            r"val\s+withinTolerance\s*=\s*kotlin\.math\.abs\(settleDx\)"
+            r"\s*<=\s*ARRIVAL_SETTLE_TOLERANCE_PX\s*&&\s*"
+            r"kotlin\.math\.abs\(settleDy\)\s*<=\s*ARRIVAL_SETTLE_TOLERANCE_PX",
+            finish, re.S) is not None,
+        "continuationCapExceeded && !withinTolerance -> を確認",
+    )
+    boundary_cases = [
+        # (settleDx, settleDy, 継続回数, 期待する動作)
+        (2, 1, 3, "inherit"),    # 解消確認レビューの境界ケース: 上書きしない
+        (2, 2, 3, "inherit"),    # 許容範囲の境界値ちょうど: 上書きしない
+        (3, 0, 3, "overwrite"),  # 許容範囲外かつ上限到達: 上書きする
+        (0, 5, 3, "overwrite"),  # 許容範囲外かつ上限到達: 上書きする
+        (0, 0, 3, "inherit"),    # 完全一致: 上書きしない
+        (2, 1, 0, "inherit"),    # 許容範囲内・上限未到達: 上書きしない
+        (5, 5, 2, "continue"),   # 許容範囲外・上限未到達: 到着確定せず継続
+    ]
+    boundary_ok = all(
+        arrival_action(dx, dy, n) == want
+        for dx, dy, n, want in boundary_cases
+    )
+    check(
+        "到着処理の決定表: 継続3回・残差(2px,1px)は表示座標を引き継ぐ",
+        boundary_ok
+        and arrival_action(2, 1, 3) == "inherit"
+        and arrival_action_old(2, 1, 3) == "overwrite",
+        "新: (2,1,3)->inherit / 旧: (2,1,3)->overwrite（旧分岐の欠陥を再現）",
+    )
+    check(
+        "速度定数のコメント: 「上限」ではなく「目標値」で、560ms打ち切りで"
+        "約2,781px超は目標値を上回る旨を明記",
+        "2,781" in service_src and "目標値" in service_src,
+    )
+    dur_fn = function(code, "slideDurationMs")
+    check(
+        "時間設定にピーク速度の床がある（指摘3）",
+        "SLIDE_PEAK_SPEED_LIMIT_PX_PER_MS" in dur_fn
+        and "SLIDE_DURATION_MAX_MS" in dur_fn,
+    )
+
+    # --- 単一グライド化 ---
+    check(
+        "更新リスナーが世代でも照合する",
+        "gen != slideGeneration" in start,
+    )
+    check(
+        "イージングは AccelerateDecelerate（両端だけ緩める）",
+        "AccelerateDecelerateInterpolator()" in start,
+    )
+    check(
+        "グライド内では DecelerateInterpolator を使わない",
+        not re.search(r"(?<![A-Za-z])DecelerateInterpolator\(\)", start_ns),
+    )
+    check(
+        "時間は経路の総距離から決める",
+        "slideDurationMs(total)" in start,
+    )
+    check(
+        "旧来の区間チェーン（終了→次区間の再帰開始）が残っていない",
+        not re.search(r"onAnimationEnd[\s\S]{0,400}?startNextSlideSegment\(\)",
+                      start_ns),
+    )
+    # --- subtask 1897: 文字列リテラル内の旧記述は旧コードとして数えない ---
+    # 旧記述が文字列リテラルの中にだけある入力では、文字列除去前は
+    # 旧コード検査が反応し（偽陽性を再現）、除去後は反応しない。
+    # 旧記述が実コードとしてある入力では、除去後も検出する。
+    demo_fn = (
+        '    private fun startNextSlideSegment() {\n'
+        '        Log.d("Slide", "DecelerateInterpolator()")\n'
+        '    }\n'
+    )
+    demo_before = function(strip_comments(demo_fn), "startNextSlideSegment")
+    demo_after = function(strip_string_literals(strip_comments(demo_fn)),
+                         "startNextSlideSegment")
+    demo_old_fn = (
+        '    private fun startNextSlideSegment() {\n'
+        '        val i = DecelerateInterpolator()\n'
+        '    }\n'
+    )
+    demo_old = function(strip_string_literals(strip_comments(demo_old_fn)),
+                        "startNextSlideSegment")
+    demo_pat = r"(?<![A-Za-z])DecelerateInterpolator\(\)"
+    demo_fp_before = bool(re.search(demo_pat, demo_before))
+    demo_fp_after = bool(re.search(demo_pat, demo_after))
+    demo_old_detected = bool(re.search(demo_pat, demo_old))
+    check(
+        "文字列リテラル内の旧記述は旧コードとして数えない（偽陽性の解消）",
+        demo_fp_before and not demo_fp_after and demo_old_detected,
+        f"文字列のみ: 除去前={'検出' if demo_fp_before else '未検出'}"
+        f" 除去後={'検出' if demo_fp_after else '未検出'}"
+        f" / 実コード: {'検出' if demo_old_detected else '未検出'}",
+    )
+    check(
+        "終了時は経路の終点を確定座標として引き継いでから到着処理へ",
+        ordered(
+            start,
+            "val endPoint = slidePathPoints[slidePathPoints.size - 1]",
+            "logicalX = endPoint.first",
+            "finishSlideToCorner()",
+        ),
+    )
+    pos_at = function(code, "slidePathPositionAt")
+    check("slidePathPositionAt が存在する", bool(pos_at))
+    check(
+        "弧長補間（累積距離で区間を引く）",
+        "slidePathCumLengths[i] < d" in pos_at and "segLen" in pos_at,
+    )
+    check(
+        "終点は開始時に画面内補正して確定する",
+        "coerceIn(0, maxX)" in start and "coerceIn(0, maxY)" in start,
+    )
+
+    # --- 数値再現（新旧比較） ---
+    # 右下隅 → 左上隅への L 字グライド（水平→垂直）を想定
+    points = [(900, 1800), (60, 1800), (60, 120)]
+    new_pos = simulate_new(points)
+    old_pos = simulate_old(points)
+    check(
+        "数値再現(新): 始点・終点が正確",
+        new_pos[0] == points[0] and new_pos[-1] == points[-1],
+        f"start={new_pos[0]} end={new_pos[-1]}",
+    )
+    new_disp = displacements(new_pos)
+    old_disp = displacements(old_pos)
+    check(
+        "数値再現(新): フレーム間の飛びが無い（最大でも平均の3倍未満）",
+        max(new_disp) < 3.0 * (sum(new_disp) / len(new_disp)),
+        f"max={max(new_disp):.1f}px avg={sum(new_disp) / len(new_disp):.1f}px",
+    )
+    # 経由点 (60,1800) を通過するフレーム近傍の移動量
+    junction = min(range(len(new_pos)), key=lambda i: math.hypot(
+        new_pos[i][0] - 60, new_pos[i][1] - 1800))
+    near = new_disp[max(junction - 1, 0):junction + 1]
+    check(
+        "数値再現(新): 経由点で止まらない（前後の移動量が平均の半分以上）",
+        near and min(near) > 0.5 * (sum(new_disp) / len(new_disp)),
+        f"junction disp={['%.1f' % d for d in near]}",
+    )
+    check(
+        "数値再現(旧): 経由点で実質停止する（診断の再現）",
+        min(old_disp) < 0.05 * (sum(old_disp) / len(old_disp)),
+        f"min={min(old_disp):.2f}px",
+    )
+    # 旧構造の第1区間: 冒頭0.1秒で区間の何割を進むか
+    seg1_len = math.hypot(900 - 60, 0)
+    seg1_dur = slide_duration_ms_old(seg1_len) / 1000.0
+    frac_01 = decelerate(min(0.1 / seg1_dur, 1.0))
+    check(
+        "数値再現(旧): 移動が区間冒頭 約0.1秒へ集中する（診断の再現）",
+        frac_01 > 0.5,
+        f"0.1s時点で {frac_01:.0%}",
+    )
+    # 新構造: 全体の冒頭0.1秒では総距離の半分未満しか進まない
+    cum, total = build_path(points)
+    dur_new = slide_duration_ms(total) / 1000.0
+    early = path_position(points, cum, total, accel_decel(min(0.1 / dur_new, 1.0)))
+    early_dist = math.hypot(early[0] - points[0][0], early[1] - points[0][1])
+    # L字のため直線距離ではなく経路上の進みで評価する
+    early_along = accel_decel(min(0.1 / dur_new, 1.0)) * total
+    check(
+        "数値再現(新): 冒頭0.1秒の進みは総距離の半分未満（集中しない）",
+        early_along < 0.5 * total,
+        f"0.1s時点で {early_along / total:.0%} (直線距離 {early_dist:.0f}px)",
+    )
+    # --- subtask 1892: 軸ごとの物差し（レビュー指摘3・5） ---
+    # 従来の「総距離に対する割合」では横移動への集中を拾えないため、
+    # 軸ごとの冒頭100msの進み割合と最大 px/フレームで新旧を比べる。
+    new_share = axis_share_at(new_pos, points)
+    old_share = axis_share_at(old_pos, points)
+    check(
+        "数値再現(新): 軸ごとの冒頭100msの進み割合が両軸とも半分未満",
+        max(new_share) < 0.5,
+        f"x={new_share[0]:.0%} y={new_share[1]:.0%}"
+        f"（旧: x={old_share[0]:.0%} y={old_share[1]:.0%}）",
+    )
+    check(
+        "数値再現(旧): 横軸は冒頭100msで半分以上進む（集中の再現）",
+        old_share[0] > 0.5,
+        f"x={old_share[0]:.0%}",
+    )
+    new_axis_max = axis_max_per_frame(new_pos)
+    old_axis_max = axis_max_per_frame(old_pos)
+    check(
+        "数値再現(新): 軸ごとの最大 px/フレームが 140 以下（ピーク速度の床）",
+        max(new_axis_max) <= 140,
+        f"x={new_axis_max[0]}px y={new_axis_max[1]}px"
+        f"（旧: x={old_axis_max[0]}px y={old_axis_max[1]}px）",
+    )
+    check(
+        "数値再現(新): 所要時間はピーク速度の床で 340ms を超えて延びる",
+        slide_duration_ms(total) > 340,
+        f"total={total:.0f}px duration={slide_duration_ms(total)}ms",
+    )
+
+    # --- subtask 1909: 尾レビュー指摘1〜3の構造確認 ---
+    layout = function(code, "layoutAuxiliaryWindows")
+    check(
+        "尾の長さは実際の隙間から決める（tailLengthForGapPx／actualBubbleGapPx）",
+        "fun tailLengthForGapPx(gapPx: Int): Int" in code
+        and "fun actualBubbleGapPx(r: Rect): Int" in code
+        and "BUBBLE_TAIL_TIP_CLEARANCE_FRACTION" in code,
+    )
+    check(
+        "尾の帯の交差判定は候補の採用時点で行う（tailBandAdoptable）",
+        "fun tailBandAdoptable(r: Rect, tailLenPx: Int, status: Rect?): Boolean" in code
+        and "adoptTailLengthPx(r, chosenStatus)" in code,
+    )
+    check(
+        "旧来の反映直前の尾帯の最終確認（tailWindowOk）は残っていない",
+        "tailWindowOk" not in code,
+    )
+    check(
+        "縦間隔は段階的に詰めて試す（20→14→8dp、指摘3）",
+        "for (bubbleGap in gapOptionsPx)" in code
+        and "BUBBLE_VERTICAL_GAP_NARROW_DP" in code
+        and "BUBBLE_VERTICAL_GAP_MIN_DP" in code,
+    )
+    check(
+        "窓の拡張と尾の描画は採用した長さを使う",
+        "val tailLen = chosenBubbleTailLenPx" in code
+        and "var tailBandPx: Float = initialTailBandPx" in drawable_src,
+    )
+    pos_tail = function(code, "positionBubbleTail")
+    check("positionBubbleTail が存在する", bool(pos_tail))
+    check(
+        "付け根のずらしは画面中央からの距離で連続化（指摘2）",
+        "BUBBLE_TAIL_SHIFT_TAPER_DP" in pos_tail
+        and "actualGapPx" in pos_tail
+        and "bubbleTailLeanSign" not in code_ns,
+    )
+    check(
+        "曲げ角の下限はゼロへなめらかに寄せる（指摘2）",
+        "rawBendDeg" in pos_tail and "1.5" in pos_tail
+        and "BUBBLE_TAIL_BEND_HOLD_DEG" not in code_ns,
+    )
+    check(
+        "尾なしの候補では尾を描かない（TailSide.NONE）",
+        "TailSide.NONE" in pos_tail and "tailLen <= 0" in pos_tail,
+    )
+
+    # --- subtask 1909: 指摘4の直接検算（数値再現） ---
+    # 上下配置での先端の隙間: 代表ケース（実際の隙間 12〜32dp、
+    # 吹き出しは画面左寄り＝ずらし最大）で、先端とキャラ輪郭の
+    # 間隔が仕様の 6〜10dp に収まること。上下は対称のため片側で
+    # 代表する（コードの幾何も上下で符号だけが違う）。
+    remainder_rows = []
+    for gap_dp in (12, 14, 18, 24, 32):
+        got = tail_tip(gap_dp, anchor_x=100.0, bubble_center_x=100.0,
+                       screen_center_x=196.0)
+        remainder_rows.append((gap_dp, tail_length_for_gap(gap_dp),
+                               gap_dp - got[2]))
+    check(
+        "直接検算: 先端と輪郭の間隔が代表ケースで 6〜10dp に収まる",
+        all(5.5 <= rem <= 10.5 for _, _, rem in remainder_rows),
+        " / ".join(f"D={d}dp L={l}dp 残り{rem:.2f}dp"
+                   for d, l, rem in remainder_rows),
+    )
+    # 段の端が8dp張り出すケース（レビュー指摘1の再計算例）:
+    # 実際の隙間32dp では固定長16dpだと残りが約16dpになるが、
+    # 実際の隙間から決める方式では残りが10dp前後に収まる。
+    got32 = tail_tip(32, anchor_x=100.0, bubble_center_x=100.0,
+                     screen_center_x=196.0)
+    check(
+        "直接検算: 段の端が8dp張り出すケースでも先端の残りは約10dp",
+        tail_length_for_gap(32) == 23 and (32 - got32[2]) <= 10.5,
+        f"L={tail_length_for_gap(32)}dp 残り{32 - got32[2]:.2f}dp"
+        f"（固定長16dpでは残り約16dp）",
+    )
+    # 左右切替時の座標の動き: 吹き出し中心を画面中央の左右へ
+    # 1dp刻みで掃引し、付け根・先端の最大の段差を見る。新方式は
+    # アンカー自身の動き（1dp）＋わずかな変化だけに収まり、
+    # 旧方式（符号反転）は付け根で約38dp・先端で約31dp跳ぶ。
+    sweep = [tail_tip(24, anchor_x=196.0 + rel, bubble_center_x=196.0 + rel,
+                      screen_center_x=196.0)
+             for rel in range(-160, 161)]
+    root_steps = [abs(sweep[i][0] - sweep[i - 1][0])
+                  for i in range(1, len(sweep))]
+    tip_steps = [abs(sweep[i][1] - sweep[i - 1][1])
+                 for i in range(1, len(sweep))]
+    sweep_old = [tail_tip_old(24, anchor_x=196.0 + rel,
+                              bubble_center_x=196.0 + rel, screen_center_x=196.0)
+                 for rel in range(-160, 161)]
+    root_steps_old = [abs(sweep_old[i][0] - sweep_old[i - 1][0])
+                      for i in range(1, len(sweep_old))]
+    tip_steps_old = [abs(sweep_old[i][1] - sweep_old[i - 1][1])
+                     for i in range(1, len(sweep_old))]
+    check(
+        "直接検算: 左右切替で付け根・先端が跳ばない（1dp掃引の最大段差）",
+        max(root_steps) <= 2.0 and max(tip_steps) <= 2.0
+        and max(root_steps_old) >= 30.0 and max(tip_steps_old) >= 20.0,
+        f"新: 付け根最大{max(root_steps):.2f}dp 先端最大{max(tip_steps):.2f}dp"
+        f" / 旧: 付け根最大{max(root_steps_old):.1f}dp"
+        f" 先端最大{max(tip_steps_old):.1f}dp",
+    )
+
+    # --- 回帰: subtask_1768_verify.py（44件） ---
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "subtask_1768_verify.py")],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    ng_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("[NG]")]
+    version_pin = [ln for ln in ng_lines if "94 / 3.9.37" in ln]
+    check(
+        "回帰(1768): バージョンピンを除く全件が合格",
+        len(ng_lines) == len(version_pin) == 1 and "44" in proc.stdout,
+        f"NG={len(ng_lines)}件（うち版ピン {len(version_pin)}件）",
+    )
+    check(
+        "回帰(1768): バージョンピンは版上げで当然に変わる（95/3.9.38 は上の検査で確認）",
+        len(version_pin) == 1,
+    )
+
+    failed = [r for r in results if not r[1]]
+    print(f"\n{len(results) - len(failed)}/{len(results)} passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
