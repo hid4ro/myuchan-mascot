@@ -1,0 +1,92 @@
+name: build-release
+
+# Stage-2 trial (sub 1976): real drawable assets + permanent debug keystore,
+# producing an APK that can be installed over the current app on the device.
+# Manual trigger only.
+# - Real assets (72 files) are NOT in git. They are distributed as a release
+#   asset of the tag "assets-ci" and downloaded with GITHUB_TOKEN.
+# - The permanent debug.keystore is stored in the Actions secret
+#   DEBUG_KEYSTORE_BASE64 and restored to ~/.android/debug.keystore so that
+#   AGP's default debug signing uses the permanent key.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Download real drawable assets (release "assets-ci")
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ci-assets
+          gh release download assets-ci \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "drawable-nodpi-assets.zip" \
+            --dir /tmp/ci-assets
+          echo "495c3a6e74c4044cda41fd8d39453cfc1348ea77de84e8859df2910f67b2de72  /tmp/ci-assets/drawable-nodpi-assets.zip" | sha256sum --check -
+          DIR="app/app/src/main/res/drawable-nodpi"
+          mkdir -p "$DIR"
+          unzip -o /tmp/ci-assets/drawable-nodpi-assets.zip -d "$DIR"
+          count="$(ls "$DIR" | wc -l)"
+          echo "files in drawable-nodpi: $count"
+          test "$count" -eq 72
+
+      - name: Restore permanent debug keystore
+        shell: bash
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DEBUG_KEYSTORE_BASE64:-}" ]; then
+            echo "ERROR: secret DEBUG_KEYSTORE_BASE64 is not set." >&2
+            exit 1
+          fi
+          mkdir -p "$HOME/.android"
+          printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
+          echo "keystore restored: $(stat -c '%s bytes' "$HOME/.android/debug.keystore")"
+
+      - name: Build signed debug APK
+        working-directory: app
+        run: gradle :app:assembleDebug --stacktrace
+
+      - name: Show signing certificate fingerprint
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(ls app/app/build/outputs/apk/debug/*.apk | head -n 1)"
+          echo "APK: $APK ($(stat -c '%s bytes' "$APK"))"
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/certs.txt
+          {
+            echo "## Signing certificate"
+            echo ""
+            echo "- APK: \`$APK\`"
+            grep -E "certificate SHA-256 digest|certificate SHA-1 digest" /tmp/certs.txt | sed 's/^/- /'
+            echo ""
+            echo "Expected SHA-256 (permanent key): 152ff838d5f3548f74e6ce42e793a012bee715db9fc3a20af198b0547c5eaffc"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: myuchan-mascot-signed
+          path: app/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
