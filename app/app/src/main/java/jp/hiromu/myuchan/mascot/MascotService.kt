@@ -856,8 +856,10 @@ class MascotService : Service() {
     private var slidePathTotalLength = 0f
     /** 辺スライド全体の最終的な行き先の隅。-1 はスライド中でない。 */
     private var slideFinalCorner: Int = -1
-    /** v3.9.6: このスライドが一時的な移動（IME避難）で、到着しても
-     *  隅IDと保存値を書き換えないことを表す（subtask 621）。 */
+    /** v3.9.6: このスライドが一時的な移動で、到着しても隅IDと
+     *  保存値を書き換えないことを表す（subtask 621）。
+     *  v3.9.42 (subtask 1962): IME避難の撤去により、現在
+     *  temporary=true を渡す呼び出し元は無い。 */
     private var slideTemporary = false
     /** スライド（グライド全体）の時間とイージング。v3.9.8 からは距離
      *  から決める（slideDurationMs）ため、ここは直近グライドの記録として
@@ -866,27 +868,14 @@ class MascotService : Service() {
     private var slideAnimInterpolator: android.animation.TimeInterpolator =
         DecelerateInterpolator()
 
-    // --- v3.9.6: IME一時避難（subtask 621） ---
-    /** キーボード表示中に下の隅から上の隅へ一時避難している間 true。
-     *  避難中も cornerId（保存値）は元の下の隅のまま変えない。 */
-    private var imeEvacuated = false
-    /** 避難元の下の隅。キーボードが閉じたらここへ戻る。-1 は避難中でない。 */
-    private var imeEvacuationFromCorner: Int = -1
-    /** v3.9.8: 進行中のスライドがIME避難／復帰かどうか（ログ・到着処理用）。 */
-    private var slideImeVariant = false
     /** v3.9.8: 進行中のスライドで実際に区間アニメーションが走ったか。
      *  移動中に保留したプール切替の消費は、実移動があった到着でのみ
      *  行う（無移動の内部呼び出しでは発火させない）。
      *  v3.9.17: 到着後モーション（到着プール）は廃止した（subtask 922）。
-     *  到着時の処理は保留プール切替の消費が基本で、IME避難・復帰の
-     *  到着だけ離しモーションを1回再生する（下記 slideStart 参照）。 */
+     *  到着時の処理は保留プール切替の消費が基本。
+     *  v3.9.42 (subtask 1962): IME避難・復帰の到着だけ離しモーションを
+     *  1回再生する例外は、避難の撤去とともに廃止した。 */
     private var slideMoved = false
-    /** v3.9.17: スライド開始時点の論理座標。IME避難・復帰の到着で
-     *  離しモーションを発火させるかを、開始位置からの実移動距離で
-     *  判定するために使う（IME追随の微小な補正スライドでは発火
-     *  させない。旧 v3.9.10 の到着モーション用ゲートの転用）。 */
-    private var slideStartX = 0
-    private var slideStartY = 0
     /** 最新の IME・安全領域を、窓の配置に反映するまで保持する印。 */
     private var imeReevalPending = false
     /** subtask 1751: 到着時に目標が動いていたためスライドを継続した
@@ -907,13 +896,12 @@ class MascotService : Service() {
         val targetCorner: Int
     )
     private var pendingArrivalRelease: ArrivalReleaseRequest? = null
-    /** 到着識別子の採番。IME避難・復帰の「移動のまとまり」ごとに進める。 */
-    private var arrivalReleaseSeq = 0L
-    /** 現在のIME移動（避難または復帰のまとまり）の到着識別子。
-     *  同じ移動の座標補正や再計算のスライドはこの識別子を共有する。 */
-    private var imeMoveArrivalId = 0L
-    /** 進行中スライドの到着識別子（IME変種以外は0）。 */
-    private var slideArrivalId = 0L
+    // v3.9.42 (subtask 1962): 到着識別子を進めていたのは IME避難・
+    // 復帰の「移動のまとまり」だけだったため、避難の撤去とともに採番
+    // （arrivalReleaseSeq）と IME移動の識別子（imeMoveArrivalId）・
+    // スライドへの引き継ぎ（slideArrivalId）を廃止した。保留の消費基盤
+    // （pendingArrivalRelease 等）はドラッグ経路の復帰処理でも使う
+    // 共通基盤のため残す。
     /** 再生中のリリースが属する到着識別子（ドラッグ由来は0）。 */
     private var currentReleaseArrivalId = 0L
     /** 再生済みの到着識別子（同じ到着の再計算で二重に流さない）。 */
@@ -1023,6 +1011,13 @@ class MascotService : Service() {
     /** 直近に updateTopFade が要求した目標アルファ。目標が変わらない
      *  呼び出し（ドラッグ中の全 MOVE 等）は何もしないための記録。 */
     private var topFadeTarget = 1f
+    // --- v3.9.42: IME表示中のフェードアウト（subtask 1962） ---
+    /** IME フェードのアニメーター。本体（mascotStack）と小窓
+     *  （吹き出し・ブラウザ文）の alpha を同じアニメーターで連動させる。
+     *  updateTopFade とは同時に走らせない（updateImeFade 参照）。 */
+    private var imeFadeAnimator: ValueAnimator? = null
+    /** 直近に updateImeFade が要求した目標アルファ（0f = IME表示中）。 */
+    private var imeFadeTarget = 1f
     /** ピンチ・スライドリサイズの操作中フラグ（判定ビューのコールバックで
      *  維持する）。操作中はドラッグと同じく不透明を保つための条件。 */
     private var pinchOrResizeActive = false
@@ -2769,25 +2764,14 @@ class MascotService : Service() {
 
     /** 回転・表示サイズ変更では、確定済みの隅を新しい画面で再配置する。
      *  v3.9.6: 小窓の矩形もこのタイミングで再計算して配置し直す
-     *  （subtask 281。一番上での被りの原因だった古い矩形の残留対策）。
-     *  IME避難中に回転したら、保存値ではなく表示上の上の隅へ置き直す。 */
+     *  （subtask 281。一番上での被りの原因だった古い矩形の残留対策）。 */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (rootView == null) return
         cancelCornerSlide()
         lastInsetSafeAreas = null
         readPlacementInsets()
-        val displayCorner = if (imeEvacuated) {
-            if (imeTopPx == null) {
-                imeEvacuated = false
-                imeEvacuationFromCorner = -1
-                currentCorner()
-            } else {
-                cornerOf(cornerIsLeft(currentCorner()), true)
-            }
-        } else {
-            currentCorner()
-        }
+        val displayCorner = currentCorner()
         // subtask 1751: 回転直後は論理座標が旧画面の範囲のまま残って
         // いることがある。その座標から補間を始めると、最初のフレーム
         // のクランプで新画面の端まで跳んで見えるため、新画面の範囲内
@@ -4130,6 +4114,11 @@ class MascotService : Service() {
         stateFadeTargetLayer = -1
         // v3.6.1: 半透明化の状態も畳む（次回表示は不透明・目標リセットで始まる）
         cancelTopFade()
+        // v3.9.42 (subtask 1962): IME フェードの状態も畳む（次回表示は
+        // 不透明・目標リセットで始まり、IME状態は再評価で読み直す）
+        imeFadeAnimator?.cancel()
+        imeFadeAnimator = null
+        imeFadeTarget = 1f
         // v3.8: 状態エフェクトの印も畳む（アニメーター停止＋参照解除。§57）
         effectAnimator?.cancel()
         effectAnimator = null
@@ -4775,8 +4764,9 @@ class MascotService : Service() {
         if (rootView == null) {
             showOverlay() // v3.6.4: 生成経路では showOverlay 内で再配置を予約する
             // v3.9.22 (subtask 1051): 復帰時はその時点のIME状態を読んで、
-            // 保存済みの隅から表示位置を一度だけ計算し直す（前面抑制は
-            // IME避難より優先し、抑制中に進んだ避難・復帰はここで揃える）
+            // 保存済みの隅から表示位置を一度だけ計算し直す。
+            // v3.9.42 (subtask 1962): 避難・復帰は廃止し、IME表示中は
+            // フェードで消す。
             refreshImeDrivenLayout("restore", force = true)
         } else if (overlayFadingOut) {
             restoreFadingOverlay() // v2.3: 消滅フェード中なら取り消して復帰
@@ -6653,6 +6643,8 @@ class MascotService : Service() {
      * v3.9.6: 旧来の「下の隅をキーボード上端から5行分浮かせる」処理は
      * subtask 621 の一時避難方式へ置き換えたため、ここでは浮かせない
      * （避難先の上の隅の座標もこの関数で計算する）。
+     * v3.9.42 (subtask 1962): 一時避難はフェード方式へ置き換えた。
+     * ここでは引き続き浮かせない。
      */
     private fun cornerPoint(corner: Int): Pair<Int, Int> {
         val safe = safeAreas().body
@@ -6795,9 +6787,13 @@ class MascotService : Service() {
     }
 
     /**
-     * IMEの開閉に追随して再配置する。下の隅では本体ごと持ち上げ／
-     * 戻し（左右の辺に沿った上下移動になる）、上の隅では吹き出しの
-     * 可用高さだけが変わるため小窓の再配置だけを行う。
+     * IMEの開閉に追随して表示を切り替える。
+     * v3.9.42 (subtask 1962): キーボード表示中は本体＋小窓をフェードで
+     * 消し、閉じたらフェードで戻す（updateImeFade）。従来の「下の隅から
+     * 同じ側の上の隅へスライドで一時避難し、閉じたら戻る」処理は廃止した
+     * （subtask 621 由来、subtask 1919 の調査）。座標・隅ID・保存値は
+     * フェードでは変わらないため、ここでの再配置は従来どおり現在の隅へ
+     * 戻すだけ（安全領域の変化などで目標がずれた場合の追随）。
      */
     private fun refreshImeDrivenLayout(reason: String, force: Boolean = false) {
         if (rootView == null) return
@@ -6807,61 +6803,9 @@ class MascotService : Service() {
             pinchOrResizeActive || isAuxMoving()
         ) return
         imeReevalPending = false
-        // --- v3.9.6: IME一時避難（subtask 621） ---
-        // 下の隅にいる間にキーボードが出たら、同じ側の上の隅へスライドで
-        // 一時避難する。避難中も cornerId（保存値）は元の下の隅のまま
-        // 変えない。キーボードが閉じたら元の隅へ自動で戻る。
-        val imeShown = imeTopPx != null
-        if (imeEvacuated) {
-            if (!imeShown) {
-                val back = imeEvacuationFromCorner
-                imeEvacuated = false
-                imeEvacuationFromCorner = -1
-                // v3.9.22 (subtask 1050): 復帰は新しい移動のまとまり
-                imeMoveArrivalId = ++arrivalReleaseSeq
-                Log.d("ImeLayout", "evacuation end, return to corner=$back reason=$reason")
-                if (back >= 0) {
-                    slideToCorner(
-                        back, horizontalFirst = false,
-                        temporary = false, useImeEvacVariant = true
-                    )
-                } else {
-                    layoutAuxiliaryWindows("ime-$reason-return")
-                }
-                return
-            }
-            // 避難中は表示上の上の隅に留まる（小窓の矩形も再計算する）
-            // v3.9.7: 安全領域の変化などで目標がずれた場合の追随も、瞬間移動
-            // （moveOverlayTo）ではなく必ずスライド経路を通す。本人の
-            // 「避難にモーションがない」指摘への対策の一つ。
-            val topCorner = cornerOf(cornerIsLeft(currentCorner()), true)
-            val cp = cornerPoint(topCorner)
-            if (cp.first != logicalX || cp.second != logicalY) {
-                slideToCorner(
-                    topCorner, horizontalFirst = false,
-                    temporary = true, useImeEvacVariant = true
-                )
-            } else {
-                layoutAuxiliaryWindows("ime-$reason-evacuated")
-            }
-            return
-        }
-        if (imeShown && !cornerIsTop(currentCorner())) {
-            imeEvacuated = true
-            imeEvacuationFromCorner = currentCorner()
-            // v3.9.22 (subtask 1050): 避難は新しい移動のまとまり
-            imeMoveArrivalId = ++arrivalReleaseSeq
-            val target = cornerOf(cornerIsLeft(imeEvacuationFromCorner), true)
-            Log.d(
-                "ImeLayout",
-                "evacuate from=${imeEvacuationFromCorner} to=$target reason=$reason"
-            )
-            slideToCorner(
-                target, horizontalFirst = false,
-                temporary = true, useImeEvacVariant = true
-            )
-            return
-        }
+        // v3.9.42: IME表示中はフェードで消す。避難スライドは廃止したため、
+        // ここでは移動を起こさず、表示（alpha）だけを切り替える。
+        updateImeFade()
         val corner = currentCorner()
         val cp = cornerPoint(corner)
         if (cp.first != logicalX || cp.second != logicalY) {
@@ -7065,13 +7009,11 @@ class MascotService : Service() {
         val statusH = browserTextHeightPx
 
         val minBubbleW = dp(BUBBLE_MIN_READABLE_WIDTH_DP)
-        // 吹き出しが使える下限（上の隅ではキーボードの占有領域を避ける）
-        val imeTopForBubble = imeTopPx
-        val bubbleBottomLimit = if (cornerTop && imeTopForBubble != null) {
-            minOf(safe.bottom, imeTopForBubble)
-        } else {
-            safe.bottom
-        }
+        // v3.9.42 (subtask 1962): 吹き出しが使える下限は安全領域の下端。
+        // 従来は上の隅でキーボードの占有領域を避けるため IME 上端で
+        // 切っていたが、IME表示中は本体＋小窓のすべてをフェードで消す
+        // ため不要になった。
+        val bubbleBottomLimit = safe.bottom
 
         // subtask 1909（Codex先生の尾レビュー指摘1）: 尾の長さと
         // 表示可否は、確定したカード辺とキャラの不透明外接矩形との
@@ -7154,9 +7096,11 @@ class MascotService : Service() {
                 // 本体より内側の余白を持つ補助窓は、同じ段の範囲で内側へ寄せる。
                 val sy = rowY.coerceIn(safe.top, (safe.bottom - statusH).coerceAtLeast(safe.top))
                 val r = Rect(sx, sy, sx + statusW, sy + statusH)
+                // v3.9.42 (subtask 1962): 従来はここで小窓の下端が IME
+                // 上端を越えない条件も見ていたが、IME表示中は本体＋小窓
+                // のすべてをフェードで消すため不要になった。
                 val ok = r.withinSafe() && !Rect.intersects(r, frameRect) &&
-                    r.avoidsVisual() && r.avoidsObstacles() &&
-                    (imeTopForBubble == null || r.bottom <= imeTopForBubble)
+                    r.avoidsVisual() && r.avoidsObstacles()
                 statusDiag = " statusCorner(corner=$cornerForLayout,anchor=$statusInnerEdge,rect=$r,ok=$ok)"
                 if (ok) chosenStatus = r
             }
@@ -7556,6 +7500,11 @@ class MascotService : Service() {
         // v3.6.1: 小窓の付け外し（吹き出し・ステータス表示の有無）は
         // 半透明化の条件に含まれるため、レイアウトのたびに再評価する
         updateTopFade()
+        // v3.9.42 (subtask 1962): 小窓の付け直しでは表示パス側が
+        // alpha=1f へ戻すため、IME表示中はここでフェード状態を張り直す。
+        // 目標が変わらなければ何もしない（張り直しは IME表示中の
+        // 目標 0f の時だけ）。
+        updateImeFade()
     }
 
     // ---------- v3.6.7: 診断ログ（仕様書 §51）。v3.6.8: ログのみ残置（§52） ----------
@@ -9488,7 +9437,7 @@ class MascotService : Service() {
     private fun layoutMascot(dpVal: Int) {
         if (mascotStack == null) return
         val corner = currentCorner()
-        val displayCorner = if (imeEvacuated) cornerOf(cornerIsLeft(corner), true) else corner
+        val displayCorner = corner
         val oldCorner = cornerPoint(displayCorner)
         // 隅でのリサイズはその隅を支点にする。移動が中断された直後は
         // 現在位置を維持し、サイズ確定後の再配置はスライドに任せる。
@@ -9996,9 +9945,6 @@ class MascotService : Service() {
         if (!Prefs.isCornerFlickEnabled(this)) return false
         if (rootView == null || Prefs.isHidden(this)) return false
         if (!positionInitialized) return false
-        // v3.9.6: IME避難中はフリックで隅を動かさない（subtask 621。
-        // 保存値を壊さない安全側の扱い。避難が終われば通常どおり効く）
-        if (imeEvacuated) return false
         val speed = kotlin.math.hypot(vxPxPerSec, vyPxPerSec)
         val minSpeedPx = FLICK_MIN_SPEED_DP_PER_SEC * resources.displayMetrics.density
         // v3.9.6: 判定に使った値をログへ残す（subtask 688、実機調整用）
@@ -10051,9 +9997,11 @@ class MascotService : Service() {
     // 離し素材 anim_drag_release のことだった）。スライド完了後は
     // 原則モーションを挟まず、保留したプール切替を流して元の状態
     // プールへ速やかに復帰する。例外として、IME避難・復帰の到着では
-    // 本人の追加指示で離しモーションを1回再生する（finishSlideToCorner
-    // 参照）。旧・到着素材5本はアイドルプールの短尺バリエーションへ
-    // 振り分けた。
+    // 本人の追加指示で離しモーションを1回再生していた
+    // （finishSlideToCorner 参照）。旧・到着素材5本はアイドルプールの
+    // 短尺バリエーションへ振り分けた。
+    // v3.9.42 (subtask 1962): IME避難・復帰はフェード方式へ置き換えた
+    // ため、上の例外も廃止した。
     // v3.9.38: 移動のぎこちなさと移動後の瞬間移動への対応（subtask
     // 1874、Codex先生の診断 codex_move_diagnosis_20261129.md。先生は
     // 本人の実機録画で、横移動が途中で約0.4秒止まった直後に約370〜
@@ -10113,35 +10061,20 @@ class MascotService : Service() {
         targetCorner: Int,
         horizontalFirst: Boolean = slideAxis != SlideAxis.VERTICAL,
         directDiagonal: Boolean = false,
-        temporary: Boolean = false,
-        useImeEvacVariant: Boolean = false
+        temporary: Boolean = false
     ) {
         // v3.9.20 (subtask 942): ここは移動先だけが変わる文脈なので、
         // 現行世代のリリースの遅延素材・遅延終了は次の到着へ引き継ぐ
         cancelCornerSlide(preserveRelease = true)
-        slideStartX = logicalX
-        slideStartY = logicalY
         // subtask 1751: 到着時の目標変更によるスライド継続は、この
         // スライドの到着で数え直す
         slideArrivalContinuationCount = 0
         slideFinalCorner = targetCorner
         slideTemporary = temporary
-        slideImeVariant = useImeEvacVariant
-        // v3.9.22 (subtask 1050): スライドへ到着識別子を引き継ぐ
-        // （IME変種は現在の移動のまとまりの識別子、それ以外は0）。
         // 行き先が変わる移動が始まったら、旧到着への保留は無効にする。
-        slideArrivalId = if (useImeEvacVariant) imeMoveArrivalId else 0L
         pendingArrivalRelease?.let {
             if (it.targetCorner != targetCorner) pendingArrivalRelease = null
         }
-        // v3.9.23 (subtask 1196): IME避難・復帰の到着リリースは、先読みが
-        // 無いと到着後の非同期デコード待ち（playReleaseFromStart の
-        // ケース2）が入って開始が遅れる（subtask 931 のコメント参照。
-        // 先読みは従来ドラッグ開始時しか呼ばれていなかった）。ドラッグ
-        // 経路と同じく、スライド開始の時点で先行デコードを始め、
-        // デコードをスライド時間（180〜340ms）へ重ねる。移動中の表示は
-        // 従来どおり継続中の素材のままで、キャッシュは到着まで使わない。
-        if (useImeEvacVariant) prefetchReleaseDrawable()
         val targetPoint = cornerPoint(targetCorner)
         // v3.9.8: スライド自体は素直な滑りのみ。バリエーションは移動中に
         // 出さない（設計転換の経緯は上の見出しコメント参照）。
@@ -10150,7 +10083,7 @@ class MascotService : Service() {
             "SlideMotion",
             "start target=$targetCorner" +
                 " from=$logicalX,$logicalY to=${targetPoint.first},${targetPoint.second}" +
-                " temporary=$temporary imeVariant=$useImeEvacVariant"
+                " temporary=$temporary"
         )
         enqueueCornerSegments(targetPoint, horizontalFirst, directDiagonal)
         startNextSlideSegment()
@@ -10192,7 +10125,7 @@ class MascotService : Service() {
         val view = rootView ?: return
         val fromOffsetX = artworkOffsetX
         val fromOffsetY = artworkOffsetY
-        val (targetOffsetX, targetOffsetY) = if (slideTemporary || imeEvacuated) {
+        val (targetOffsetX, targetOffsetY) = if (slideTemporary) {
             fromOffsetX to fromOffsetY
         } else {
             artworkOffsetForCorner(slideFinalCorner)
@@ -10253,7 +10186,7 @@ class MascotService : Service() {
                 " to=${points[points.size - 1].first},${points[points.size - 1].second}" +
                 " waypoints=${points.size - 2}" +
                 " distancePx=${total.roundToInt()} durationMs=$glideDur" +
-                " gen=$gen imeVariant=$slideImeVariant"
+                " gen=$gen"
         )
         val animator = ValueAnimator.ofFloat(0f, 1f)
         animator.duration = glideDur
@@ -10314,18 +10247,17 @@ class MascotService : Service() {
     }
 
     /** 辺スライドの最終座標を引き継ぐ。到着できた隅を保存し、小窓を最終再配置する。
-     *  v3.9.6: 一時的なスライド（IME避難）と避難中の到着は、隅IDと保存値を
-     *  書き換えない（subtask 621。避難中にフリックや吸着が割り込んでも、
-     *  保存済みの下の隅が上段に化けないための安全側の倒し方）。 */
+     *  v3.9.6: 一時的なスライドの到着は、隅IDと保存値を書き換えない
+     *  （subtask 621。一時移動中にフリックや吸着が割り込んでも、
+     *  保存済みの隅が別の隅に化けないための安全側の倒し方）。
+     *  v3.9.42 (subtask 1962): IME避難の撤去により、一時的なスライドは
+     *  現在存在しない（temporary=true を渡す呼び出し元は無い）。 */
     private fun finishSlideToCorner() {
         val target = slideFinalCorner
         if (target < 0) return
-        // v3.9.22 (subtask 1050): この到着の識別子を確保する。到着処理
-        // 中は復帰経路（completeReleaseToStatePool）での保留消費を止め、
-        // 消費はこの関数の末尾へ一本化する。
-        val arrivedId = slideArrivalId
-        slideArrivalId = 0L
-        val arrivedImeVariant = slideImeVariant
+        // v3.9.22 (subtask 1050): 到着処理中は復帰経路
+        // （completeReleaseToStatePool）での保留消費を止め、消費はこの
+        // 関数の末尾へ一本化する。
         // subtask 1751: 到着確定で目標が動いていた場合に、スライド継続
         // 側で一時移動の印を復元するために控える
         val arrivedTemporary = slideTemporary
@@ -10333,7 +10265,7 @@ class MascotService : Service() {
         // 継続の要否を判定し、許容範囲に到着したときだけ隅を保存する。
         slideFinalCorner = -1
         slideAxis = null
-        val temporaryArrival = slideTemporary || imeEvacuated
+        val temporaryArrival = slideTemporary
         slideTemporary = false
         val cp = cornerPoint(target)
         val settleDx = cp.first - logicalX
@@ -10347,7 +10279,6 @@ class MascotService : Service() {
             arrivalFinishInProgress = false
             slideFinalCorner = target
             slideTemporary = arrivedTemporary
-            slideArrivalId = arrivedId
             Log.d(
                 "SlideMotion",
                 "continue to updated target=$target dx=$settleDx dy=$settleDy" +
@@ -10433,31 +10364,18 @@ class MascotService : Service() {
         deferredFinishedReceivedAtMs = -1L
         // v3.9.19 (subtask 931): スライド中に終わったのが離しモーション
         // そのものだった場合、到着で遅延終了を適用すると状態プールへ
-        // 復帰するが、その直後に IME 到着のリリース再生が走ると、同一
-        // インスタンスを先頭から再生し直す case 3 になってリリースが
-        // 二度流れたように見える（実機報告「キーボードでリリースすると
-        // リリースもその後も速度が速くなってる」の主因。キーボードの
-        // 開閉がリリース終了の直前に重なると起きる）。遅延終了が
-        // リリース消費だった到着では再生を重ねず、復帰した状態プールの
-        // ままにする。
+        // 復帰する。遅延終了がリリース消費だった到着では再生を重ねず、
+        // 復帰した状態プールのままにする。
         // v3.9.20 (subtask 942): 「消費だったか」は、適用前に同一性だけ
         // で決めるのではなく、onAnimFinished が実際にリリース終了を
         // 受理した結果（戻り値）で決める（subtask 931 への先生の改善
         // 提案）。終了が世代不一致やシールドで棄却された場合は消費に
         // ならず、ログも「終了済み」とは出ない。なお遅延クロスフェード
         // が先に入って表示が替わっていた場合は、遅延終了は対象不一致で
-        // 弾かれて dragPhase が RELEASE のまま残るため、その場合は
-        // 下の IME 条件の dragPhase 判定が別途止める。
-        // v3.9.22 (subtask 1050): 遅延終了が受理された場合、それが
-        // 「どの到着のリリース」の終了だったかを、適用前の記録から
-        // 控える（この到着自身のリリースなら再生済み、別の到着の
-        // リリースなら、この到着の要求はまだ満たされていない）。
-        val deferredEndArrivalId =
-            if (df != null && dragPhase == DragPhase.RELEASE) {
-                currentReleaseArrivalId
-            } else {
-                0L
-            }
+        // 弾かれて dragPhase が RELEASE のまま残る。
+        // v3.9.42 (subtask 1962): 遅延終了が「どの到着のリリース」の
+        // 終了だったかの照合（deferredEndArrivalId）は、IME到着リリース
+        // の発火とともに廃止した。
         val deferredReleaseEnded =
             if (df != null) onAnimFinished(df, dfGen, dfReceivedAtMs) else false
         // v3.9.8: 実移動があった到着でのみ、移動中に保留したプール切替を
@@ -10465,85 +10383,39 @@ class MascotService : Service() {
         // では行わない）。
         // v3.9.17: 到着後モーション（到着プール）は廃止した（subtask 922）。
         // 基本はここで保留を流して元の状態プールへ速やかに復帰する。
-        // 例外は IME避難・復帰の到着で、本人の追加指示（2026-11-22
-        // 「キーボードで避難移動してその避難から戻ったあともそのリリース
-        // モーションほしい」）により、離しモーション（anim_drag_release）
-        // を1回再生する。通常のフリック到着では、離した時点で再生済みの
-        // ため重ねない。発火条件は IME変種スライド（slideImeVariant）で
-        // 開始位置からの実移動が下限（RELEASE_MOTION_MIN_TRAVEL_DP）
-        // 以上の到着だけとし、IME追随の微小な補正スライドでは出さない。
-        // 再生は離しワンショットの経路（playReleaseFromStart）をそのまま
-        // 使うため、終了後は onAnimFinished の RELEASE 分岐が終了時点の
-        // 状態プールへ復帰させる。
+        // v3.9.42 (subtask 1962): IME避難・復帰の到着だけ離しモーション
+        // （anim_drag_release）を1回再生する例外（本人の追加指示
+        // 2026-11-22「キーボードで避難移動してその避難から戻ったあとも
+        // そのリリースモーションほしい」）は、避難の撤去とともに廃止
+        // する。発火条件だった到着識別子（slideArrivalId）と開始位置
+        // からの実移動（slideStartX/Y）も一緒に廃止した。通常の
+        // フリック到着では、離した時点で再生済みのため重ねない。
+        // 保留の消費基盤（tryConsumePendingArrivalRelease 等）は
+        // ドラッグ経路の復帰処理でも使う共通基盤のため残し、この関数の
+        // 末尾で従来どおり消費を試す。
         var arrivalReleaseRegistered = false
         if (slideMoved) {
             slideMoved = false
-            val travelPx = kotlin.math.hypot(
-                (logicalX - slideStartX).toFloat(),
-                (logicalY - slideStartY).toFloat()
-            )
-            // v3.9.22 (subtask 1050): 到着リリースを保留方式へ切り替える。
-            // 対象は従来どおり、IME避難・復帰で実移動が下限以上の到着
-            // だけ。遅延終了で消費されたのが「この到着自身のリリース」
-            // だった場合だけ再生済みとして扱い（subtask 931 の二度
-            // 流し対策は、到着識別子の照合で維持する）、別の到着の
-            // リリースの終了だった場合はこの到着の要求として登録する
-            // （従来は deferredReleaseEnded の一律スキップで無言に
-            // 消えていた。1050 の原因2）。先行リリースがまだ再生中の
-            // 到着でも登録し、復帰時に消費する（原因1）。登録した要求
-            // は、この関数の末尾で条件を満たせば即時再生する。
-            val arrivalEligible = withinTolerance && arrivedImeVariant &&
-                travelPx >= dp(RELEASE_MOTION_MIN_TRAVEL_DP) &&
-                arrivedId != 0L
-            val satisfiedByDeferredEnd = deferredReleaseEnded &&
-                arrivedId != 0L && deferredEndArrivalId == arrivedId
-            when {
-                satisfiedByDeferredEnd -> {
-                    Log.d(
-                        "ArrivalRelease",
-                        "arrival release already played for this arrival" +
-                            " id=$arrivedId target=$target"
-                    )
-                    if (pendingArrivalRelease?.arrivalId == arrivedId) {
-                        pendingArrivalRelease = null
-                    }
-                    refreshAnimState()
-                }
-                arrivalEligible && arrivedId != lastPlayedArrivalId -> {
-                    pendingArrivalRelease =
-                        ArrivalReleaseRequest(arrivedId, target)
-                    arrivalReleaseRegistered = true
-                    Log.d(
-                        "ArrivalRelease",
-                        "arrival release queued id=$arrivedId target=$target" +
-                            " travel=${travelPx.roundToInt()}px" +
-                            " deferredEnd=$deferredReleaseEnded"
-                    )
-                }
-                else -> {
-                    if (deferredReleaseEnded) {
-                        // subtask 931: スライド中にリリースが終わっていた
-                        // 到着では再生を重ねない（遅延終了で既に状態
-                        // プールへ復帰済み）。実機での切り分け用にログを残す。
-                        Log.d(
-                            "ArrivalRelease",
-                            "skip release on ime arrival: release already ended during slide" +
-                                " target=$target"
-                        )
-                    }
-                    refreshAnimState()
-                }
+            // subtask 931: スライド中にリリースが終わっていた到着では
+            // 再生を重ねない（遅延終了で既に状態プールへ復帰済み）。
+            // 実機での切り分け用にログを残す。
+            if (deferredReleaseEnded) {
+                Log.d(
+                    "ArrivalRelease",
+                    "skip release at arrival: release already ended during slide" +
+                        " target=$target"
+                )
             }
+            refreshAnimState()
         }
         // v3.9.20 (subtask 942): 遅延素材・遅延終了を全て消費した時点で、
         // リリースが完了不能な状態（保留素材が世代不一致で落ちた等）に
         // 陥っていないか保険をかける（Codex先生レビュー P1-2）
         // v3.9.20 (subtask 948): cancelCornerSlide(preserveRelease = true)
         // で保留した復帰判定は、ここが判定地点になる。到着処理（遅延終了
-        // の適用と IME 到着リリースの発火判定）を終えた後のこの保険が
-        // 保留分の判定を兼ねるため、判定前に印を下ろす。復帰した場合も、
-        // まだ再生中で完了見込みがある場合も、保留はこの到着で終わる
-        // （Codex先生 再レビュー3回目 P2）。
+        // の適用）を終えた後のこの保険が保留分の判定を兼ねるため、判定前に
+        // 印を下ろす。復帰した場合も、まだ再生中で完了見込みがある場合も、
+        // 保留はこの到着で終わる（Codex先生 再レビュー3回目 P2）。
         if (releaseRecoveryDeferred) {
             releaseRecoveryDeferred = false
             Log.d(
@@ -10563,10 +10435,10 @@ class MascotService : Service() {
         arrivalFinishInProgress = false
         // v3.9.22 レビュー修正（subtask 1076）: 消費の試行は今回の到着で
         // 新規登録があったかどうかに依らず、有効な保留があれば行う。
-        // 前の到着で登録された保留が、位置補正スライド（IME 避難でも
-        // 復帰でもない到着）の末尾では消費されずに取り残される経路を
-        // 塞ぐ。プール切替の流し直しは、登録があった場合と保留が
-        // あった場合に限る（従来どおり何も無い到着では触らない）。
+        // 前の到着で登録された保留が、位置補正スライドの到着の末尾では
+        // 消費されずに取り残される経路を塞ぐ。プール切替の流し直しは、
+        // 登録があった場合と保留があった場合に限る（従来どおり何も無い
+        // 到着では触らない）。
         val hadPendingArrival = pendingArrivalRelease != null
         if (!tryConsumePendingArrivalRelease()) {
             // v3.9.29 (subtask 1314): 消費に失敗した理由が先行リリース
@@ -10628,12 +10500,8 @@ class MascotService : Service() {
         // 承認系の本体モーションを上書きしない。保留は残し、承認が
         // 解けた後の到着で改めて消費を試す。
         if (hasUrgentAttention()) return false
-        // 到着した隅に今もいるか（避難中は表示上の上の隅で照合する）
-        val displayCorner = if (imeEvacuated) {
-            cornerOf(cornerIsLeft(currentCorner()), true)
-        } else {
-            currentCorner()
-        }
+        // 到着した隅に今もいるか
+        val displayCorner = currentCorner()
         if (displayCorner != req.targetCorner) {
             pendingArrivalRelease = null
             Log.d(
@@ -10665,11 +10533,14 @@ class MascotService : Service() {
 
     /**
      * v3.9.29 (subtask 1314): 保留中の到着リリースのため、先行する
-     * リリース再生を打ち切って最新到着を即時再生する。キーボード避難・
-     * 復帰が連続した時、復帰の到着リリースは v3.9.22 の保留キューで
-     * 先行リリースの終了まで待たされ、最大 2,791ms 遅れて出ていた
-     * （subtask 1277 の調査）。本人の決定「常に最新到着を即時再生」
-     * に従い、しきい値は入れない。
+     * リリース再生を打ち切って最新到着を即時再生する。導入時の事例は
+     * キーボード避難・復帰の連続で、復帰の到着リリースは v3.9.22 の
+     * 保留キューで先行リリースの終了まで待たされ、最大 2,791ms 遅れて
+     * 出ていた（subtask 1277 の調査）。本人の決定「常に最新到着を
+     * 即時再生」に従い、しきい値は入れない。
+     * v3.9.42 (subtask 1962): IME避難・復帰の到着リリース自体は廃止
+     * したが、打ち切り基盤はドラッグ経路の復帰処理でも使う共通基盤
+     * のため残す。
      * 打ち切りの対象は「先行リリースの再生中」だけ。承認系・ブラウザ
      * 完了再生中・表示抑制・隅変更など、他の理由で待っている場合は
      * 従来どおり保留を残す。tryConsumePendingArrivalRelease の条件
@@ -10710,11 +10581,7 @@ class MascotService : Service() {
         ) return false
         // 到着した隅に今もいるか（tryConsumePendingArrivalRelease と
         // 同じ照合。隅が変わっていたら古い到着の要求として破棄する）。
-        val displayCorner = if (imeEvacuated) {
-            cornerOf(cornerIsLeft(currentCorner()), true)
-        } else {
-            currentCorner()
-        }
+        val displayCorner = currentCorner()
         if (displayCorner != req.targetCorner) {
             pendingArrivalRelease = null
             Log.d(
@@ -10772,13 +10639,12 @@ class MascotService : Service() {
      * 現行世代のリリースに属する遅延素材（到着で反映されるはずだった
      * クロスフェード）と遅延終了は破棄せず、次の到着へ引き継ぐ
      * （Codex先生レビュー P1-2）。従来はここで両方を破棄していたため、
-     * リリースのデコードが避難スライド中に完了して到着待ちになった
-     * 状態でキーボードを閉じて復帰スライドへ切り替わると、リリースは
-     * 一度も開始されないまま素材ごと消え、終了通知も見張りタイマーも
-     * 来ないため dragPhase が RELEASE のまま残り続けていた。再生自体を
-     * 取り消す文脈（掴み直し・退避・破棄等）では従来どおり破棄し、
-     * 完了不能になった場合は末尾の ensureReleaseNotStuck が P1-1 の
-     * 復帰処理へ合流させる。
+     * リリースのデコードがスライド中に完了して到着待ちになった状態で
+     * 移動先が切り替わると、リリースは一度も開始されないまま素材ごと消え、
+     * 終了通知も見張りタイマーも来ないため dragPhase が RELEASE のまま
+     * 残り続けていた。再生自体を取り消す文脈（掴み直し・退避・破棄等）では
+     * 従来どおり破棄し、完了不能になった場合は末尾の ensureReleaseNotStuck
+     * が P1-1 の復帰処理へ合流させる。
      * v3.9.20 (subtask 948): ただし preserveRelease の場合、末尾の復帰
      * 判定そのものは行わず、次の到着まで保留する（Codex先生
      * 再レビュー3回目 P2。本文末尾の分岐参照）。
@@ -10797,7 +10663,6 @@ class MascotService : Service() {
         slidePathTotalLength = 0f
         slideFinalCorner = -1
         slideTemporary = false
-        slideImeVariant = false
         slideMoved = false
         slideAxis = null
         // v3.9.8: 遅延中の表示更新は破棄する（掴み直し等で文脈が変わるため）
@@ -10839,7 +10704,7 @@ class MascotService : Service() {
         if (preserveRelease) {
             // v3.9.20 (subtask 948): 移動先だけが変わる文脈では、復帰判定を
             // この場で行わず、次の到着（finishSlideToCorner の末尾）まで
-            // 待たせる（Codex先生 再レビュー3回目 P2）。避難スライド中に
+            // 待たせる（Codex先生 再レビュー3回目 P2）。スライド中に
             // リリース素材が止まり、Android の終了通知が届く前に反転すると、
             // ここで ensureReleaseNotStuck が先に復帰してしまっていた。
             // その後に届く終了通知は 945 のガードで正しく棄却されるものの、
@@ -10931,6 +10796,12 @@ class MascotService : Service() {
      */
     private fun updateTopFade() {
         val stack = mascotStack ?: return
+        // v3.9.42 (subtask 1962): IME フェードが動いている間・隠れて
+        // いる間は、mascotStack.alpha を updateImeFade に譲る。両方の
+        // アニメーターが同じプロパティを書くと競合するため、ここでは
+        // 何もしない。フェードイン完了時に updateImeFade 側から
+        // updateTopFade() を呼んで状態を張り直す。
+        if (imeFadeTarget == 0f || imeFadeAnimator != null) return
         val target = topFadeTargetAlpha()
         if (target == topFadeTarget) return
         topFadeTarget = target
@@ -10964,6 +10835,125 @@ class MascotService : Service() {
         topFadeAnimator = null
         topFadeTarget = 1f
         mascotStack?.alpha = 1f
+    }
+
+    // --- v3.9.42: IME表示中のフェードアウト（subtask 1962） ---
+    //
+    // 【仕様】キーボード（IME）が表示されている間、本体＋小窓のすべてを
+    // フェードで消し、閉じたらフェードで戻す。フェードは表示（alpha）
+    // だけを扱い、座標・隅ID・保存値には一切触れない。駆動は
+    // refreshImeDrivenLayout（IME検知の再評価）と layoutAuxiliaryWindows
+    // の末尾（小窓の付け直し後の張り直し）から行う。検知基盤
+    // （imeTopPx・250msポーリング・a11y経路）は従来どおり流用する。
+    //
+    // 【alpha 経路の分離】既存の alpha 操作とは別の経路を使う:
+    // - 出現・消滅フェードはコンテナ（rootView）の alpha。
+    // - リサイズマスクは窓パラメータ（overlayParams.alpha、0.02）。
+    //   IME フェードはどちらにも触らないため、マスクの復帰（退出時に
+    //   overlayParams.alpha=1f を渡す箇所）と干渉しない。マスク中は窓
+    //   レベルの alpha が 0.02 になるため、ビューの alpha が何であれ
+    //   窓ごと見えなくなり、復帰時に IME フェードの値がそのまま残る。
+    // - 上部滞在時の半透明化（updateTopFade）は mascotStack.alpha を
+    //   使う。IME フェードも同じプロパティを 1 本の ValueAnimator で
+    //   駆動するが、両方のアニメーターが同時に走らないよう、IME フェード
+    //   が動いている間・隠れている間は updateTopFade を止める
+    //   （updateTopFade 先頭のガード）。フェードイン完了時に
+    //   updateTopFade() を呼んで半透明化の状態を張り直す。
+    // - 小窓（吹き出し・ブラウザ文）は別窓のため、それぞれのビューの
+    //   alpha を同じアニメーターで連動させる。消滅フェード中の小窓
+    //   （bubbleFadingOut / browserTextFadingOut）は除去へ向かっている
+    //   ため書き込まず、IME フェードで蘇らせない。
+    //
+    // 【タッチ】消えている間のタッチは無効化する（見えないマスコットを
+    // 誤って掴んで隅を動かさないため）。フェードイン開始時に有効化へ
+    // 戻す。ドラッグ／スライド中にフェードアウトが完了した場合は、
+    // 進行中のジェスチャーを切らないよう無効化を先送りし、後の張り直し
+    // で無効化する。
+
+    /** IME フェードの目標アルファ（0f = IME表示中で消す、1f = 通常）。 */
+    private fun imeFadeTargetAlpha(): Float = if (imeTopPx != null) 0f else 1f
+
+    /** IME フェードの alpha を本体＋小窓へ一斉に適用する。消滅フェード中
+     *  （除去へ向かっている）の小窓には書き込まない。 */
+    private fun applyImeFadeAlpha(alpha: Float) {
+        mascotStack?.alpha = alpha
+        if (!bubbleFadingOut) bubbleView?.alpha = alpha
+        if (!browserTextFadingOut) browserTextView?.alpha = alpha
+    }
+
+    /** IME フェードに伴うタッチの有効／無効。無効化はドラッグ／
+     *  スライド中でない時にだけ行い、進行中のジェスチャーを切らない。
+     *  先送りした分は後の張り直し（updateImeFade の定常分岐）で拾う。 */
+    private fun setImeFadeTouchEnabled(enabled: Boolean) {
+        val touch = touchView ?: return
+        if (!enabled && (dragPhase != DragPhase.NONE || cornerSlideAnimator != null)) return
+        touch.isEnabled = enabled
+    }
+
+    /**
+     * IME表示に合わせて本体＋小窓のフェードを駆動する。呼び出し元:
+     * refreshImeDrivenLayout（IME検知の再評価）と layoutAuxiliaryWindows
+     * の末尾（小窓の付け直し後の張り直し）。
+     * 目標が変わらない呼び出しでは何もしないが、IME表示中（目標 0f）
+     * は他経路で小窓の alpha が 1f へ戻されていないか張り直す。
+     */
+    private fun updateImeFade() {
+        if (rootView == null || !isOverlayShown) return
+        val target = imeFadeTargetAlpha()
+        if (target == imeFadeTarget && imeFadeAnimator == null) {
+            // 目標変化なし。IME表示中は、表示パス側で alpha=1f へ
+            // 戻された小窓が無いか張り直す（幽霊化の逆＝見えてしまう側の対策）。
+            if (target == 0f) {
+                applyImeFadeAlpha(0f)
+                setImeFadeTouchEnabled(false)
+            } else {
+                setImeFadeTouchEnabled(true)
+            }
+            return
+        }
+        // 目標が変わる：上部フェードを止める（アニメーターだけ止め、
+        // alpha は触らない。現在の alpha をフェードの開始値にする。
+        // cancelTopFade は alpha=1f へ即時戻すため使わない）。
+        topFadeAnimator?.cancel()
+        topFadeAnimator = null
+        topFadeTarget = 1f
+        imeFadeAnimator?.cancel()
+        imeFadeAnimator = null
+        imeFadeTarget = target
+        val stack = mascotStack ?: return
+        val from = stack.alpha
+        if (target == 1f) setImeFadeTouchEnabled(true)
+        if (from == target) {
+            applyImeFadeAlpha(target)
+            if (target == 1f) updateTopFade()
+            return
+        }
+        val animator = ValueAnimator.ofFloat(from, target)
+        animator.duration = IME_FADE_DURATION_MS
+        animator.interpolator = DecelerateInterpolator()
+        animator.addUpdateListener { anim ->
+            if (imeFadeAnimator !== anim) return@addUpdateListener
+            applyImeFadeAlpha(anim.animatedValue as Float)
+        }
+        animator.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (imeFadeAnimator !== animation) return
+                imeFadeAnimator = null
+                applyImeFadeAlpha(target)
+                if (target == 0f) {
+                    setImeFadeTouchEnabled(false)
+                } else {
+                    // 復帰時は上部フェードの状態を張り直す。
+                    updateTopFade()
+                }
+            }
+
+            override fun onAnimationCancel(animation: Animator) {
+                if (imeFadeAnimator === animation) imeFadeAnimator = null
+            }
+        })
+        imeFadeAnimator = animator
+        animator.start()
     }
 
     /**
@@ -13636,10 +13626,6 @@ class MascotService : Service() {
          *  グローが常時脈動しているため、アニメーション側は 8 秒おきの
          *  ワンショット跳ねに留める（到着時の反応ホップと同じ跳ね）。 */
         private const val UNREAD_HOP_INTERVAL_MS = 8_000L
-        /** v3.9.17: IME避難・復帰の到着で離しモーションを発火させる最小の
-         *  実移動距離（dp）。IME開閉に伴う追随の微小スライドでは発火
-         *  させない（旧・到着モーションの下限 24dp を踏襲。subtask 922）。 */
-        private const val RELEASE_MOTION_MIN_TRAVEL_DP = 24
         /** subtask 1751: 到着確定で即時反映してよい、目標との差の上限
          *  （px、各軸）。補間の roundToInt と cornerPoint の dp 換算の
          *  丸め誤差は各軸2px以内に収まるため、これを超える差は
@@ -13699,6 +13685,9 @@ class MascotService : Service() {
         /** v3.9.22 (subtask 1051): 仮抑制の安全網の期限。 */
         private const val PROVISIONAL_SUPPRESS_TIMEOUT_MS = 4_000L
         private const val IME_POLL_INTERVAL_MS = 250L
+        /** v3.9.42 (subtask 1962): IME表示中のフェードアウト／
+         *  復帰のフェードインの時間。タスク指定の 300ms。 */
+        private const val IME_FADE_DURATION_MS = 300L
         /** subtask 1743: API 29 のインセット再配信ポーリングの間隔。 */
         private const val GESTURE_INSETS_REDISPATCH_INTERVAL_MS = 2_000L
         /** subtask 1771: 窓の移動後に再配信を予約するまでの静止待ち (ms)。 */

@@ -38,6 +38,37 @@ subtask 1909（Codex先生の尾レビュー指摘1〜4への対応）で追加�
   残りdp）と左右切替時の座標の動き（1dp刻みの掃引で最大の
   段差）を Python で再現して数値確認する（旧方式の段差も再現）
 
+subtask 1926（v3.9.40、1フレーム空白の修正）で追加した点:
+- 版ピンを 97 / 3.9.40 へ更新した
+- 退出のリサイズマスクの早期復帰（beginResizeAlphaMask の
+  earlyRestore、exitReleaseExpanded からの指定、進入は対象外）と、
+  提出通知経路内での発行順序（寸法確認→早期復帰→提出通知登録）を
+  構造検査に追加した
+
+v3.9.41（Codex先生直々の修正、コミット c78735a）で追加した点:
+- 版ピンを 98 / 3.9.41 へ更新した
+- v3.9.40 の早期復帰は実機で効かなかったため、先生が退出時の
+  alpha マスク自体を廃止した。1926 の検査は新設計の検査へ置き
+  換えた: 退出ではマスクを掛けず、通常枠の寸法・原点と同じ更新
+  で alpha=1f を渡すこと、進入マスクの残りは提出通知を待たずに
+  解除すること、earlyRestore が廃止されていること、進入側の
+  マスクと提出通知による復帰は従来どおり残っていること
+
+v3.9.42（subtask 1962、キーボード表示でフェードアウト）で追加した点:
+- 版ピンを 99 / 3.9.42 へ更新した
+- IME表示中は本体＋小窓をフェード（300ms）で消し、閉じたら
+  フェードで戻す。上の隅へのスライド避難・復帰と、避難中の
+  フリック無効化・表示上の隅の読み替え・IME変種スライド・到着時
+  離しモーション発火を撤去した。撤去した識別子の不在は、
+  コメント・文字列リテラルを除いたテキスト（code_ns）で検査する
+  （撤去の経緯を説明するコメント内に旧識別子が残るため、素の
+  テキストでは偽陽性になる）
+- alpha 競合の検査: IME フェードは overlayParams.alpha（リサイズ
+  マスク）と rootView.alpha（出現・消滅フェード）に触らず、
+  mascotStack.alpha＋小窓のビュー alpha を使う分離経路であること、
+  上部フェードとは同時に走らないこと（updateTopFade のガードと
+  フェードイン完了時の張り直し）、フェードの時間が 300ms であること
+
 使い方: python3 subtask_1874_verify.py
 終了コード 0 = 全件合格。
 """
@@ -270,17 +301,16 @@ def arrival_action(settle_dx, settle_dy, continuation_count):
     # finishSlideToCorner の分岐を Python で写した決定表（仕様の確認用）。
     # 許容範囲は各軸2px（ARRIVAL_SETTLE_TOLERANCE_PX）、上限は3回
     # （MAX_ARRIVAL_CONTINUATIONS）。戻り値は "inherit"（表示座標を
-    # 引き継ぐ）、"overwrite"（再計算した隅座標へ上書き）、
-    # "continue"（到着確定せずスライドを継続）のいずれか。
+    # 引き継ぐ／現在位置を維持する）と "continue"（到着確定せず
+    # スライドを継続）のいずれか。
+    # v3.9.39（Codex先生の修正 ea6aa8c）で到着時の座標上書きは廃止
+    # された：許容範囲外でも継続上限到達なら上書きせず現在位置を
+    # 維持する（"hold at continuation cap"）。旧版（v3.9.38まで）は
+    # 上限到達かつ許容範囲外で "overwrite" だった。
     within = (abs(settle_dx) <= 2 and abs(settle_dy) <= 2)
     cap = continuation_count >= 3
-    settles = (settle_dx == 0 and settle_dy == 0) or within or cap
-    if not settles:
+    if not within and not cap:
         return "continue"
-    if settle_dx == 0 and settle_dy == 0:
-        return "inherit"
-    if cap and not within:
-        return "overwrite"
     return "inherit"
 
 
@@ -371,8 +401,8 @@ def main():
 
     # --- 版 ---
     check(
-        "version.properties が 95 / 3.9.38",
-        "versionCode=95" in version and "versionName=3.9.38" in version,
+        "version.properties が 99 / 3.9.42",
+        "versionCode=99" in version and "versionName=3.9.42" in version,
     )
 
     # --- 世代ガード ---
@@ -404,9 +434,9 @@ def main():
     finish = function(code, "finishSlideToCorner")
     check("finishSlideToCorner が存在する", bool(finish))
     check(
-        "到着処理で隅座標へ上書きするのは継続上限の異常時だけ（指摘1）",
-        finish.count("moveOverlayTo(cp.first, cp.second)") == 1
-        and "continuationCapExceeded" in finish,
+        "到着処理で隅座標へ上書きしない（v3.9.39で上書き廃止、上限時は現在位置を維持）",
+        finish.count("moveOverlayTo(cp.first, cp.second)") == 0
+        and "hold at continuation cap" in finish,
         f"moveOverlayTo(cp) 出現 {finish.count('moveOverlayTo(cp.first, cp.second)')} 回",
     )
     # --- subtask 1897: 解消確認レビュー指摘1の境界ケース ---
@@ -416,22 +446,23 @@ def main():
     # 絞られていることと、許容範囲の判定が settleDx/settleDy から
     # 導かれていることを構造で確認する。
     check(
-        "到着処理: 上書き分岐は継続上限かつ許容範囲外の時だけ（境界ケース）",
-        re.search(r"continuationCapExceeded\s*&&\s*!withinTolerance\s*->",
-                  finish) is not None
+        "到着処理: 継続分岐は許容範囲外かつ上限未満の時だけ（境界ケース）",
+        re.search(r"!withinTolerance\s*&&\s*slideArrivalContinuationCount"
+                  r"\s*<\s*MAX_ARRIVAL_CONTINUATIONS", finish) is not None
+        and "continuationCapExceeded" not in finish
         and re.search(
             r"val\s+withinTolerance\s*=\s*kotlin\.math\.abs\(settleDx\)"
             r"\s*<=\s*ARRIVAL_SETTLE_TOLERANCE_PX\s*&&\s*"
             r"kotlin\.math\.abs\(settleDy\)\s*<=\s*ARRIVAL_SETTLE_TOLERANCE_PX",
             finish, re.S) is not None,
-        "continuationCapExceeded && !withinTolerance -> を確認",
+        "!withinTolerance && count < MAX の継続分岐と上書き分岐の不在を確認",
     )
     boundary_cases = [
         # (settleDx, settleDy, 継続回数, 期待する動作)
         (2, 1, 3, "inherit"),    # 解消確認レビューの境界ケース: 上書きしない
         (2, 2, 3, "inherit"),    # 許容範囲の境界値ちょうど: 上書きしない
-        (3, 0, 3, "overwrite"),  # 許容範囲外かつ上限到達: 上書きする
-        (0, 5, 3, "overwrite"),  # 許容範囲外かつ上限到達: 上書きする
+        (3, 0, 3, "inherit"),    # 許容範囲外かつ上限到達: 上書きせず現在位置を維持（v3.9.39）
+        (0, 5, 3, "inherit"),    # 許容範囲外かつ上限到達: 上書きせず現在位置を維持（v3.9.39）
         (0, 0, 3, "inherit"),    # 完全一致: 上書きしない
         (2, 1, 0, "inherit"),    # 許容範囲内・上限未到達: 上書きしない
         (5, 5, 2, "continue"),   # 許容範囲外・上限未到達: 到着確定せず継続
@@ -441,7 +472,7 @@ def main():
         for dx, dy, n, want in boundary_cases
     )
     check(
-        "到着処理の決定表: 継続3回・残差(2px,1px)は表示座標を引き継ぐ",
+        "到着処理の決定表: 継続3回・残差(2px,1px)は表示座標を引き継ぎ、上限到達でも上書きしない",
         boundary_ok
         and arrival_action(2, 1, 3) == "inherit"
         and arrival_action_old(2, 1, 3) == "overwrite",
@@ -512,11 +543,10 @@ def main():
         f" / 実コード: {'検出' if demo_old_detected else '未検出'}",
     )
     check(
-        "終了時は経路の終点を確定座標として引き継いでから到着処理へ",
+        "終了時は最後の更新フレーム（f=1で終点と目標オフセットを適用）の座標を引き継いで到着処理へ（v3.9.39）",
         ordered(
             start,
-            "val endPoint = slidePathPoints[slidePathPoints.size - 1]",
-            "logicalX = endPoint.first",
+            "if (f >= 1f) targetOffsetX",
             "finishSlideToCorner()",
         ),
     )
@@ -714,6 +744,183 @@ def main():
         f" 先端最大{max(tip_steps_old):.1f}dp",
     )
 
+    # --- v3.9.41: 退出時の alpha マスク廃止（先生直々の修正） ---
+    # v3.9.39 実機で、リリース→基本モーションの継ぎ目に本体窓が
+    # 丸ごと 1 フレームだけ消えた。原因は退出のリサイズマスクの復帰が
+    # 提出通知待ちで、新ジオメトリの最初の提示フレームが alpha 0.02 の
+    # まま出ること。v3.9.40 の早期復帰（1926）は実機で効かなかった
+    # ため、Codex先生が退出時のマスク自体を廃止した（コミット
+    # c78735a）: 退出ではマスクを掛けず、通常枠の寸法・原点と同じ
+    # 更新で alpha=1f を渡し、進入マスクが残っている場合も新しい枠
+    # の提出通知を待たずに解除する。進入側のマスクと提出通知による
+    # 復帰は従来どおり残っていることもあわせて見る。
+    begin_mask = function(code, "beginResizeAlphaMask")
+    check(
+        "beginResizeAlphaMask は earlyRestore 引数を持たず提出通知経路へ渡す（v3.9.41）",
+        "fun beginResizeAlphaMask()" in begin_mask
+        and "setupResizeMaskFrameCommitPath(view, gen)" in begin_mask
+        and "earlyRestore" not in begin_mask,
+    )
+    exit_body = function(code, "exitReleaseExpanded")
+    check(
+        "exitReleaseExpanded は退出でマスクを掛けない（v3.9.41）",
+        "beginResizeAlphaMask" not in exit_body,
+    )
+    check(
+        "exitReleaseExpanded は寸法・原点と同じ更新で alpha=1f を渡す（v3.9.41）",
+        "overlayParams?.alpha = 1f" in exit_body,
+    )
+    check(
+        "exitReleaseExpanded は進入マスクの残りを提出通知待ちせず解除する（v3.9.41）",
+        "entryMaskGen" in exit_body
+        and "restoreResizeAlphaMask(entryMaskGen)" in exit_body,
+    )
+    enter_body = function(code, "enterReleaseExpanded")
+    check(
+        "enterReleaseExpanded は従来どおりマスクを開始する（v3.9.41）",
+        "beginResizeAlphaMask()" in enter_body
+        and "earlyRestore" not in enter_body,
+    )
+    commit_path = function(code, "setupResizeMaskFrameCommitPath")
+    check(
+        "提出通知による復帰は進入経路として残っている（v3.9.41）",
+        bool(commit_path)
+        and "registerFrameCommitCallback" in commit_path
+        and "restoreResizeAlphaMask(gen)" in commit_path
+        and "earlyRestore" not in commit_path,
+    )
+
+    # --- v3.9.42: IME表示でフェードアウト（subtask 1962） ---
+    # キーボード表示中は本体＋小窓をフェード（300ms）で消し、閉じたら
+    # フェードで戻す。上の隅へのスライド避難・復帰は廃止した。
+    # 撤去した識別子の不在は、コメント・文字列リテラルを除いたテキスト
+    # （code_ns）で検査する。撤去の経緯を説明するコメント内に旧識別子
+    # （imeMoveArrivalId 等）が残るため、素のテキストでは偽陽性になる。
+    ime_fade = function(code, "updateImeFade")
+    ime_fade_ns = function(code_ns, "updateImeFade")
+    check(
+        "IMEフェード: updateImeFade が存在し、IME表示で 0f・非表示で 1f を目標にする",
+        bool(ime_fade)
+        and "imeFadeTargetAlpha()" in ime_fade
+        and "if (imeTopPx != null) 0f else 1f" in code,
+    )
+    check(
+        "IMEフェード: 時間は 300ms（IME_FADE_DURATION_MS）",
+        "private const val IME_FADE_DURATION_MS = 300L" in code
+        and "animator.duration = IME_FADE_DURATION_MS" in ime_fade,
+    )
+    check(
+        "IMEフェード: 本体と小窓の alpha を同じアニメーターで連動させる",
+        "fun applyImeFadeAlpha(alpha: Float)" in code
+        and "mascotStack?.alpha = alpha" in code
+        and "bubbleView?.alpha = alpha" in code
+        and "browserTextView?.alpha = alpha" in code
+        and "applyImeFadeAlpha(anim.animatedValue as Float)" in ime_fade,
+    )
+    check(
+        "IMEフェード: 消滅フェード中の小窓には書き込まない（蘇らせない）",
+        "if (!bubbleFadingOut) bubbleView?.alpha = alpha" in code
+        and "if (!browserTextFadingOut) browserTextView?.alpha = alpha" in code,
+    )
+    refresh_ime = function(code, "refreshImeDrivenLayout")
+    refresh_ime_ns = function(code_ns, "refreshImeDrivenLayout")
+    check(
+        "refreshImeDrivenLayout は避難ではなくフェードを駆動し、通常再配置だけが残る",
+        "updateImeFade()" in refresh_ime
+        and "slideToCorner(corner, horizontalFirst = false)" in refresh_ime
+        and "layoutAuxiliaryWindows(\"ime-$reason\")" in refresh_ime
+        and "useImeEvacVariant" not in refresh_ime_ns
+        and "imeEvacuated" not in refresh_ime_ns,
+    )
+    # 撤去した識別子が実コードとして残っていないこと。コメント内の
+    # 旧記述（撤去の経緯の説明）は code_ns では除かれるため、検査が
+    # 反応しないことをあわせて確認する（偽陽性の解消の実証）。
+    removed_idents = [
+        "imeEvacuated", "imeEvacuationFromCorner", "slideImeVariant",
+        "useImeEvacVariant", "imeMoveArrivalId", "arrivedImeVariant",
+        "arrivalReleaseSeq", "slideStartX", "slideStartY",
+        "slideArrivalId", "arrivedId", "deferredEndArrivalId",
+        "RELEASE_MOTION_MIN_TRAVEL_DP",
+    ]
+    removed_in_ns = [i for i in removed_idents if i in code_ns]
+    removed_in_comments = [i for i in removed_idents if i in service_src]
+    check(
+        "避難関連の識別子が実コードに残っていない（コメント・文字列除去後）",
+        not removed_in_ns,
+        f"残存: {removed_in_ns}" if removed_in_ns else
+        f"除去済み {len(removed_idents)}件（コメント内に経緯として残るもの"
+        f" {len(removed_in_comments)}件は検査対象外）",
+    )
+    check(
+        "コメント除去が旧識別子を正しく除外している（偽陽性の解消の実証）",
+        # 経緯コメントに残る旧識別子は、原文では検出され除去後は検出されない。
+        "imeMoveArrivalId" in service_src and "imeMoveArrivalId" not in code_ns
+        and "slideArrivalId" in service_src and "slideArrivalId" not in code_ns,
+        "原文: 検出 / 除去後: 未検出（コメント内の経緯記述のみ）",
+    )
+    check(
+        "避難中のフリック無効化が残っていない",
+        "imeEvacuated" not in function(code_ns, "handleCornerFlick"),
+    )
+    check(
+        "表示上の隅の読み替え（避難先の上の隅）が残っていない",
+        "imeEvacuated" not in code_ns
+        and "cornerOf(cornerIsLeft(currentCorner()), true)" not in code_ns,
+    )
+    check(
+        "吹き出しの下限を IME 上端で切る処理が残っていない",
+        "imeTopForBubble" not in code_ns
+        and "val bubbleBottomLimit = safe.bottom" in layout,
+    )
+    check(
+        "layoutAuxiliaryWindows の末尾で IME フェードを張り直す",
+        "updateImeFade()" in layout,
+    )
+    # --- alpha 競合の構造（分離経路） ---
+    top_fade = function(code, "updateTopFade")
+    check(
+        "IMEフェードは overlayParams.alpha（リサイズマスク）に触らない",
+        "overlayParams" not in ime_fade_ns
+        and "overlayParams" not in function(code_ns, "applyImeFadeAlpha"),
+    )
+    check(
+        "IMEフェードは rootView.alpha（出現・消滅フェード）に触らない",
+        "rootView?.alpha" not in ime_fade_ns
+        and "rootView.alpha" not in ime_fade_ns
+        and "container.alpha" not in ime_fade_ns,
+    )
+    check(
+        "上部フェードは IME フェード動作中・隠れている間は走らない",
+        "if (imeFadeTarget == 0f || imeFadeAnimator != null) return" in top_fade,
+    )
+    check(
+        "IMEフェード開始時に上部フェードのアニメーターだけ止める（alpha は触らない）",
+        "topFadeAnimator?.cancel()" in ime_fade
+        and "cancelTopFade()" not in ime_fade,
+    )
+    check(
+        "IMEフェードイン完了時に上部フェードの状態を張り直す",
+        ime_fade.count("updateTopFade()") >= 2,
+        f"updateTopFade() 呼び出し {ime_fade.count('updateTopFade()')} 回"
+        "（即時復帰分岐とアニメーター終了時）",
+    )
+    check(
+        "IMEフェードは DecelerateInterpolator で既存のフェードの流儀に合わせる",
+        "animator.interpolator = DecelerateInterpolator()" in ime_fade,
+    )
+    check(
+        "窓の破棄で IME フェードの状態を畳む",
+        "imeFadeAnimator?.cancel()" in function(code, "removeOverlayView")
+        and "imeFadeTarget = 1f" in function(code, "removeOverlayView"),
+    )
+    check(
+        "到着リリースの消費基盤（保留の消費・打ち切り）は残っている",
+        "fun tryConsumePendingArrivalRelease" in code
+        and "fun tryPreemptPriorReleaseForPendingArrival" in code
+        and "fun playArrivalRelease" in code
+        and "pendingArrivalRelease" in code,
+    )
+
     # --- 回帰: subtask_1768_verify.py（44件） ---
     proc = subprocess.run(
         [sys.executable, str(ROOT / "subtask_1768_verify.py")],
@@ -721,13 +928,18 @@ def main():
     )
     ng_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("[NG]")]
     version_pin = [ln for ln in ng_lines if "94 / 3.9.37" in ln]
+    # 1437 の尾の傾き検査は、1907 で勾玉型へ置き換えた時点で前提が
+    # 変わった既知の NG（subtask 1909 の記録参照）。版ピンと合わせ、
+    # 既知の前提違いとして分類する。
+    known_lines = [ln for ln in ng_lines
+                   if "94 / 3.9.37" in ln or "1437" in ln]
     check(
-        "回帰(1768): バージョンピンを除く全件が合格",
-        len(ng_lines) == len(version_pin) == 1 and "44" in proc.stdout,
-        f"NG={len(ng_lines)}件（うち版ピン {len(version_pin)}件）",
+        "回帰(1768): 既知の前提違い（版ピン・1437）を除く全件が合格",
+        len(ng_lines) == len(known_lines) == 2 and "44" in proc.stdout,
+        f"NG={len(ng_lines)}件（うち既知の前提違い {len(known_lines)}件）",
     )
     check(
-        "回帰(1768): バージョンピンは版上げで当然に変わる（95/3.9.38 は上の検査で確認）",
+        "回帰(1768): バージョンピンは版上げで当然に変わる（99/3.9.42 は上の検査で確認）",
         len(version_pin) == 1,
     )
 
