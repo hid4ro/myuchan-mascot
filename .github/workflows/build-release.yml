@@ -8,6 +8,10 @@ name: build-release
 # - The permanent debug.keystore is stored in the Actions secret
 #   DEBUG_KEYSTORE_BASE64 and restored to ~/.android/debug.keystore so that
 #   AGP's default debug signing uses the permanent key.
+# - The signing certificate fingerprint is asserted twice (after the
+#   keystore restore and again on the built APK): any mismatch fails the
+#   job. A standard debug keystore has the same DN and file size as the
+#   permanent key, so only the fingerprint can tell them apart.
 
 on:
   workflow_dispatch:
@@ -62,12 +66,27 @@ jobs:
           mkdir -p "$HOME/.android"
           printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
           echo "keystore restored: $(stat -c '%s bytes' "$HOME/.android/debug.keystore")"
+          # Fail fast if the restored keystore is not the permanent key.
+          EXPECTED_SHA256="152ff838d5f3548f74e6ce42e793a012bee715db9fc3a20af198b0547c5eaffc"
+          KEYTOOL="$(command -v keytool || echo "$JAVA_HOME/bin/keytool")"
+          RESTORED_SHA256="$("$KEYTOOL" -list -v \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android -alias androiddebugkey \
+            | grep -m 1 'SHA256:' \
+            | sed 's/.*SHA256: *//' | tr -d ':' | tr 'A-F' 'a-f')"
+          echo "restored keystore certificate SHA-256: $RESTORED_SHA256"
+          if [ "$RESTORED_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "ERROR: restored keystore is not the permanent key." >&2
+            echo "  expected: $EXPECTED_SHA256" >&2
+            echo "  actual:   $RESTORED_SHA256" >&2
+            exit 1
+          fi
 
       - name: Build signed debug APK
         working-directory: app
         run: gradle :app:assembleDebug --stacktrace
 
-      - name: Show signing certificate fingerprint
+      - name: Verify signing certificate fingerprint
         shell: bash
         run: |
           set -euo pipefail
@@ -75,14 +94,30 @@ jobs:
           echo "APK: $APK ($(stat -c '%s bytes' "$APK"))"
           APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)"
           "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/certs.txt
+          EXPECTED_SHA256="152ff838d5f3548f74e6ce42e793a012bee715db9fc3a20af198b0547c5eaffc"
+          ACTUAL_SHA256="$(grep -E 'certificate SHA-256 digest' /tmp/certs.txt | head -n 1 | sed 's/^.*digest: *//' | tr -d '[:space:]')"
           {
             echo "## Signing certificate"
             echo ""
             echo "- APK: \`$APK\`"
             grep -E "certificate SHA-256 digest|certificate SHA-1 digest" /tmp/certs.txt | sed 's/^/- /'
             echo ""
-            echo "Expected SHA-256 (permanent key): 152ff838d5f3548f74e6ce42e793a012bee715db9fc3a20af198b0547c5eaffc"
+            echo "Expected SHA-256 (permanent key): $EXPECTED_SHA256"
+            if [ "$ACTUAL_SHA256" = "$EXPECTED_SHA256" ]; then
+              echo ""
+              echo "Fingerprint check: OK (matches the permanent key)"
+            else
+              echo ""
+              echo "Fingerprint check: **MISMATCH** — this APK cannot be installed over the current app."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "ERROR: APK signing certificate is not the permanent key." >&2
+            echo "  expected: $EXPECTED_SHA256" >&2
+            echo "  actual:   $ACTUAL_SHA256" >&2
+            exit 1
+          fi
+          echo "signing certificate fingerprint verified: $ACTUAL_SHA256"
 
       - name: Upload signed APK
         uses: actions/upload-artifact@v4
