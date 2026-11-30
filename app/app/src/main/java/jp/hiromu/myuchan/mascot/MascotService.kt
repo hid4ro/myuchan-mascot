@@ -746,6 +746,12 @@ class MascotService : Service() {
      *  進み、状態はタイマー側で片付く）。本体が動いて配置先が確保
      *  できるようになれば、次のレイアウトで自動的に付け直す。 */
     private var bubbleHeldByLayout = false
+    /** subtask 1974: キーボード表示中に吹き出しを保留したか。IMEが
+     *  開いている間の新規到着はキューに残したまま窓を出さず、表示中
+     *  の吹き出しはタイマーを止めて閉じるまで待つ。閉じたら
+     *  releaseBubbleHoldForIme で再表示する。配置保留
+     *  （bubbleHeldByLayout）とは別で、こちらはIMEによる保留。 */
+    private var bubbleHeldForIme = false
     /** v3.5.7: 吹き出しの fit-aware 測定で最後に確定した本文の行数。 */
     private var bubbleLines = 0
 
@@ -7609,8 +7615,11 @@ class MascotService : Service() {
                 // セッションの有無で行う（見返し中・展開中はタイマーが
                 // 止まっているため。仕様書 §57）
                 val reattachTarget = currentBubbleMessage()
+                // subtask 1974: IME保留中は付け直さない（閉じるまで窓を
+                // 出さない。解除は releaseBubbleHoldForIme 経由の
+                // syncBubbleView が行う）。
                 if (!bubbleAttached && bubbleParams != null &&
-                    reattachTarget != null &&
+                    reattachTarget != null && !bubbleHeldForIme &&
                     bubbleViewTextMessageId == reattachTarget.id
                 ) {
                     try {
@@ -7739,7 +7748,10 @@ class MascotService : Service() {
         // v3.8.1: 配置保留が解けて吹き出し窓が付け直されたら、止めて
         // いた自動進行を残り時間から再開する（仕様書 §58、P1-1）。
         // 作動中のタイマーは触らない（残り時間の正本はタイマー側）。
-        if (bubbleAttached && bubbleTimer == null) {
+        // subtask 1974: IME保留中は再開しない（閉じるまで表示しない
+        // ため。armBubbleTimer 側のガードと二重になっているが、ここは
+        // 呼び出し側の意図を明示するためのもの）。
+        if (bubbleAttached && bubbleTimer == null && !bubbleHeldForIme) {
             armBubbleTimer()
         }
         // v3.6.1: 小窓の付け外し（吹き出し・ステータス表示の有無）は
@@ -10202,6 +10214,11 @@ class MascotService : Service() {
         // v3.6.1: ドラッグ終了（離しモーション中は RELEASE のため不透明の
         // まま。スライドが始まった場合もスライド中は不透明を保つ）
         updateTopFade()
+        // subtask 1974: ドラッグ中に IME が開いてタッチ透過の切り替えが
+        // 先送りされていた場合、ここで張り直す（updateImeFade は定常分岐で
+        // 保留中の切り替えを拾う。スライドへ進んだ場合は到着側の
+        // layoutAuxiliaryWindows が同じ張り直しを行う）。
+        updateImeFade()
     }
 
     private fun slideAxisFor(dx: Float, dy: Float): SlideAxis {
@@ -11138,11 +11155,13 @@ class MascotService : Service() {
     //   （bubbleFadingOut / browserTextFadingOut）は除去へ向かっている
     //   ため書き込まず、IME フェードで蘇らせない。
     //
-    // 【タッチ】消えている間のタッチは無効化する（見えないマスコットを
-    // 誤って掴んで隅を動かさないため）。フェードイン開始時に有効化へ
-    // 戻す。ドラッグ／スライド中にフェードアウトが完了した場合は、
-    // 進行中のジェスチャーを切らないよう無効化を先送りし、後の張り直し
-    // で無効化する。
+    // 【タッチ】消えている間のタッチは窓ごと透過させる（見えないマスコットを
+    // 誤って掴んで隅を動かさないため）。判定ビューの isEnabled だけでは
+    // 窓自体がタッチを吸うため不十分で、窓パラメータの FLAG_NOT_TOUCHABLE
+    // を切り替える（subtask 1974 ③の原因と対策。対象は本体窓・吹き出し窓・
+    // ブラウザ文小窓の3窓）。フェードイン開始時に有効化へ戻す。ドラッグ／
+    // スライド／ピンチ・リサイズ中にフェードアウトが完了した場合は、進行中の
+    // ジェスチャーを切らないよう切り替えを先送りし、後の張り直しで無効化する。
 
     /** IME フェードの目標アルファ（0f = IME表示中で消す、1f = 通常）。 */
     private fun imeFadeTargetAlpha(): Float = if (imeTopPx != null) 0f else 1f
@@ -11155,13 +11174,69 @@ class MascotService : Service() {
         if (!browserTextFadingOut) browserTextView?.alpha = alpha
     }
 
-    /** IME フェードに伴うタッチの有効／無効。無効化はドラッグ／
-     *  スライド中でない時にだけ行い、進行中のジェスチャーを切らない。
-     *  先送りした分は後の張り直し（updateImeFade の定常分岐）で拾う。 */
+    /** IME フェードに伴うタッチの有効／無効。
+     * subtask 1974: 判定ビュー（touchView）の isEnabled だけでは足りない。
+     * 本体窓のコンテナが OnTouchListener で窓内のタッチをすべて吸収する
+     * 設計（showOverlay の setOnTouchListener { _, _ -> true }、仕様書
+     * §25）のため、ビューを無効化しても窓自体がタッチを食い続け、透明な
+     * ままキーボード上のキーが入力できなくなる（③の原因）。そのため窓
+     * パラメータの FLAG_NOT_TOUCHABLE を切り替え、窓ごとタッチを透過
+     * させる。吹き出し窓・ブラウザ文小窓も同じく透過させる（従来は
+     * ここが触っておらず、透明なままキーボード上のキーを食っていた）。
+     * 無効化は指が画面に触れている間（ドラッグ中）・スライド中・ピンチ／
+     * リサイズ中だけ先送りし、進行中のジェスチャーを切らない。先送りした
+     * 分は後の張り直し（updateImeFade の定常分岐と onDragFinished）で拾う。
+     * なお、離しモーション再生中（RELEASE）は指が既に離れているため、
+     * 窓フラグの切り替えは先送りしない（touchView の isEnabled だけは
+     * 従来どおり DRAGGING 以外でも無効化を先送りする）。 */
     private fun setImeFadeTouchEnabled(enabled: Boolean) {
-        val touch = touchView ?: return
-        if (!enabled && (dragPhase != DragPhase.NONE || cornerSlideAnimator != null)) return
-        touch.isEnabled = enabled
+        val blocked = !enabled
+        // 判定ビュー：従来どおり。無効化はドラッグ／スライド中でない時にだけ行う。
+        val touch = touchView
+        if (touch != null) {
+            if (enabled || (dragPhase == DragPhase.NONE && cornerSlideAnimator == null)) {
+                touch.isEnabled = enabled
+            }
+        }
+        // 本体窓：窓ごとタッチ透過にする。指が触れている間・スライド中・
+        // ピンチ／リサイズ中は切り替えを先送りする。
+        if (enabled || (dragPhase != DragPhase.DRAGGING && cornerSlideAnimator == null &&
+                !pinchOrResizeActive)
+        ) {
+            setWindowTouchBlocked(overlayParams, rootView, blocked)
+        }
+        // 小窓：吹き出し窓・ブラウザ文小窓も同じく透過させる。小窓に
+        // ジェスチャーは無いので即時切り替える。
+        setWindowTouchBlocked(bubbleParams, bubbleView?.takeIf { bubbleAttached }, blocked)
+        setWindowTouchBlocked(
+            browserTextParams, browserTextView?.takeIf { browserTextAttached }, blocked
+        )
+    }
+
+    /** 1つの窓のタッチ透過（FLAG_NOT_TOUCHABLE）を切り替える。窓が
+     *  付いていない（view が null の）場合は何もしない。フラグが既に
+     *  目的の状態なら updateViewLayout を呼ばない（冪等）。パラメータは
+     *  付け直し時にも使い回すため、フラグの変更はパラメータへ書き込んで
+     *  から反映する。applyWindowGeometry 等は同じパラメータオブジェクトを
+     *  使い回すため、ここで付けたフラグは幾何更新で消えない。 */
+    private fun setWindowTouchBlocked(
+        params: WindowManager.LayoutParams?,
+        view: View?,
+        blocked: Boolean
+    ) {
+        if (params == null || view == null) return
+        val had = (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
+        if (had == blocked) return
+        if (blocked) {
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        try {
+            windowManager?.updateViewLayout(view, params)
+        } catch (e: Exception) {
+            Log.w("MascotService", "updateViewLayout failed in setWindowTouchBlocked", e)
+        }
     }
 
     /**
@@ -11180,8 +11255,15 @@ class MascotService : Service() {
             if (target == 0f) {
                 applyImeFadeAlpha(0f)
                 setImeFadeTouchEnabled(false)
+                // subtask 1974: 表示中の吹き出しがあればタイマーを止めて
+                // 保留する（表示パス側からの再開を防ぐ安全網。主経路は
+                // 目標変化時の holdBubbleForIme）。
+                holdBubbleForIme()
             } else {
                 setImeFadeTouchEnabled(true)
+                // subtask 1974: フェードが戻り切っている状態で保留が
+                // 残っていれば、ここで再表示する。
+                releaseBubbleHoldForIme()
             }
             return
         }
@@ -11194,12 +11276,22 @@ class MascotService : Service() {
         imeFadeAnimator?.cancel()
         imeFadeAnimator = null
         imeFadeTarget = target
+        if (target == 0f) {
+            // subtask 1974: キーボードが開いたら吹き出しを保留する
+            // （表示中のものはタイマーを止めて閉じるまで待つ）。
+            holdBubbleForIme()
+        }
         val stack = mascotStack ?: return
         val from = stack.alpha
         if (target == 1f) setImeFadeTouchEnabled(true)
         if (from == target) {
             applyImeFadeAlpha(target)
-            if (target == 1f) updateTopFade()
+            if (target == 1f) {
+                updateTopFade()
+                // subtask 1974: 既に不透明なら、保留中の吹き出しを
+                // ここで再表示する（アニメーターを待たない）。
+                releaseBubbleHoldForIme()
+            }
             return
         }
         val animator = ValueAnimator.ofFloat(from, target)
@@ -11219,6 +11311,9 @@ class MascotService : Service() {
                 } else {
                     // 復帰時は上部フェードの状態を張り直す。
                     updateTopFade()
+                    // subtask 1974: フェードインが終わったら、保留中の
+                    // 吹き出しを再表示する。
+                    releaseBubbleHoldForIme()
                 }
             }
 
@@ -11228,6 +11323,32 @@ class MascotService : Service() {
         })
         imeFadeAnimator = animator
         animator.start()
+    }
+
+    /**
+     * subtask 1974: キーボードが開いたときに吹き出しを保留する。
+     * 表示中の吹き出しがあれば、自動進行タイマーを残り時間付きで止め、
+     * 閉じるまで再表示を待つ。表示中の出現・遷移アニメーションは止め、
+     * IMEフェードのアニメーターへ alpha の主導権を渡す（両方が同じ
+     * プロパティを書くとちらつくため）。セッションが無ければ何もしない。
+     */
+    private fun holdBubbleForIme() {
+        if (currentBubbleMessage() == null) return
+        bubbleHeldForIme = true
+        disarmBubbleTimer(capture = true)
+        bubbleView?.animate()?.cancel()
+    }
+
+    /**
+     * subtask 1974: キーボードが閉じたときに保留した吹き出しを再表示する。
+     * 保留が無ければ何もしない。表示は syncBubbleView に任せるため、
+     * 残り時間からのタイマー再開・出現アニメーション・配置はそちらが
+     * 行う（IMEが再び開いていれば syncBubbleView 側のゲートで再保留になる）。
+     */
+    private fun releaseBubbleHoldForIme() {
+        if (!bubbleHeldForIme) return
+        bubbleHeldForIme = false
+        if (currentBubbleMessage() != null) syncBubbleView()
     }
 
     /**
@@ -12225,6 +12346,9 @@ class MascotService : Service() {
     /** v3.8: 吹き出しセッションの状態を畳む（キュー・展開・タイマー）。 */
     private fun clearBubbleSession() {
         disarmBubbleTimer()
+        // subtask 1974: セッションが無くなれば IME保留も解く（閉じた後の
+        // 再表示は、生きているセッションがある時だけ行う）。
+        bubbleHeldForIme = false
         bubbleMessages.clear()
         bubbleIndex = -1
         bubbleExpanded = false
@@ -12414,6 +12538,12 @@ class MascotService : Service() {
     }
 
     private fun armBubbleTimer() {
+        // subtask 1974: IME保留中はタイマーを張らない（閉じるまで表示
+        // しないため、表示時間の計時は再表示のときに残り時間から始める。
+        // ここで止めないと、保留中にタイマーが満了して吹き出しが
+        // 消えてしまう。解除は releaseBubbleHoldForIme 経由の
+        // syncBubbleView が行う）。
+        if (bubbleHeldForIme) return
         bubbleTimer?.let { handler.removeCallbacks(it) }
         bubbleTimer = null
         bubbleTimerDeadlineMs = 0
@@ -12711,6 +12841,22 @@ class MascotService : Service() {
                 return@post
             }
             val wm = windowManager ?: return@post
+            // subtask 1974: キーボード表示中は吹き出しを出さない。
+            // 新規到着はキューに残したまま保留し、閉じたら再表示する。
+            // ここで止めないと、表示パス側が frame.alpha=1f へ戻すため
+            // IMEフェードが新規到着で無効化される（②の原因。出現・
+            // クロスフェードの後半・即時表示の3分岐すべてが該当する）。
+            // bubbleAppearPending は消費しないため、解除時の再表示では
+            // 出現アニメーションがそのまま再生される。
+            // なお、ここで止まる場合も通常パス先頭の世代進行だけは行う。
+            // 行わないと、進行中の消滅フェード（hideSpeechBubble）の
+            // 終了コールバックが、保留中の新しいメッセージを消してしまう。
+            if (imeTopPx != null) {
+                speechGeneration++
+                bubbleFadingOut = false
+                bubbleHeldForIme = true
+                return@post
+            }
             ensureBubbleView()
             val frame = bubbleView ?: return@post
             // フェードアウト中の除去予約（hideSpeechBubble）を無効化する

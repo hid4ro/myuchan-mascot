@@ -93,6 +93,16 @@ v3.9.46（subtask 2035、下隅のアシスタント起動ジェスチャーへ�
   隅ゾーンを当たり範囲で絞っていないこと、条件（下帯との重なり＋
   端寄り）の存在を追加した
 
+v3.9.47（subtask 1974 の v3.9.46 への統合）で追加した点:
+- 版ピンを 104 / 3.9.47 へ更新した（1974 本体は v3.9.42 土台で版上げなし
+  だったものを、v3.9.46 の次版として統合した）
+- IME表示中は吹き出しを出さず（syncBubbleView のゲート）、表示中のものは
+  タイマーを残り時間付きで止めて閉じるまで保留し、閉じたら再表示する。
+  保留中はタイマーを張らず、レイアウト側の付け直し・再開も止める
+- フェードで消えている間のタッチは、touchView.isEnabled だけではなく
+  本体窓・吹き出し窓・ブラウザ文小窓の FLAG_NOT_TOUCHABLE で窓ごと透過
+  させる。ドラッグ終了時に IME フェードを張り直して先送り分を拾う
+
 使い方: python3 subtask_1874_verify.py
 終了コード 0 = 全件合格。
 """
@@ -457,8 +467,8 @@ def main():
 
     # --- 版 ---
     check(
-        "version.properties が 103 / 3.9.46",
-        "versionCode=103" in version and "versionName=3.9.46" in version,
+        "version.properties が 104 / 3.9.47",
+        "versionCode=104" in version and "versionName=3.9.47" in version,
     )
 
     # --- subtask 2035 (v3.9.46): 下隅のアシスタント起動ジェスチャーへの隅ガード ---
@@ -1114,6 +1124,111 @@ def main():
     check(
         "中継反映の再現: 取得失敗（None）は直前の集合を維持する",
         apply_glow_relay_state(relay_old, None) == relay_old,
+    )
+
+    # --- subtask 1974: キーボード表示中の吹き出し保留＋窓ごとのタッチ透過 ---
+    # ① IME表示中は吹き出しを出さず、閉じたら再表示する。② 新規到着経路が
+    # IME状態を見ずに frame.alpha=1f へ戻す問題を、表示の choke point
+    # （syncBubbleView）のゲートで塞ぐ。③ フェードで消えている間も透明な
+    # 窓がキーボード上のキーを食う問題を、touchView.isEnabled だけの無効化
+    # から窓パラメータの FLAG_NOT_TOUCHABLE 切り替えへ変えて直す。
+    # 版ピンは統合時に 104 / 3.9.47 へ更新済み。
+    sync_bubble = function(code, "syncBubbleView")
+    check(
+        "吹き出し保留: 保留フラグ bubbleHeldForIme がある",
+        "private var bubbleHeldForIme = false" in code,
+    )
+    check(
+        "吹き出し保留: syncBubbleView が IME表示中は表示せず保留する"
+        "（ensureBubbleView より前で止める）",
+        ordered(
+            sync_bubble,
+            "if (imeTopPx != null) {",
+            "bubbleHeldForIme = true",
+            "return@post",
+            "ensureBubbleView()",
+        ),
+    )
+    check(
+        "吹き出し保留: ゲートでも消滅フェードの除去予約を無効化する"
+        "（世代を進めないと古い hide が保留中の新メッセージを消す）",
+        ordered(
+            sync_bubble,
+            "if (imeTopPx != null) {",
+            "speechGeneration++",
+            "bubbleFadingOut = false",
+            "bubbleHeldForIme = true",
+        ),
+    )
+    hold_fn = function(code, "holdBubbleForIme")
+    check(
+        "吹き出し保留: holdBubbleForIme がタイマーを残り時間付きで止め、"
+        "出現・遷移アニメーションを止める",
+        bool(hold_fn)
+        and "bubbleHeldForIme = true" in hold_fn
+        and "disarmBubbleTimer(capture = true)" in hold_fn
+        and "bubbleView?.animate()?.cancel()" in hold_fn,
+    )
+    release_fn = function(code, "releaseBubbleHoldForIme")
+    check(
+        "吹き出し保留: releaseBubbleHoldForIme が保留を解いて再表示する",
+        bool(release_fn)
+        and "bubbleHeldForIme = false" in release_fn
+        and "syncBubbleView()" in release_fn,
+    )
+    check(
+        "吹き出し保留: IMEが開いたら保留し、閉じたら再表示する"
+        "（updateImeFade の目標変化・即時復帰・終了・定常の各分岐）",
+        ime_fade.count("holdBubbleForIme()") >= 2
+        and ime_fade.count("releaseBubbleHoldForIme()") >= 3,
+        f"hold {ime_fade.count('holdBubbleForIme()')} 回・"
+        f"release {ime_fade.count('releaseBubbleHoldForIme()')} 回",
+    )
+    check(
+        "吹き出し保留: armBubbleTimer は保留中はタイマーを張らない",
+        "if (bubbleHeldForIme) return" in function(code, "armBubbleTimer"),
+    )
+    check(
+        "吹き出し保留: レイアウト側の付け直し・タイマー再開も保留中は止める",
+        "!bubbleHeldForIme" in layout
+        and "bubbleAttached && bubbleTimer == null && !bubbleHeldForIme" in layout,
+    )
+    check(
+        "吹き出し保留: セッションを畳むときは保留も解く",
+        "bubbleHeldForIme = false" in function(code, "clearBubbleSession"),
+    )
+    touch_fn = function(code, "setImeFadeTouchEnabled")
+    block_fn = function(code, "setWindowTouchBlocked")
+    check(
+        "タッチ透過: IMEで消えている間は3つの窓を FLAG_NOT_TOUCHABLE で透過させる",
+        "setWindowTouchBlocked(overlayParams, rootView, blocked)" in touch_fn
+        and "setWindowTouchBlocked(bubbleParams" in touch_fn
+        and "setWindowTouchBlocked(" in touch_fn
+        and "browserTextParams" in touch_fn,
+    )
+    check(
+        "タッチ透過: フラグ切替は冪等で、変わるときだけ updateViewLayout する",
+        bool(block_fn)
+        and "FLAG_NOT_TOUCHABLE" in block_fn
+        and "if (had == blocked) return" in block_fn
+        and "updateViewLayout(view, params)" in block_fn,
+    )
+    check(
+        "タッチ透過: 判定ビューの isEnabled 連動は残っている"
+        "（窓フラグへの置き換えではなく併用）",
+        "touch.isEnabled = enabled" in touch_fn,
+    )
+    check(
+        "タッチ透過: 本体窓の切替はドラッグ／スライド／ピンチ・リサイズ中だけ先送りする"
+        "（離しモーション再生中は先送りしない）",
+        "dragPhase != DragPhase.DRAGGING" in touch_fn
+        and "cornerSlideAnimator == null" in touch_fn
+        and "!pinchOrResizeActive" in touch_fn,
+    )
+    check(
+        "タッチ透過: ドラッグ終了時に IME フェードを張り直す"
+        "（先送りした切替を拾う）",
+        "updateImeFade()" in function(code, "onDragFinished"),
     )
 
     # --- 回帰: subtask_1768_verify.py（44件） ---
