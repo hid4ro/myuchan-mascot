@@ -6331,6 +6331,26 @@ class MascotService : Service() {
      *   からも予約して追従させる。判定ビューが無い間は窓全体を対象にする。
      * - 指摘4: API 30+ のジェスチャー帯の取得は systemGestureBands の
      *   キャッシュ経由にし、ドラッグ中の毎フレームの同期 IPC を避ける。
+     *
+     * subtask 2035: 下隅のアシスタント起動ジェスチャーへの隅ガード。
+     * 左右下隅からの斜めスワイプでデジタルアシスタントが起動する
+     * 問題への対処として、本体窓が画面下端の下帯と重なり、かつ左右
+     * どちらかの端に寄っている時、その隅の下帯まわりを除外へ追加
+     * する。通常の帯は当たり範囲との交差で絞るが、隅ゾーンは絞ら
+     * ない（斜めスワイプの始点は画面の極端な隅で、キャラの当たり
+     * 範囲の外＝窓の透明余白に落ちることが多いため）。ゾーンの内側
+     * への広さは横帯の幅＋下帯の高さ×2（隅から約45度で入るスワイプ
+     * の始点領域の目安）までとし、全面一律ではなくマスコットが
+     * いる隅だけに効かせる。
+     * 限界: 公開 API の除外は「戻る」のオプトアウトが公式の契約で、
+     * ホーム／アシスタント等の下部ジェスチャーには mandatory な
+     * 領域があり、アプリ側から完全には上書きできない。除外は
+     * システムへの要請であり、隅スワイプに効くかは端末の SystemUI
+     * 実装依存（実機確認で判定する）。アプリにできる最大限として、
+     * 既存の戻るガードと同じ機構・同じ追従経路（この関数の一元
+     * 計算と requestGestureExclusionUpdate の予約）に乗せる。
+     * ガード自体にオンオフ設定は無く（戻るガードと同じく常時有効）、
+     * 隅ガードもそれに合わせる。
      */
     private fun updateSystemGestureExclusion(deliveredInsets: WindowInsets? = null) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
@@ -6376,6 +6396,33 @@ class MascotService : Service() {
                     Rect(0, (screen.y - bands[3] - winTop).coerceIn(0, winH), winW, winH),
                     hit
                 )
+                // subtask 2035: 隅ガード。下帯と重なり、窓の左右端が
+                // 画面の端の帯の中にある（＝マスコットが下隅にいる）
+                // 時だけ、その隅の下帯まわりを当たり範囲で絞らずに
+                // 除外へ追加する。
+                val bandTop = (screen.y - bands[3] - winTop).coerceIn(0, winH)
+                if (bandTop < winH) {
+                    if (winLeft <= bands[0]) {
+                        addAssistantCornerGuard(
+                            rects,
+                            Rect(
+                                0, bandTop,
+                                (bands[0] - winLeft + 2 * bands[3]).coerceIn(0, winW),
+                                winH
+                            )
+                        )
+                    }
+                    if (winLeft + winW >= screen.x - bands[2]) {
+                        addAssistantCornerGuard(
+                            rects,
+                            Rect(
+                                (screen.x - bands[2] - 2 * bands[3] - winLeft)
+                                    .coerceIn(0, winW),
+                                bandTop, winW, winH
+                            )
+                        )
+                    }
+                }
             }
         } else {
             @Suppress("DEPRECATION")
@@ -6409,6 +6456,31 @@ class MascotService : Service() {
                     Rect(0, (winH - gestureInsets.bottom).coerceAtLeast(0), winW, winH),
                     hit
                 )
+                // subtask 2035: 隅ガード（API 29）。インセットは窓との
+                // 重なりを反映した窓座標で届くため、横帯が正であること
+                // 自体が「窓がその端の隅に届いている」条件になる。
+                val bandTop = (winH - gestureInsets.bottom).coerceAtLeast(0)
+                if (gestureInsets.left > 0) {
+                    addAssistantCornerGuard(
+                        rects,
+                        Rect(
+                            0, bandTop,
+                            (gestureInsets.left + 2 * gestureInsets.bottom)
+                                .coerceAtMost(winW),
+                            winH
+                        )
+                    )
+                }
+                if (gestureInsets.right > 0) {
+                    addAssistantCornerGuard(
+                        rects,
+                        Rect(
+                            (winW - gestureInsets.right - 2 * gestureInsets.bottom)
+                                .coerceAtLeast(0),
+                            bandTop, winW, winH
+                        )
+                    )
+                }
             }
         }
         if (rects == lastGestureExclusionRects) return
@@ -6435,6 +6507,20 @@ class MascotService : Service() {
         val bottom = band.bottom.coerceAtMost(hit.bottom)
         if (right > left && bottom > top) {
             rects.add(Rect(left, top, right, bottom))
+        }
+    }
+
+    /**
+     * subtask 2035: 隅ガードの矩形（窓座標）を、空でなければ除外矩形へ
+     * 追加する。通常の帯（addExclusionBand）と違い、当たり範囲では
+     * 絞らない。斜めスワイプの始点はキャラの当たり範囲の外（窓の
+     * 透明余白）に落ちることが多く、絞ると隅そのものが抜けるため。
+     * 呼び出し側で「下帯と重なり、その端の隅に窓が届いている」条件を
+     * 満たした時だけ呼ぶこと（全面一律に広げない）。
+     */
+    private fun addAssistantCornerGuard(rects: ArrayList<Rect>, zone: Rect) {
+        if (zone.right > zone.left && zone.bottom > zone.top) {
+            rects.add(Rect(zone))
         }
     }
 

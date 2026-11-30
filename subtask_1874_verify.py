@@ -79,6 +79,20 @@ v3.9.43（subtask 1961、グロー信号の中継読み取り）で追加した�
   失敗時は直前状態を維持すること、応答 JSON の kind 分けと置き換え
   の再現（Python ミラー）を追加した
 
+v3.9.46（subtask 2035、下隅のアシスタント起動ジェスチャーへの隅ガード）で追加した点:
+- 版ピンを 103 / 3.9.46 へ更新した
+- 既存の戻るガード（updateSystemGestureExclusion の一元計算）に相乗りし、
+  本体窓が下帯と重なり左右どちらかの端に寄っている時、その隅の下帯
+  まわり（横帯幅＋下帯高さ×2 まで）を当たり範囲で絞らずに除外へ追加
+  する。API 30+（帯は画面座標）と API 29（帯は窓座標）の両経路に
+  入れ、追従は既存の requestGestureExclusionUpdate の予約に任せる。
+  公開 API の除外は「戻る」が公式契約で、ホーム／アシスタント等の
+  下部ジェスチャーは mandatory 領域を上書きできないため、これは
+  システムへの要請であり実機確認で効きを判定する前提の実装である。
+- 検査: addAssistantCornerGuard の存在と両経路からの呼び出し、
+  隅ゾーンを当たり範囲で絞っていないこと、条件（下帯との重なり＋
+  端寄り）の存在を追加した
+
 使い方: python3 subtask_1874_verify.py
 終了コード 0 = 全件合格。
 """
@@ -443,8 +457,38 @@ def main():
 
     # --- 版 ---
     check(
-        "version.properties が 102 / 3.9.45",
-        "versionCode=102" in version and "versionName=3.9.45" in version,
+        "version.properties が 103 / 3.9.46",
+        "versionCode=103" in version and "versionName=3.9.46" in version,
+    )
+
+    # --- subtask 2035 (v3.9.46): 下隅のアシスタント起動ジェスチャーへの隅ガード ---
+    exclusion = function(code, "updateSystemGestureExclusion")
+    corner_guard = function(code, "addAssistantCornerGuard")
+    check("updateSystemGestureExclusion が存在する", bool(exclusion))
+    check("addAssistantCornerGuard が存在する", bool(corner_guard))
+    check(
+        "隅ガードは空でない矩形だけを追加する",
+        "zone.right > zone.left && zone.bottom > zone.top" in corner_guard,
+    )
+    check(
+        "隅ガードは当たり範囲（hit）で絞らない",
+        "hit" not in corner_guard,
+    )
+    check(
+        "隅ガードは API 30+ 経路と API 29 経路の両方から呼ばれる",
+        exclusion.count("addAssistantCornerGuard(") >= 4,
+        f"count={exclusion.count('addAssistantCornerGuard(')}",
+    )
+    check(
+        "隅ガードのゾーンは横帯幅＋下帯高さ×2 で広さを決める",
+        "2 * bands[3]" in exclusion and "2 * gestureInsets.bottom" in exclusion,
+    )
+    check(
+        "隅ガードは窓が左右の端に寄っている時だけ効く",
+        "winLeft <= bands[0]" in exclusion
+        and "winLeft + winW >= screen.x - bands[2]" in exclusion
+        and "gestureInsets.left > 0" in exclusion
+        and "gestureInsets.right > 0" in exclusion,
     )
 
     # --- 世代ガード ---
