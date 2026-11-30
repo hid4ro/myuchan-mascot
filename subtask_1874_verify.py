@@ -69,10 +69,21 @@ v3.9.42（subtask 1962、キーボード表示でフェードアウト）で追�
   上部フェードとは同時に走らないこと（updateTopFade のガードと
   フェードイン完了時の張り直し）、フェードの時間が 300ms であること
 
+v3.9.43（subtask 1961、グロー信号の中継読み取り）で追加した点:
+- 版ピンを 100 / 3.9.43 へ更新した
+- アプリが 10秒ポーリング＋起動時照合で GET /state を読み、
+  kind "approval"（赤）・"waiting"（黄）をローカル状態へ OR で
+  反映する。再起動後も中継の状態を正として復元される。
+- 検査: INTERNET 権限、URL・読み取りヘッダ・明示 UA・10秒間隔・
+  軽いリトライ、書き込みキーの不在、onCreate 開始／onDestroy 停止、
+  失敗時は直前状態を維持すること、応答 JSON の kind 分けと置き換え
+  の再現（Python ミラー）を追加した
+
 使い方: python3 subtask_1874_verify.py
 終了コード 0 = 全件合格。
 """
 
+import json
 import math
 import re
 import subprocess
@@ -82,6 +93,7 @@ from pathlib import Path
 ROOT = Path(__file__).parent
 SERVICE = ROOT / "app/app/src/main/java/jp/hiromu/myuchan/mascot/MascotService.kt"
 DRAWABLE = ROOT / "app/app/src/main/java/jp/hiromu/myuchan/mascot/BubbleOutlineDrawable.kt"
+GLOW = ROOT / "app/app/src/main/java/jp/hiromu/myuchan/mascot/MascotGlowLayout.kt"
 VERSION = ROOT / "version.properties"
 
 results = []
@@ -390,6 +402,36 @@ def tail_tip_old(gap_dp, anchor_x, bubble_center_x, screen_center_x,
     return (root_x, tip_x, length * math.cos(phi))
 
 
+# ---------- subtask 1961 (v3.9.43): 中継応答の kind 分けと置き換え ----------
+# Kotlin の parseGlowRelaySignals / applyGlowRelayState と同じ規則の
+# Python 再現（実機・実行時検証ではなく、応答の扱いの再現確認）。
+# - kind "approval"→承認集合、"waiting"→対応待ち集合、未知の kind・
+#   id の無い行は無視する
+# - 反映は置き換え（応答に無い旧 ID は消える）
+# - 取得失敗（None）は直前の集合を維持する（apply しない）
+
+
+def parse_glow_relay_signals(body):
+    data = json.loads(body)
+    approval, waiting = set(), set()
+    for signal in data.get("signals") or []:
+        sid = str(signal.get("id") or "").strip()
+        if not sid:
+            continue
+        kind = signal.get("kind")
+        if kind == "approval":
+            approval.add(sid)
+        elif kind == "waiting":
+            waiting.add(sid)
+    return approval, waiting
+
+
+def apply_glow_relay_state(old, fetched):
+    if fetched is None:
+        return old
+    return fetched
+
+
 def main():
     service_src = SERVICE.read_text(encoding="utf-8")
     drawable_src = DRAWABLE.read_text(encoding="utf-8")
@@ -401,8 +443,8 @@ def main():
 
     # --- 版 ---
     check(
-        "version.properties が 99 / 3.9.42",
-        "versionCode=99" in version and "versionName=3.9.42" in version,
+        "version.properties が 101 / 3.9.44",
+        "versionCode=101" in version and "versionName=3.9.44" in version,
     )
 
     # --- 世代ガード ---
@@ -921,6 +963,115 @@ def main():
         and "pendingArrivalRelease" in code,
     )
 
+    # --- subtask 1961 (v3.9.43): グロー信号の中継読み取り ---
+    manifest_src = (ROOT / "app/app/src/main/AndroidManifest.xml").read_text(
+        encoding="utf-8"
+    )
+    check(
+        "中継読み取り: INTERNET 権限がある",
+        "android.permission.INTERNET" in manifest_src,
+    )
+    check(
+        "中継読み取り: URL は glow-relay の /state",
+        '"https://glow-relay.hid4ro.workers.dev/state"' in code,
+    )
+    check(
+        "中継読み取り: ポーリング間隔は 10秒",
+        "GLOW_RELAY_POLL_INTERVAL_MS = 10_000L" in code,
+    )
+    check(
+        "中継読み取り: 読み取りヘッダ X-Relay-Read-Key を付ける",
+        '"X-Relay-Read-Key"' in code,
+    )
+    check(
+        "中継読み取り: 明示の User-Agent を付ける（既定 UA だと弾かれる対策）",
+        '"User-Agent"' in code
+        and "GLOW_RELAY_USER_AGENT" in code,
+    )
+    check(
+        "中継読み取り: 軽いリトライ（最大2回・500ms間隔）とタイムアウトがある",
+        "GLOW_RELAY_MAX_ATTEMPTS = 2" in code
+        and "GLOW_RELAY_RETRY_DELAY_MS = 500L" in code
+        and "GLOW_RELAY_CONNECT_TIMEOUT_MS = 5_000" in code
+        and "GLOW_RELAY_READ_TIMEOUT_MS = 5_000" in code,
+    )
+    check(
+        "中継読み取り: 書き込みキーをアプリに入れていない",
+        "GLOW_RELAY_WRITE_KEY" not in code_ns
+        and '"X-Relay-Key"' not in code_ns,
+        "書き込み用ヘッダ・キー名がコードに無いこと",
+    )
+    relay_key = re.search(
+        r'GLOW_RELAY_READ_KEY = "([0-9a-f]+)"', code
+    )
+    check(
+        "中継読み取り: 読み取りキーは 64桁の16進（値そのものは表示しない）",
+        relay_key is not None and len(relay_key.group(1)) == 64,
+    )
+    check(
+        "中継読み取り: kind 語彙は approval（赤）・waiting（黄）",
+        'GLOW_RELAY_KIND_APPROVAL = "approval"' in code
+        and 'GLOW_RELAY_KIND_WAITING = "waiting"' in code,
+    )
+    check(
+        "中継読み取り: onCreate でポーリングを開始する",
+        "handler.post(glowRelayPollRunnable)" in function(code, "onCreate"),
+    )
+    check(
+        "中継読み取り: onDestroy でポーリングを止める",
+        "handler.removeCallbacks(glowRelayPollRunnable)"
+        in function(code, "onDestroy"),
+    )
+    check(
+        "中継読み取り: 取得は別スレッドで、結果だけ handler へ戻す",
+        "Thread {" in function(code, "fetchGlowRelayState")
+        and "handler.post {" in function(code, "fetchGlowRelayState"),
+    )
+    check(
+        "中継読み取り: 取得失敗時は apply せず直前状態を維持する",
+        "if (fetched != null) applyGlowRelayState(fetched)"
+        in function(code, "fetchGlowRelayState"),
+    )
+    check(
+        "中継読み取り: 承認（赤）の判定に中継の承認集合が入る",
+        "relayApprovalIds.isNotEmpty()" in function(code, "hasUrgentAttention"),
+    )
+    check(
+        "中継読み取り: 対応待ち（黄）の判定に中継の対応待ち集合が入る",
+        "relayWaitingIds.isNotEmpty()" in function(code, "lowerGlowSet"),
+    )
+    check(
+        "中継読み取り: 反映は置き換えで、変わった時だけ refreshEffect する",
+        "relayApprovalIds.clear()" in function(code, "applyGlowRelayState")
+        and "relayWaitingIds.clear()" in function(code, "applyGlowRelayState")
+        and "refreshEffect()" in function(code, "applyGlowRelayState"),
+    )
+    relay_sample = (
+        '{"signals": ['
+        '{"id": "approval:1", "kind": "approval", "updated_at": "t", "seq": 1}, '
+        '{"id": "waiting:2", "kind": "waiting", "updated_at": "t", "seq": 2}, '
+        '{"id": "future:3", "kind": "working", "updated_at": "t", "seq": 3}, '
+        '{"id": "", "kind": "approval", "updated_at": "t", "seq": 4}'
+        '], "server_time": "t"}'
+    )
+    relay_parsed = parse_glow_relay_signals(relay_sample)
+    check(
+        "中継応答の再現: approval・waiting に分け、未知 kind・id 無し行は無視",
+        relay_parsed == ({"approval:1"}, {"waiting:2"}),
+        f"parsed={relay_parsed}",
+    )
+    relay_old = ({"approval:0", "approval:1"}, {"waiting:9"})
+    relay_new = apply_glow_relay_state(relay_old, relay_parsed)
+    check(
+        "中継反映の再現: 置き換えで旧 ID（approval:0・waiting:9）は消える",
+        relay_new == ({"approval:1"}, {"waiting:2"}),
+        f"applied={relay_new}",
+    )
+    check(
+        "中継反映の再現: 取得失敗（None）は直前の集合を維持する",
+        apply_glow_relay_state(relay_old, None) == relay_old,
+    )
+
     # --- 回帰: subtask_1768_verify.py（44件） ---
     proc = subprocess.run(
         [sys.executable, str(ROOT / "subtask_1768_verify.py")],
@@ -939,8 +1090,42 @@ def main():
         f"NG={len(ng_lines)}件（うち既知の前提違い {len(known_lines)}件）",
     )
     check(
-        "回帰(1768): バージョンピンは版上げで当然に変わる（99/3.9.42 は上の検査で確認）",
+        "回帰(1768): バージョンピンは版上げで当然に変わる（101/3.9.44 は上の検査で確認）",
         len(version_pin) == 1,
+    )
+
+    # --- v3.9.44 (subtask 2023): リリース切替の遅延例外 ---
+    crossfade = function(code, "crossfadeToDrawable")
+    check(
+        "sub2023: リリース切替の即時適用の例外条件（RELEASE・プール・API34以上）がある",
+        "val dragReleaseImmediate =" in crossfade
+        and "dragPhase == DragPhase.RELEASE" in crossfade
+        and "resId in DRAG_RELEASE_POOL" in crossfade
+        and "UPSIDE_DOWN_CAKE" in crossfade,
+    )
+    check(
+        "sub2023: 例外判定の後にだけ遅延キューへ積む（即時適用は積まない）",
+        "if (!dragReleaseImmediate) {" in crossfade
+        and "deferredCrossfade = null" in crossfade,
+    )
+
+    # --- v3.9.44 (subtask 2024): グローのビクッ対策（案1B＋案3） ---
+    glow_code = strip_comments(GLOW.read_text(encoding="utf-8"))
+    check(
+        "sub2024 案1B: feather（窓端フェード）をハローへ適用していない",
+        "createBlendModeEffect(dense, feather" not in glow_code
+        and "createBlendModeEffect(dense, source" in glow_code,
+    )
+    update_glow = function(glow_code, "updateGlow")
+    check(
+        "sub2024 案3: updateGlow は HW 経路でも invalidate する（2回現れる）",
+        update_glow.count("invalidate()") == 2,
+    )
+    layer_matrix = function(code, "applyLayerMatrix")
+    check(
+        "sub2024 案3: 非リリース素材の平行移動を整数丸めに揃える",
+        "kotlin.math.round(ox)" in layer_matrix
+        and "kotlin.math.round(oy)" in layer_matrix,
     )
 
     failed = [r for r in results if not r[1]]

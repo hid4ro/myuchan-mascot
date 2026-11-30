@@ -48,6 +48,10 @@ internal class MascotGlowLayout(context: Context) : FrameLayout(context) {
     private fun updateGlow() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && isHardwareAccelerated) {
             renderer?.applyTo(this, tint, radius, strength)
+            // v3.9.44 (subtask 2024、案3): サイズ変更のフレーム境界で
+            // RenderEffect の張り直しと窓リサイズが競合しにくいよう、
+            // HW 経路でも明示的に再描画を促す（従来は非 HW 経路だけ）。
+            invalidate()
         } else {
             invalidate()
         }
@@ -138,8 +142,16 @@ internal class MascotGlowLayout(context: Context) : FrameLayout(context) {
             // 潰れずに残る。
             val dense1 = RenderEffect.createBlendModeEffect(halo, halo, BlendMode.SRC_OVER)
             val dense = RenderEffect.createBlendModeEffect(dense1, halo, BlendMode.SRC_OVER)
-            val masked = RenderEffect.createBlendModeEffect(dense, feather, BlendMode.DST_IN)
-            return RenderEffect.createBlendModeEffect(masked, source, BlendMode.SRC_OVER)
+            // v3.9.44 (subtask 2024、案1B): 窓端フェード（feather）の
+            // 適用を外した切り分け版。リリース終了時に glowView が
+            // 通常サイズへ急縮小すると、feather の 12dp 減衰帯が
+            // ハローへ一気に食い込み、グローの外輪だけが内側へ縮んで
+            // 「ビクッ」と見えるのが最有力原因（AI Studio 診断
+            // 2026-11-30）。feather なしで実機確認し、主犯かどうかを
+            // 断定する。feather の生成（applyTo 側）は残してあり、
+            // 戻す場合は次の1行を有効化して masked を使う形に戻す:
+            // val masked = RenderEffect.createBlendModeEffect(dense, feather, BlendMode.DST_IN)
+            return RenderEffect.createBlendModeEffect(dense, source, BlendMode.SRC_OVER)
         }
     }
 }

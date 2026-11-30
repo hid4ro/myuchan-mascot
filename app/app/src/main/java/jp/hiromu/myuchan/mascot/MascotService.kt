@@ -59,6 +59,9 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.roundToInt
+import java.net.HttpURLConnection
+import java.net.URL
+import org.json.JSONObject
 
 /**
  * みゅーちゃん常駐サービス（v2.5）。
@@ -1444,9 +1447,13 @@ class MascotService : Service() {
         }
     }
 
-    /** v3.9.22: 承認待ちとブラウザ対応必須の合算判定（表示系の共通判定）。 */
+    /** v3.9.22: 承認待ちとブラウザ対応必須の合算判定（表示系の共通判定）。
+     *  subtask 1961 (v3.9.43): 中継（リレー）由来の承認信号も同じ赤に
+     *  含める。再起動でローカルの ID 集合が消えても、中継の状態が
+     *  残る限り赤が復元される。 */
     private fun hasUrgentAttention(): Boolean =
-        approvalRequestIds.isNotEmpty() || browserActionRequests.isNotEmpty()
+        approvalRequestIds.isNotEmpty() || browserActionRequests.isNotEmpty() ||
+            relayApprovalIds.isNotEmpty()
 
     /** v3.9.34 (subtask 1394): 対応待ちの合算判定（表示系の共通判定）。
      *  lowerGlowSet の EFFECT_WAITING と同じ立ち条件：文面ベース
@@ -2155,6 +2162,26 @@ class MascotService : Service() {
         }
     }
 
+    // --- subtask 1961 (v3.9.43): グロー信号の中継（リレー）読み取り ---
+    /** 中継から読んだ信号の ID 集合（kind 別）。ローカルの通知
+     *  由来の集合（approvalRequestIds／browserActionRequests／
+     *  waitingTagIds）と OR でグローへ反映する。再起動後も中継の
+     *  状態が残るため、赤・黄が復元される。解除は書き込み側
+     *  （エージェント側の POST active=false）が行い、アプリ側は
+     *  中継の応答をそのまま正として置き換える。 */
+    private val relayApprovalIds = LinkedHashSet<String>()
+    private val relayWaitingIds = LinkedHashSet<String>()
+    /** 読み取りの実行中フラグ（ポーリングの重なり防止）。 */
+    private var relayFetchRunning = false
+    /** 10秒ポーリング＋起動時照合。取得自体は別スレッドで行い、
+     *  結果だけメインスレッドへ戻す（NetworkOnMainThread 回避）。 */
+    private val glowRelayPollRunnable = object : Runnable {
+        override fun run() {
+            fetchGlowRelayState()
+            handler.postDelayed(this, GLOW_RELAY_POLL_INTERVAL_MS)
+        }
+    }
+
     // --- v3.9.15: 未読メッセージの知らせ（subtask 843、2026-11-21 本人希望） ---
     /** 未読の吹き出しメッセージの件数。吹き出しセッションが終わっても
      *  残り、チャットを開く操作（タップで開く／対象アプリを直接開く）で
@@ -2383,6 +2410,10 @@ class MascotService : Service() {
         lastPollEventTs = System.currentTimeMillis()
         firstPoll = true
         handler.post(fgPollRunnable)
+        // subtask 1961 (v3.9.43): グロー信号の中継読み取りを開始する。
+        // 起動時照合（即時1回）＋10秒ポーリングで、中継の状態を正と
+        // して赤・黄を復元する。停止は onDestroy で行う。
+        handler.post(glowRelayPollRunnable)
         // v3.9.19: 通知リスナーの健全性チェック（subtask 936、933 の
         // 再調査 §3／§6.1 の是正）。アプリ更新や OS 側の切断で
         // リスナーが無言で外れていると通知が1件も届かず、グロー
@@ -2736,6 +2767,8 @@ class MascotService : Service() {
         // v3.6.1: 半透明化の遷移も止める
         cancelTopFade()
         handler.removeCallbacks(fgPollRunnable)
+        // subtask 1961 (v3.9.43): 中継読み取りのポーリングも止める。
+        handler.removeCallbacks(glowRelayPollRunnable)
         // v3.9.15: 未読ホップの繰り返しも止める（subtask 843）
         handler.removeCallbacks(unreadHopRunnable)
         // v3.8: 吹き出しタイマーも止める（セッション状態は removeBubbleView が畳む）
@@ -3630,7 +3663,9 @@ class MascotService : Service() {
         val set = HashSet<Int>(4)
         if (browserActive) set.add(EFFECT_BROWSER)
         if (workingActive) set.add(EFFECT_WORKING)
-        if (waitingResponseActive || waitingTagIds.isNotEmpty()) set.add(EFFECT_WAITING)
+        if (waitingResponseActive || waitingTagIds.isNotEmpty() ||
+            relayWaitingIds.isNotEmpty()
+        ) set.add(EFFECT_WAITING)
         if (unreadMessageCount > 0) set.add(EFFECT_UNREAD)
         return set
     }
@@ -3662,6 +3697,121 @@ class MascotService : Service() {
             handler.removeCallbacks(glowRotationRunnable)
             glowRotationPending = false
         }
+    }
+
+    // ---------- subtask 1961 (v3.9.43): グロー信号の中継読み取り ----------
+
+    /** 中継の状態を取得する（別スレッド）。結果はメインスレッドで
+     *  反映する。取得に失敗した回は何も変えない（直前の状態を維持し、
+     *  中継の一時的な到達不能で赤・黄が落ちるのを防ぐ）。 */
+    private fun fetchGlowRelayState() {
+        if (relayFetchRunning) return
+        relayFetchRunning = true
+        Thread {
+            val fetched = fetchGlowRelayStateOnce()
+            handler.post {
+                relayFetchRunning = false
+                if (fetched != null) applyGlowRelayState(fetched)
+            }
+        }.apply {
+            name = "glow-relay-fetch"
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** GET /state を最大 GLOW_RELAY_MAX_ATTEMPTS 回試す。成功時は
+     *  kind 別の ID 集合、失敗時は null を返す。 */
+    private fun fetchGlowRelayStateOnce():
+        Pair<Set<String>, Set<String>>? {
+        var attempt = 0
+        var lastError: Exception? = null
+        while (attempt < GLOW_RELAY_MAX_ATTEMPTS) {
+            attempt++
+            try {
+                val connection = URL(GLOW_RELAY_URL)
+                    .openConnection() as HttpURLConnection
+                try {
+                    connection.requestMethod = "GET"
+                    connection.setRequestProperty(
+                        "X-Relay-Read-Key", GLOW_RELAY_READ_KEY
+                    )
+                    // subtask 1961 第3工程の実測: 既定の UA だと
+                    // Cloudflare のエッジに弾かれることがあるため、
+                    // 明示の UA を付ける。
+                    connection.setRequestProperty(
+                        "User-Agent", GLOW_RELAY_USER_AGENT
+                    )
+                    connection.connectTimeout = GLOW_RELAY_CONNECT_TIMEOUT_MS
+                    connection.readTimeout = GLOW_RELAY_READ_TIMEOUT_MS
+                    if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                        throw java.io.IOException(
+                            "relay GET failed: ${connection.responseCode}"
+                        )
+                    }
+                    val body = connection.inputStream.bufferedReader()
+                        .use { it.readText() }
+                    return parseGlowRelaySignals(body)
+                } finally {
+                    connection.disconnect()
+                }
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt < GLOW_RELAY_MAX_ATTEMPTS) {
+                    try {
+                        Thread.sleep(GLOW_RELAY_RETRY_DELAY_MS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+            }
+        }
+        Log.w("MascotService", "glow relay fetch failed", lastError)
+        return null
+    }
+
+    /** 中継の応答 JSON を kind 別の ID 集合へ分ける。
+     *  応答の形: {"signals":[{"id","kind","updated_at","seq"}],
+     *  "server_time":"..."}。kind が "approval" のものを承認集合へ、
+     *  "waiting" のものを対応待ち集合へ入れる。未知の kind・id の
+     *  無い行は無視する（書き込み側の将来の種別追加で落ちないよう）。 */
+    private fun parseGlowRelaySignals(body: String):
+        Pair<Set<String>, Set<String>> {
+        val approval = LinkedHashSet<String>()
+        val waiting = LinkedHashSet<String>()
+        val signals = JSONObject(body).optJSONArray("signals")
+            ?: return approval to waiting
+        for (i in 0 until signals.length()) {
+            val signal = signals.optJSONObject(i) ?: continue
+            val id = signal.optString("id").trim()
+            if (id.isEmpty()) continue
+            when (signal.optString("kind")) {
+                GLOW_RELAY_KIND_APPROVAL -> approval.add(id)
+                GLOW_RELAY_KIND_WAITING -> waiting.add(id)
+                else -> {
+                    // 未知の kind は無視する。
+                }
+            }
+        }
+        return approval to waiting
+    }
+
+    /** 中継の状態をローカルへ反映する（中継を正として置き換える）。
+     *  変わった時だけ refreshEffect でグローを再解決する。再起動直後
+     *  の初回取得でもここを通るため、赤・黄が復元される。glowView が
+     *  まだ無い時（showOverlay 前）は refreshEffect が何もせず、
+     *  showOverlay 内の refreshEffect で再解決される。 */
+    private fun applyGlowRelayState(
+        fetched: Pair<Set<String>, Set<String>>
+    ) {
+        val (approval, waiting) = fetched
+        if (approval == relayApprovalIds && waiting == relayWaitingIds) return
+        relayApprovalIds.clear()
+        relayApprovalIds.addAll(approval)
+        relayWaitingIds.clear()
+        relayWaitingIds.addAll(waiting)
+        refreshEffect()
     }
 
     /** 最優先の状態だけを、描画済みの本体に適用する。 */
@@ -5374,8 +5524,18 @@ class MascotService : Service() {
             )
         } else {
             // 非リリース素材: 仮想キャンバスへの等倍写像
+            // v3.9.44 (subtask 2024、案3): 平行移動は FIT_CENTER と
+            // 同じ整数丸めに揃える。通常時の FIT_CENTER は内部で平行
+            // 移動を整数化する一方、拡大時の本行列は Float のまま
+            // だったため、切替の境界で最大 0.5px のスナップが出て、
+            // ぼかし＋3重合成の下では発光エッジの震えとして見えて
+            // いた（AI Studio 診断 2026-11-30 のサブ要因1）。原点
+            // （ox/oy）の端数は窓原点の丸め誤差の吸収分だが、非
+            // リリース素材については通常時の表示位置と一致させる
+            // 方を優先する。リリース素材側はアンカー計算の端数が
+            // 本質的なので触らない。
             m.setScale(s, s)
-            m.postTranslate(ox, oy)
+            m.postTranslate(kotlin.math.round(ox), kotlin.math.round(oy))
         }
         layer.scaleType = ImageView.ScaleType.MATRIX
         layer.imageMatrix = m
@@ -8798,12 +8958,41 @@ class MascotService : Service() {
         // 補足 2026-11-20 22:07「継続が途切れないこと」）。到着後に
         // finishSlideToCorner が適用する。新しい要求が来たら古い遅延分は
         // 破棄する（表示されていない Drawable なので stop のみでよい）。
+        // v3.9.44 (subtask 2023): ドラッグ由来のリリース切替だけは例外
+        // として、グライド中でも即時適用する。本人の実機報告
+        // （2026-11-30「リリースモーションが時々到着してから始まって
+        // いるように見える。指が離れたらもう始まってていい」）を受けた
+        // 修正で、実際に遅れていたのはケース2（デコード完了がグライド
+        // 中に届いた場合）。ケース1・3はグライド開始前に切替が済むため
+        // 影響しない。線引きは API 34 以上（deferExpansion の旧 OS
+        // 線引きと同発想。旧 OS は窓の移動アニメーションを止める公開
+        // API が無いため従来どおり遅延する）。安全性の根拠: グライドの
+        // 毎フレーム更新は moveOverlayTo → applyWindowGeometry の単一
+        // 経路で、拡大中はその時点の logicalX/Y から原点・寸法を算出
+        // し直すため、拡大へ突入してもグライドと競合しない。進入時の
+        // 旧バッファは既存のリサイズマスク（subtask 1621）が隠す。
+        // 即時適用する要求は遅延キューへ積まないため到着時の二重適用
+        // は起きない。先に積まれていた遅延分はここで破棄する（到着で
+        // 古い切替が後から適用されてリリース表示を上書きしないため。
+        // 破棄の作法は従来の遅延分岐と同じ）。
         if (cornerSlideAnimator != null) {
+            val dragReleaseImmediate =
+                dragPhase == DragPhase.RELEASE && resId in DRAG_RELEASE_POOL &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
             deferredCrossfade?.let {
                 (it.drawable as? AnimatedImageDrawable)?.stop()
             }
-            deferredCrossfade = DeferredCrossfade(drawable, resId, animate, fadeMs, animGen)
-            return
+            deferredCrossfade = null
+            if (!dragReleaseImmediate) {
+                deferredCrossfade =
+                    DeferredCrossfade(drawable, resId, animate, fadeMs, animGen)
+                return
+            }
+            Log.d(
+                "ReleasePlay",
+                "deferred-bypass: apply release crossfade during glide" +
+                    " res=$resId"
+            )
         }
         // 1) 進行中フェードを畳む（cancel → 終端固定が同期的に走る）
         stateFadeAnimator?.cancel()
@@ -13610,6 +13799,34 @@ class MascotService : Service() {
          *  決定。Codex先生の調整可能範囲 1.8〜2.5秒の内側）。
          *  黄は v3.9.33 (subtask 1363) で下段へ移った。 */
         private const val GLOW_ROTATION_MS = 2_000L
+
+        /** subtask 1961 (v3.9.43): グロー信号の中継（リレー）読み取り。
+         *  エージェント側が POST /state で書いた信号を、アプリが
+         *  10秒ポーリング＋起動時照合で GET /state から読む。
+         *  中継が正の状態で、再起動後も承認待ち（赤）・対応待ち（黄）
+         *  が復元される（従来は通知リスナー由来の ID 集合だけが
+         *  立ち条件で、再起動で消えていた）。
+         *  読み取りキーだけをアプリ内保持する（書き込みキーは
+         *  入れない。厳密な秘匿は対象外で、当面はアプリ内保持）。
+         *  信号の kind 語彙（書き込み側＝エージェント側と共有）:
+         *  "approval"＝承認待ち・ブラウザ「対応が必要」（赤）、
+         *  "waiting"＝対応待ち（黄）。未知の kind は無視する。
+         *  失敗時は直前の状態を維持し、グローは消さない（中継の
+         *  一時的な到達不能で赤が落ちるのを防ぐ）。
+         *  Cloudflare のエッジは既定の UA だと弾くことがあるため
+         *  （sub 1961 第3工程の実測）、明示の UA を付ける。 */
+        private const val GLOW_RELAY_URL =
+            "https://glow-relay.hid4ro.workers.dev/state"
+        private const val GLOW_RELAY_POLL_INTERVAL_MS = 10_000L
+        private const val GLOW_RELAY_CONNECT_TIMEOUT_MS = 5_000
+        private const val GLOW_RELAY_READ_TIMEOUT_MS = 5_000
+        /** 軽いリトライ（第3工程の実測で初回接続の切断が1回あった）。 */
+        private const val GLOW_RELAY_MAX_ATTEMPTS = 2
+        private const val GLOW_RELAY_RETRY_DELAY_MS = 500L
+        private const val GLOW_RELAY_USER_AGENT = "MyuchanMascot (Android)"
+        private const val GLOW_RELAY_READ_KEY = "49006e7995b19979ae21b3f6297402eca6d25ee8192005305de5a4b8c03fcb69"
+        private const val GLOW_RELAY_KIND_APPROVAL = "approval"
+        private const val GLOW_RELAY_KIND_WAITING = "waiting"
 
         /** v3.8: 状態エフェクトの種別（仕様書 §57）。 */
         private const val EFFECT_NONE = 0
