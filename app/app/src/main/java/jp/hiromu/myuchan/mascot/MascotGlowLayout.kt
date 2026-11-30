@@ -37,21 +37,27 @@ internal class MascotGlowLayout(context: Context) : FrameLayout(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        updateGlow()
+        updateGlow(forceInvalidate = true)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        updateGlow()
+        updateGlow(forceInvalidate = true)
     }
 
-    private fun updateGlow() {
+    private fun updateGlow(forceInvalidate: Boolean = false) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && isHardwareAccelerated) {
-            renderer?.applyTo(this, tint, radius, strength)
             // v3.9.44 (subtask 2024、案3): サイズ変更のフレーム境界で
             // RenderEffect の張り直しと窓リサイズが競合しにくいよう、
             // HW 経路でも明示的に再描画を促す（従来は非 HW 経路だけ）。
-            invalidate()
+            // v3.9.45: AI Studio レビュー（2026-11-30）の指摘を受け、
+            // invalidate は実際に合成が変化した時（と、接続・サイズ
+            // 変更の強制時）だけに絞る。脈打ちで strength が変わっても
+            // 段階レベルが同じなら合成結果は同一で、再描画は不要。
+            // なお effect 自体は Renderer 側で段階ごとにキャッシュ
+            // されており、毎フレーム再生成されることは元々ない。
+            val changed = renderer?.applyTo(this, tint, radius, strength) ?: false
+            if (changed || forceInvalidate) invalidate()
         } else {
             invalidate()
         }
@@ -80,13 +86,17 @@ internal class MascotGlowLayout(context: Context) : FrameLayout(context) {
         // 保持するのは現在の色・サイズ用のフィルター。素材や画像は保持しない。
         private val levels = arrayOfNulls<RenderEffect>(33)
 
-        fun applyTo(view: View, color: Int, radiusPx: Float, alpha: Int) {
+        /** 合成を実際に変えたら true（v3.9.45: 呼び出し側の
+         *  invalidate 要否の判定に使う）。 */
+        fun applyTo(view: View, color: Int, radiusPx: Float, alpha: Int): Boolean {
             val level = ((alpha + 4) / 8).coerceIn(0, levels.lastIndex)
             if (level == 0 || view.width <= 0 || view.height <= 0) {
-                if (lastLevel != 0) view.setRenderEffect(null)
+                val changed = lastLevel != 0
+                if (changed) view.setRenderEffect(null)
                 lastLevel = 0
-                return
+                return changed
             }
+            var changed = false
             // v3.9.26 (subtask 1222、レビューP3): ぼかしと窓端マスクは
             // 寸法・半径だけに依存するので、その時だけ作り直す。色の
             // 変更は段キャッシュ（levels）の破棄だけに留める（旧実装
@@ -105,18 +115,21 @@ internal class MascotGlowLayout(context: Context) : FrameLayout(context) {
                 )
                 levels.fill(null)
                 lastLevel = 0
+                changed = true
             }
             if (tint != color) {
                 tint = color
                 levels.fill(null)
                 lastLevel = 0
+                changed = true
             }
-            if (lastLevel == level) return
+            if (lastLevel == level) return changed
             val effect = levels[level] ?: buildEffect((level * 8).coerceAtMost(255)).also {
                 levels[level] = it
             }
             view.setRenderEffect(effect)
             lastLevel = level
+            return true
         }
 
         private fun edgeGradient(length: Int, horizontal: Boolean): LinearGradient {

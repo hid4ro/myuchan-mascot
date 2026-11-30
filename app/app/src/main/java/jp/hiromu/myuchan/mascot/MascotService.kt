@@ -5524,18 +5524,17 @@ class MascotService : Service() {
             )
         } else {
             // 非リリース素材: 仮想キャンバスへの等倍写像
-            // v3.9.44 (subtask 2024、案3): 平行移動は FIT_CENTER と
-            // 同じ整数丸めに揃える。通常時の FIT_CENTER は内部で平行
-            // 移動を整数化する一方、拡大時の本行列は Float のまま
-            // だったため、切替の境界で最大 0.5px のスナップが出て、
-            // ぼかし＋3重合成の下では発光エッジの震えとして見えて
-            // いた（AI Studio 診断 2026-11-30 のサブ要因1）。原点
-            // （ox/oy）の端数は窓原点の丸め誤差の吸収分だが、非
-            // リリース素材については通常時の表示位置と一致させる
-            // 方を優先する。リリース素材側はアンカー計算の端数が
-            // 本質的なので触らない。
+            // v3.9.44 (subtask 2024、案3) で平行移動を FIT_CENTER と
+            // 同じ整数丸めに揃えたが、v3.9.45 で撤回した。AI Studio
+            // レビュー（2026-11-30）の指摘どおり、リリース素材側は
+            // アンカー計算の都合で Float のままのため、非リリース側
+            // だけ丸めると素材切替の境界で最大 0.5px の段差が新たに
+            // 出る。「丸めないことに統一」へ戻し、平行移動は Float
+            // のまま渡す。原点（ox/oy）の端数は窓原点の丸め誤差の
+            // 吸収分（releaseExpandedGeometry の canvasX/Y）で、
+            // 計算側（fitCenterOffsets・原点算出）に丸めは無い。
             m.setScale(s, s)
-            m.postTranslate(kotlin.math.round(ox), kotlin.math.round(oy))
+            m.postTranslate(ox, oy)
         }
         layer.scaleType = ImageView.ScaleType.MATRIX
         layer.imageMatrix = m

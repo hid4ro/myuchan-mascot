@@ -443,8 +443,8 @@ def main():
 
     # --- 版 ---
     check(
-        "version.properties が 101 / 3.9.44",
-        "versionCode=101" in version and "versionName=3.9.44" in version,
+        "version.properties が 102 / 3.9.45",
+        "versionCode=102" in version and "versionName=3.9.45" in version,
     )
 
     # --- 世代ガード ---
@@ -1090,7 +1090,7 @@ def main():
         f"NG={len(ng_lines)}件（うち既知の前提違い {len(known_lines)}件）",
     )
     check(
-        "回帰(1768): バージョンピンは版上げで当然に変わる（101/3.9.44 は上の検査で確認）",
+        "回帰(1768): バージョンピンは版上げで当然に変わる（102/3.9.45 は上の検査で確認）",
         len(version_pin) == 1,
     )
 
@@ -1118,14 +1118,19 @@ def main():
     )
     update_glow = function(glow_code, "updateGlow")
     check(
-        "sub2024 案3: updateGlow は HW 経路でも invalidate する（2回現れる）",
-        update_glow.count("invalidate()") == 2,
+        "sub2024 案3（v3.9.44）→ sub2030 修正B（v3.9.45）: updateGlow の HW 経路の "
+        "invalidate は変化時・強制時だけ",
+        "if (changed || forceInvalidate) invalidate()" in update_glow
+        and "fun applyTo(view: View, color: Int, radiusPx: Float, alpha: Int): Boolean"
+        in glow_code,
     )
     layer_matrix = function(code, "applyLayerMatrix")
     check(
-        "sub2024 案3: 非リリース素材の平行移動を整数丸めに揃える",
-        "kotlin.math.round(ox)" in layer_matrix
-        and "kotlin.math.round(oy)" in layer_matrix,
+        "sub2024 案3（v3.9.44）→ sub2030 修正A（v3.9.45）: 非リリース素材の平行移動の "
+        "整数丸めを撤回し Float に統一",
+        "kotlin.math.round(ox)" not in layer_matrix
+        and "kotlin.math.round(oy)" not in layer_matrix
+        and "m.postTranslate(ox, oy)" in layer_matrix,
     )
 
     failed = [r for r in results if not r[1]]
