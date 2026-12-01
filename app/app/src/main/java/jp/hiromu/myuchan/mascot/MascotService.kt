@@ -3986,7 +3986,11 @@ class MascotService : Service() {
         // 未読だけ 6dp、他は 5dp）。
         // v3.9.23 (subtask 1192): 半径を 12dp へ広げ、キャラの
         // 周りに出る色の面積自体も大きくする（色判別のため）。
-        val radiusDp = 12
+        // v3.9.48 (subtask 2072): 半径を固定 12dp からマスコットの
+        // 現在サイズ比例へ（グロー案1、本人が 2026-12-01 に承認）。
+        // 基準は標準サイズ 180dp で 12dp。小さいサイズでは半径も
+        // 縮み、大きいサイズでは広がる。色・alpha 帯は不変。
+        val radiusDp = Prefs.effectiveSizeDp(this) * 12f / 180f
         // v3.9.25 (subtask 1214): 遷移中は起点（旧色・旧alpha）から
         // 目標（新色・新alpha）へ色と alpha を同時に補間する。
         // 遷移が終わっていれば目標そのまま（従来と同一の値）。
@@ -4013,7 +4017,13 @@ class MascotService : Service() {
             glowCurrentAlpha = 0
             return
         }
-        view.setGlow(color, dp(radiusDp).toFloat(), alpha)
+        view.setGlow(
+            color,
+            TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, radiusDp, resources.displayMetrics
+            ),
+            alpha
+        )
     }
 
     /** v3.9.25: グローの遷移状態を畳む（本体窓の付け直し・失敗時の後片付け用）。 */
