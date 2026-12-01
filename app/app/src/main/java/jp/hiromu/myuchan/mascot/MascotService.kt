@@ -3990,7 +3990,15 @@ class MascotService : Service() {
         // 現在サイズ比例へ（グロー案1、本人が 2026-12-01 に承認）。
         // 基準は標準サイズ 180dp で 12dp。小さいサイズでは半径も
         // 縮み、大きいサイズでは広がる。色・alpha 帯は不変。
-        val radiusDp = Prefs.effectiveSizeDp(this) * 12f / 180f
+        // v3.9.49 (subtask 2135): 参照元を touchView.currentSizeDp へ
+        // 差し替える（あいすたんレビュー sub 2130 の指摘1）。ピンチ／
+        // スライドのリサイズ中は Prefs へ保存される前でも layoutMascot
+        // 経由で currentSizeDp が更新されるため、半径がリサイズへ
+        // 追従する（旧実装では指を離した瞬間に半径が跳んでいた）。
+        // あわせて毎フレームの SharedPreferences 読みも無くなる。
+        // touchView がまだ無い初期だけ従来どおり Prefs から取る。
+        val currentSizeDp = touchView?.currentSizeDp ?: Prefs.effectiveSizeDp(this)
+        val radiusDp = currentSizeDp * 12f / 180f
         // v3.9.25 (subtask 1214): 遷移中は起点（旧色・旧alpha）から
         // 目標（新色・新alpha）へ色と alpha を同時に補間する。
         // 遷移が終わっていれば目標そのまま（従来と同一の値）。
