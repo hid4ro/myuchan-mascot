@@ -4397,8 +4397,9 @@ class MascotService : Service() {
         view.scaleY = 1f
         // v2.6.1: スケールの基準点は窓全体ではなく表示枠の底辺中央にする
         // （吹き出し非表示時の v2.6 の見え方と一致させる）。
-        // v2.6.2: 窓＝表示枠のみになったため、オフセットは常に 0 で基準点は
-        // 表示枠そのものの底辺中央になる（数式は不変）。
+        // v2.6.2: 基準点は表示枠そのものの底辺中央（数式は不変。
+        // グロー余白の導入後はオフセット＝余白ぶんで、基準点は余白を
+        // 含まない表示枠の底辺中央に一致する）。
         view.pivotX = extraLeftPx() + overlayWidthPx() / 2f
         view.pivotY = (extraTopPx() + overlayHeightPx()).toFloat()
         view.animate()
@@ -4692,7 +4693,7 @@ class MascotService : Service() {
     private fun playAppearTransition(container: FrameLayout) {
         val gen = ++overlayTransitionGen
         // v2.6.1: スケールの基準点は表示枠の底辺中央（removeOverlayViewAnimated
-        // 側と同じ基準）。v2.6.2 では窓＝表示枠のみでオフセットは常に 0。
+        // 側と同じ基準）。オフセットはグロー余白ぶん（導入前は 0）。
         container.pivotX = extraLeftPx() + overlayWidthPx() / 2f
         container.pivotY = (extraTopPx() + overlayHeightPx()).toFloat()
         container.animate().cancel()
@@ -5127,13 +5128,19 @@ class MascotService : Service() {
                 view.getLocationOnScreen(bodyScreenLocation)
                 view.getLocationInWindow(bodyWindowLocation)
                 containUpperBounce()
-                val x = bodyScreenLocation[0] - bodyWindowLocation[0]
-                val y = bodyScreenLocation[1] - bodyWindowLocation[1]
+                // bodyWindowBounds は「表示枠」の画面矩形として使う
+                // （小窓配置のアンカー・非交差判定は表示枠基準が前提）。
+                // 窓実測からグロー余白を差し引いて表示枠へ戻す（拡大中は
+                // 余白 0 のため従来と一致する）。
+                val x = bodyScreenLocation[0] - bodyWindowLocation[0] + extraLeftPx()
+                val y = bodyScreenLocation[1] - bodyWindowLocation[1] + extraTopPx()
+                val frameW = view.width - extraLeftPx() - extraRightPx()
+                val frameH = view.height - extraTopPx() - extraBottomPx()
                 val bounds = bodyWindowBounds
                 if (bounds == null || bounds.left != x || bounds.top != y ||
-                    bounds.width() != view.width || bounds.height() != view.height
+                    bounds.width() != frameW || bounds.height() != frameH
                 ) {
-                    bodyWindowBounds = Rect(x, y, x + view.width, y + view.height)
+                    bodyWindowBounds = Rect(x, y, x + frameW, y + frameH)
                     layoutAuxiliaryWindows("body-frame")
                 }
             }
@@ -5192,6 +5199,9 @@ class MascotService : Service() {
             // 受け入れ済み。詳細は仕様書 §25）。
             // v2.6.2: 窓は表示枠のみのサイズに戻したため、吸収する範囲は
             // 表示枠の中だけ（v2.6.1 のリザーブ帯は廃止。仕様書 §27）。
+            // グロー余白の導入後は、表示枠の外側・半径ぶんの余白帯も
+            // 吸収範囲に含まれる（余白はグローの逃げ場であり、判定
+            // ビューの当たり範囲は従来どおり表示枠内だけに置く）。
             setOnTouchListener { _, _ -> true }
         }
 
@@ -5234,8 +5244,8 @@ class MascotService : Service() {
         setupGestureView(container)
 
         val params = WindowManager.LayoutParams(
-            baseWidthPx,
-            baseHeightPx,
+            baseWidthPx + extraLeftPx() + extraRightPx(),
+            baseHeightPx + extraTopPx() + extraBottomPx(),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
@@ -5252,9 +5262,10 @@ class MascotService : Service() {
                 // リサイズ直後のグライドを Surface へ毎フレーム反映できるようにする。
                 setCanPlayMoveAnimation(false)
             }
-            // v2.6.2: 窓の実座標は論理座標そのもの（表示枠のみの窓でオフセットなし）
-            x = if (logicalX >= 0) logicalX else 0
-            y = if (logicalY >= 0) logicalY else 0
+            // 窓の実座標は論理座標からグロー余白ぶん外側（表示枠の画面上の
+            // 位置は論理座標のまま。確定は applyWindowGeometry が行う）
+            x = if (logicalX >= 0) logicalX - extraLeftPx() else 0
+            y = if (logicalY >= 0) logicalY - extraTopPx() else 0
         }
         overlayParams = params
         applyMascotSize()
@@ -5355,7 +5366,9 @@ class MascotService : Service() {
     //
     // 【座標の約束】Prefs に保存する位置と、ドラッグ・ピンチ・クランプ等の全ての
     // 計算は「マスコットの画面上の左上」を表す論理座標（logicalX/logicalY）で行う。
-    // 通常時は本体窓と表示枠が一致する。離し再生中は applyWindowGeometry が
+    // 通常時の本体窓は表示枠＋グロー余白（四方とも半径ぶん。窓原点は
+    // 論理座標から余白ぶん外側）で、表示枠の画面上の位置は論理座標と
+    // 一致する。離し再生中は applyWindowGeometry が
     // 拡大窓の原点と、それに対応する窓内の描画原点を一緒に更新する。
     //
     // 【変遷】v2.6 ではリザーブが吹き出しの表示状態に連動し、表示・消去のたびに
@@ -6202,23 +6215,55 @@ class MascotService : Service() {
      */
 
     /**
+     * グロー余白（px）。通常窓にだけ持たせる、ぼかしハローの逃げ場。
+     *
+     * 【経緯】v3.9.48 まで通常窓は表示枠ちょうど（オフセット全て 0）で、
+     * グローは MascotGlowLayout の RenderEffect（TileMode.DECAL）のため
+     * 窓の外へ広がれず、半径（枠幅×12/180、標準 180dp で 12dp）が
+     * artworkOffsetForCorner の端ガード（横 3.5%／縦 1.5%）を上回る
+     * ポーズでは、ハローが窓端で直線的に切れていた。リリース拡大枠には
+     * 20dp の余白（RELEASE_EXPAND_MARGIN_DP）があるのに通常窓には無い
+     * 非対称を解消するため、通常窓にも半径ぶんの余白を持たせる。
+     * 余白＝半径ちょうどとする根拠: DECAL のぼかしはシルエットから
+     * 半径ぶん外側までで打ち切られるため、半径ぶんの逃げ場があれば
+     * ハローは窓内で完結する。それ以上広げてもタッチ吸収範囲（窓は
+     * 単一窓で、余白部も背面へ抜けない）が無駄に増えるだけになる。
+     * 半径は枠幅比例（v3.9.48 のグロー案1）なので、余白も現在の
+     * 表示枠幅から同じ式で求め、ピンチ拡縮にも追従させる。
+     * リリース拡大中は、拡大枠側が既に 20dp の余白を持ち、拡大
+     * ジオメトリ（releaseExpandedGeometry）が窓原点＝描画原点の前提で
+     * 組まれているため、通常窓の余白は混ぜず 0 を返す。
+     */
+    private fun glowMarginPx(): Int =
+        if (releaseExpandedActive) 0
+        else kotlin.math.ceil(overlayWidthPx() * 12.0 / 180.0).toInt().coerceAtLeast(0)
+
+    /**
      * 窓内でのマスコット表示枠の左オフセット。v2.6〜v2.6.1 では吹き出し用
-     * リザーブが返ったが、v2.6.2 で本体窓＝表示枠のみとなり常に 0。
+     * リザーブが返ったが、v2.6.2 で本体窓＝表示枠のみとなり常に 0 に
+     * なっていた。グロー余白の導入後は、通常時は glowMarginPx を返す。
+     * 論理座標（logicalX/Y＝表示枠の画面上の左上）は不変で、窓原点だけが
+     * 余白ぶん外へ出る（applyWindowGeometry が x = logicalX − extraLeft
+     * で吸収する）ため、足元の画面位置・見かけの大きさは変わらない。
      * 判定ビューの配置・ピンチ焦点の換算・出現/消滅トランジションの基準点は
      * このオフセット経由で計算しているため、関数自体は残してある。
      */
-    private fun extraLeftPx(): Int = 0
+    private fun extraLeftPx(): Int = glowMarginPx()
 
-    /** 窓内でのマスコット表示枠の上オフセット（extraLeftPx と同じく v2.6.2 では常に 0）。 */
-    private fun extraTopPx(): Int = 0
+    /** 窓内でのマスコット表示枠の右オフセット（左と同じグロー余白）。 */
+    private fun extraRightPx(): Int = glowMarginPx()
 
-    /** 窓内でのマスコット表示枠の下オフセット（extraLeftPx と同じく v2.6.2 では常に 0）。 */
-    private fun extraBottomPx(): Int = 0
+    /** 窓内でのマスコット表示枠の上オフセット（グロー余白）。 */
+    private fun extraTopPx(): Int = glowMarginPx()
+
+    /** 窓内でのマスコット表示枠の下オフセット（グロー余白）。 */
+    private fun extraBottomPx(): Int = glowMarginPx()
 
     /**
      * 論理座標と表示枠寸法から、ウィンドウの実座標・実寸と窓内ビューの配置
      * （wrap のマージン、判定ビューの位置）を再計算して反映する。
-     * v2.6.2: 実寸は表示枠のみ（リザーブなし）。あわせて、表示中の吹き出し窓・
+     * 実寸は表示枠＋グロー余白（通常時。拡大中は拡大枠ちょうど）。
+     * あわせて、表示中の吹き出し窓・
      * ブラウザ文小窓が本体の移動・サイズ変更に追随するよう
      * layoutAuxiliaryWindows を呼ぶ（小窓側のジオメトリ変更であり、
      * 本体窓には触らない）。
@@ -6254,7 +6299,9 @@ class MascotService : Service() {
         val frameH = if (releaseExpandedActive) releaseExpandedFrameH else overlayHeightPx()
         val extraLeft = extraLeftPx()
         val extraTop = extraTopPx()
-        val windowW = frameW + extraLeft
+        // グロー余白: 通常時は左右対称に半径ぶん広げる（拡大中は
+        // extra* が全て 0 のため、拡大枠の寸法は従来と一致する）。
+        val windowW = frameW + extraLeft + extraRightPx()
         val windowH = frameH + extraTop + extraBottomPx()
         val x = if (positionInitialized) {
             if (releaseExpandedActive) releaseExpandedOriginX - extraLeft else logicalX - extraLeft
@@ -6278,7 +6325,7 @@ class MascotService : Service() {
         params.height = windowH
         params.x = x
         params.y = y
-        // マスコット（wrap）を窓内の正しい位置へ置く（v2.6.2 ではオフセット 0）
+        // マスコット（wrap）を窓内の正しい位置へ置く（オフセット＝グロー余白）
         animWrap?.let { wrap ->
             val current = wrap.layoutParams as? FrameLayout.LayoutParams
             if (current == null || current.width != frameW || current.height != frameH ||
@@ -9520,8 +9567,9 @@ class MascotService : Service() {
     /**
      * 判定ビューを表示枠・現在の状態に合わせて窓内に配置する。
      * 窓内座標で計算するため、本体の画面位置には依存しない（サイズ変更・状態切替の
-     * たびに applyWindowGeometry 経由でも再計算される。v2.6.2 では窓内の
-     * オフセットは常に 0＝表示枠と窓が一致する）。
+     * たびに applyWindowGeometry 経由でも再計算される。座標はグロー余白
+     * （extraLeftPx/extraTopPx）ぶんを加えた窓内座標で、判定矩形の画面上の
+     * 位置は余白導入前と一致する）。
      */
     private fun layoutGestureView() {
         val view = touchView ?: return
@@ -9580,7 +9628,8 @@ class MascotService : Service() {
         // 左端に幅を足した右端までをここで確定する。
         val baseLeftPx = (extraLeftPx() + (baseRectLeft * w + artworkOffsetX)).toInt()
         val baseWidth = ((rect[2] - baseRectLeft) * w).toInt().coerceAtLeast(1)
-        val baseRightPx = baseLeftPx.coerceIn(0, w - baseWidth) + baseWidth
+        // クランプ上限は窓座標（グロー余白ぶん左へずれた表示枠の右端まで）
+        val baseRightPx = baseLeftPx.coerceIn(0, extraLeftPx() + w - baseWidth) + baseWidth
         val frameLeftPx = (extraLeftPx() + (rect[0] * w + artworkOffsetX)).toInt()
         // 広げたときだけ右端を基礎枠に固定して幅を引き直し、
         // 広げていないときは基礎枠の幅そのものを使う（親コミットと
@@ -9610,9 +9659,9 @@ class MascotService : Service() {
             )
         } else {
             Pair(
-                frameLeftPx.coerceIn(0, w - newWidth),
+                frameLeftPx.coerceIn(0, extraLeftPx() + w - newWidth),
                 (extraTopPx() + (rect[1] * h + artworkOffsetY))
-                    .toInt().coerceIn(0, h - newHeight)
+                    .toInt().coerceIn(0, extraTopPx() + h - newHeight)
             )
         }
         val lp = (view.layoutParams as? FrameLayout.LayoutParams)
@@ -9689,7 +9738,7 @@ class MascotService : Service() {
     /**
      * マスコット表示枠の現在の幅・高さ（px）。
      * 表示枠の寸法（baseWidthPx/baseHeightPx、layoutMascot が維持する）を返す。
-     * v2.6.2 では本体窓＝表示枠のため窓全体の寸法とも一致する。
+     * 窓全体の寸法はグロー余白ぶんだけこれより大きい（通常時）。
      * 未初期化時はサイズ設定から推定する。
      */
     private fun overlayWidthPx(): Int =
@@ -9917,9 +9966,10 @@ class MascotService : Service() {
             inward = inward || cornerIsTop(currentCorner()) || cornerIsTop(slideFinalCorner)
             // 跳ねは全隅で dip 変形（潰れ＋平行移動）にする（subtask 926）。
             // 旧実装は下隅だけ wrap を素の平行移動（translationY = -rise）で
-            // 跳ねさせていたが、本体窓は v2.6.2 から表示枠のみで上余白が
+            // 跳ねさせていたが、当時は本体窓＝表示枠のみで上余白が
             // 0（extraTopPx = 0）のため、素材の上側の透明余白だけが頼り
-            // だった。その余白は実測（VISUAL_BOUNDS）で枠高の 1.8〜2.8%
+            // だった。グロー余白（半径ぶん）の導入後も、余白は跳躍量の
+            // 吸収には使わず dip 方式は不変とする。その余白は実測（VISUAL_BOUNDS）で枠高の 1.8〜2.8%
             // （既定サイズ 180dp で約 3.2〜5.1dp）しかなく、跳躍量 14dp が
             // 頂点で約 9〜11dp 窓の上辺を越えて耳が切れていた（実機報告）。
             // dip 変形は中心基点の scaleY 縮小で素材上端を dip/2 下げ、
@@ -14420,7 +14470,13 @@ class MascotService : Service() {
             // v3.9.34 (subtask 1407): タイピング引き直し take2 へ差し替え
             // （240フレーム・10,000ms。旧版は 238フレーム・ヘッドホン写り込み
             // ありで没）。値は仕上げ WebP 本体から alpha>10 の union で実測。
-            R.drawable.anim_browser_typing to floatArrayOf(0.1833f, 0.0064f, 0.8154f, 0.9923f),
+            // グロー切れ対策（素材正規化）: 本素材だけ union が
+            // 高さ 768px・下端 773px と基準（高さ約 681px・下端約 700px）
+            // から外れて大きく、足元も落ちていたため、全フレーム一様に
+            // 0.8867 倍＋平行移動で基準へ揃えた（subtask_glowfix_
+            // normalize_typing.py）。値は正規化後の本体から alpha>10 の
+            // union で再実測したもの（x 171..607, y 20..700）。
+            R.drawable.anim_browser_typing to floatArrayOf(0.2192f, 0.0257f, 0.7795f, 0.8999f),
             R.drawable.anim_browser_wait to floatArrayOf(0.0821f, 0.0231f, 0.9500f, 0.9178f),
             R.drawable.anim_browser_wait2 to floatArrayOf(0.1859f, 0.0282f, 0.9577f, 0.9294f),
             R.drawable.anim_cat_battery to floatArrayOf(0.0872f, 0.0270f, 0.8026f, 0.9012f),
