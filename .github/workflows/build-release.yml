@@ -65,6 +65,16 @@ jobs:
           echo "files in drawable-nodpi: $count"
           test "$count" -eq 72
 
+          # The shared bundle predates the typing animation normalized in v3.9.50.
+          # Recover that WebP byte-for-byte from the published APK.
+          gh release download v3.9.50 \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "myuchan_mascot_v3950.apk" \
+            --dir /tmp/ci-assets
+          unzip -p /tmp/ci-assets/myuchan_mascot_v3950.apk \
+            res/drawable-nodpi-v4/anim_browser_typing.webp > "$DIR/anim_browser_typing.webp"
+          sha256sum --check assets-manifest.sha256
+
       - name: Restore permanent debug keystore
         shell: bash
         env:
