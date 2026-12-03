@@ -4398,10 +4398,9 @@ class MascotService : Service() {
         // v2.6.1: スケールの基準点は窓全体ではなく表示枠の底辺中央にする
         // （吹き出し非表示時の v2.6 の見え方と一致させる）。
         // v2.6.2: 基準点は表示枠そのものの底辺中央（数式は不変。
-        // グロー余白の導入後はオフセット＝余白ぶんで、基準点は余白を
-        // 含まない表示枠の底辺中央に一致する）。
-        view.pivotX = extraLeftPx() + overlayWidthPx() / 2f
-        view.pivotY = (extraTopPx() + overlayHeightPx()).toFloat()
+        // オフセットには、画面端に合わせて窓内に配置した表示枠の位置を使う）。
+        view.pivotX = frameLeftInWindow() + overlayWidthPx() / 2f
+        view.pivotY = (frameTopInWindow() + overlayHeightPx()).toFloat()
         view.animate()
             .alpha(0f).scaleX(0.92f).scaleY(0.92f)
             .setDuration(FADE_OUT_MS)
@@ -4641,7 +4640,7 @@ class MascotService : Service() {
         if (!view.isAttachedToWindow) return
         val loc = IntArray(2)
         try {
-            view.getLocationOnScreen(loc)
+            readBodyWindowOrigin(view, loc)
         } catch (e: Exception) {
             Log.w("AuxLayout", "verify: getLocationOnScreen failed for root view", e)
             return
@@ -4658,7 +4657,8 @@ class MascotService : Service() {
             Math.ceil(visual.bottom.toDouble()).toInt() + m
         )
         val sb = StringBuilder()
-        sb.append("verify: root actual=(").append(loc[0]).append(',').append(loc[1])
+        val wrap = animWrap ?: return
+        sb.append("verify: frame actual=(").append(loc[0] + wrap.left).append(',').append(loc[1] + wrap.top)
             .append(") calc=(").append(calcX).append(',').append(calcY)
             .append(") visualRect=").append(visualRect)
         var intersects = false
@@ -4693,9 +4693,9 @@ class MascotService : Service() {
     private fun playAppearTransition(container: FrameLayout) {
         val gen = ++overlayTransitionGen
         // v2.6.1: スケールの基準点は表示枠の底辺中央（removeOverlayViewAnimated
-        // 側と同じ基準）。オフセットはグロー余白ぶん（導入前は 0）。
-        container.pivotX = extraLeftPx() + overlayWidthPx() / 2f
-        container.pivotY = (extraTopPx() + overlayHeightPx()).toFloat()
+        // 側と同じ基準）。
+        container.pivotX = frameLeftInWindow() + overlayWidthPx() / 2f
+        container.pivotY = (frameTopInWindow() + overlayHeightPx()).toFloat()
         container.animate().cancel()
         container.animate()
             .alpha(1f).scaleX(1f).scaleY(1f)
@@ -5119,23 +5119,29 @@ class MascotService : Service() {
         }
     }
 
-    /** View内のスケールや平行移動の影響を差し引き、窓の画面上の原点を得る。 */
+    /** View の変形を除いた、実際に配置された窓の画面上の原点を読み取る。 */
+    private fun readBodyWindowOrigin(view: View, out: IntArray) {
+        view.getLocationOnScreen(out)
+        view.getLocationInWindow(bodyWindowLocation)
+        out[0] -= bodyWindowLocation[0]
+        out[1] -= bodyWindowLocation[1]
+    }
+
     private fun observeBodyWindowBounds(view: View) {
         view.viewTreeObserver.addOnPreDrawListener {
             if (rootView === view && view.isAttachedToWindow &&
                 view.width > 0 && view.height > 0
             ) {
-                view.getLocationOnScreen(bodyScreenLocation)
-                view.getLocationInWindow(bodyWindowLocation)
+                val wrap = animWrap ?: return@addOnPreDrawListener true
+                readBodyWindowOrigin(view, bodyScreenLocation)
                 containUpperBounce()
                 // bodyWindowBounds は「表示枠」の画面矩形として使う
                 // （小窓配置のアンカー・非交差判定は表示枠基準が前提）。
-                // 窓実測からグロー余白を差し引いて表示枠へ戻す（拡大中は
-                // 余白 0 のため従来と一致する）。
-                val x = bodyScreenLocation[0] - bodyWindowLocation[0] + extraLeftPx()
-                val y = bodyScreenLocation[1] - bodyWindowLocation[1] + extraTopPx()
-                val frameW = view.width - extraLeftPx() - extraRightPx()
-                val frameH = view.height - extraTopPx() - extraBottomPx()
+                // 次の配置要求でなく、この描画でレイアウト済みの表示枠を読む。
+                val x = bodyScreenLocation[0] + wrap.left
+                val y = bodyScreenLocation[1] + wrap.top
+                val frameW = wrap.width
+                val frameH = wrap.height
                 val bounds = bodyWindowBounds
                 if (bounds == null || bounds.left != x || bounds.top != y ||
                     bounds.width() != frameW || bounds.height() != frameH
@@ -5240,12 +5246,9 @@ class MascotService : Service() {
         glow.addView(artwork)
         glowView = glow
         container.addView(glow)
-        // v2.6: 判定ビューを同じ窓の子として最前面に置く（当たり矩形の範囲だけを占める）
-        setupGestureView(container)
-
+        // addView の前に applyMascotSize が、初期位置を含む最終的な窓の幾何を設定する。
         val params = WindowManager.LayoutParams(
-            baseWidthPx + extraLeftPx() + extraRightPx(),
-            baseHeightPx + extraTopPx() + extraBottomPx(),
+            baseWidthPx, baseHeightPx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
@@ -5262,13 +5265,10 @@ class MascotService : Service() {
                 // リサイズ直後のグライドを Surface へ毎フレーム反映できるようにする。
                 setCanPlayMoveAnimation(false)
             }
-            // 窓の実座標は論理座標からグロー余白ぶん外側（表示枠の画面上の
-            // 位置は論理座標のまま。確定は applyWindowGeometry が行う）
-            x = if (logicalX >= 0) logicalX - extraLeftPx() else 0
-            y = if (logicalY >= 0) logicalY - extraTopPx() else 0
         }
         overlayParams = params
         applyMascotSize()
+        setupGestureView(container)
         try {
             wm.addView(container, params)
         } catch (e: Exception) {
@@ -5366,9 +5366,9 @@ class MascotService : Service() {
     //
     // 【座標の約束】Prefs に保存する位置と、ドラッグ・ピンチ・クランプ等の全ての
     // 計算は「マスコットの画面上の左上」を表す論理座標（logicalX/logicalY）で行う。
-    // 通常時の本体窓は表示枠＋グロー余白（四方とも半径ぶん。窓原点は
-    // 論理座標から余白ぶん外側）で、表示枠の画面上の位置は論理座標と
-    // 一致する。離し再生中は applyWindowGeometry が
+    // 通常窓は表示枠にグロー余白を加える。画面端では窓を画面内に収め、
+    // 余白を反対側へ振り分ける。窓原点＋窓内の表示枠オフセットが常に
+    // 論理座標になる。離し再生中は applyWindowGeometry が
     // 拡大窓の原点と、それに対応する窓内の描画原点を一緒に更新する。
     //
     // 【変遷】v2.6 ではリザーブが吹き出しの表示状態に連動し、表示・消去のたびに
@@ -5457,11 +5457,10 @@ class MascotService : Service() {
     )
 
     /** 窓を画面内へ寄せた分と窓原点の丸め誤差を、窓内の描画原点で吸収する。 */
-    private fun releaseExpandedGeometry(): ReleaseWindowGeometry {
+    private fun releaseExpandedGeometry(screen: Point): ReleaseWindowGeometry {
         val s = fitCenterScale()
         val (offX, offY) = fitCenterOffsets()
         val margin = releaseExpandMarginPx()
-        val screen = realScreenSize()
         val screenW = screen.x.coerceAtLeast(1)
         val screenH = screen.y.coerceAtLeast(1)
         val frameW = kotlin.math.ceil(
@@ -6238,26 +6237,12 @@ class MascotService : Service() {
         if (releaseExpandedActive) 0
         else kotlin.math.ceil(overlayWidthPx() * 12.0 / 180.0).toInt().coerceAtLeast(0)
 
-    /**
-     * 窓内でのマスコット表示枠の左オフセット。v2.6〜v2.6.1 では吹き出し用
-     * リザーブが返ったが、v2.6.2 で本体窓＝表示枠のみとなり常に 0 に
-     * なっていた。グロー余白の導入後は、通常時は glowMarginPx を返す。
-     * 論理座標（logicalX/Y＝表示枠の画面上の左上）は不変で、窓原点だけが
-     * 余白ぶん外へ出る（applyWindowGeometry が x = logicalX − extraLeft
-     * で吸収する）ため、足元の画面位置・見かけの大きさは変わらない。
-     * 判定ビューの配置・ピンチ焦点の換算・出現/消滅トランジションの基準点は
-     * このオフセット経由で計算しているため、関数自体は残してある。
-     */
-    private fun extraLeftPx(): Int = glowMarginPx()
+    /** 窓に要求済みの表示枠オフセット。画面端ではグロー半径と異なる。 */
+    private fun frameLeftInWindow(): Int =
+        (animWrap?.layoutParams as? FrameLayout.LayoutParams)?.leftMargin ?: 0
 
-    /** 窓内でのマスコット表示枠の右オフセット（左と同じグロー余白）。 */
-    private fun extraRightPx(): Int = glowMarginPx()
-
-    /** 窓内でのマスコット表示枠の上オフセット（グロー余白）。 */
-    private fun extraTopPx(): Int = glowMarginPx()
-
-    /** 窓内でのマスコット表示枠の下オフセット（グロー余白）。 */
-    private fun extraBottomPx(): Int = glowMarginPx()
+    private fun frameTopInWindow(): Int =
+        (animWrap?.layoutParams as? FrameLayout.LayoutParams)?.topMargin ?: 0
 
     /**
      * 論理座標と表示枠寸法から、ウィンドウの実座標・実寸と窓内ビューの配置
@@ -6273,7 +6258,7 @@ class MascotService : Service() {
      * あった）。本体窓の反映に失敗した場合は、小窓だけ先行して動かさ
      * ないよう、その時点で打ち切る。
      */
-    private fun applyWindowGeometry() {
+    private fun applyWindowGeometry(screen: Point = realScreenSize()) {
         val params = overlayParams ?: return
         // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、拡大枠の
         // 原点・寸法をその時点で最新の logicalX/Y から算出し直す。
@@ -6283,7 +6268,7 @@ class MascotService : Service() {
         // 原点はキャラの描画位置（足元）で合わせたもので、論理座標
         // （logicalX/Y）は通常枠の原点のまま書き換えない。
         if (releaseExpandedActive) {
-            val geometry = releaseExpandedGeometry()
+            val geometry = releaseExpandedGeometry(screen)
             val matrixChanged = geometry.canvasX != releaseCanvasOriginX ||
                 geometry.canvasY != releaseCanvasOriginY
             releaseExpandedFrameW = geometry.width
@@ -6297,18 +6282,24 @@ class MascotService : Service() {
         // subtask 1581 工程3: 拡大モード中は拡大枠の寸法・原点を使う。
         val frameW = if (releaseExpandedActive) releaseExpandedFrameW else overlayWidthPx()
         val frameH = if (releaseExpandedActive) releaseExpandedFrameH else overlayHeightPx()
-        val extraLeft = extraLeftPx()
-        val extraTop = extraTopPx()
-        // グロー余白: 通常時は左右対称に半径ぶん広げる（拡大中は
-        // extra* が全て 0 のため、拡大枠の寸法は従来と一致する）。
-        val windowW = frameW + extraLeft + extraRightPx()
-        val windowH = frameH + extraTop + extraBottomPx()
-        val x = if (positionInitialized) {
-            if (releaseExpandedActive) releaseExpandedOriginX - extraLeft else logicalX - extraLeft
-        } else params.x
-        val y = if (positionInitialized) {
-            if (releaseExpandedActive) releaseExpandedOriginY - extraTop else logicalY - extraTop
-        } else params.y
+        val margin = glowMarginPx()
+        // 通常窓を画面外へ要求すると WindowManager が窓全体を内側へ移し、
+        // 拡大枠を抜けた瞬間だけ足元がグロー余白ぶんずれる。窓を先に画面内へ
+        // 収め、残った差を窓内の表示枠へ渡す。端でも移動だけなら窓の寸法は一定。
+        val windowW = minOf(frameW + 2 * margin, screen.x.coerceAtLeast(1))
+        val windowH = minOf(frameH + 2 * margin, screen.y.coerceAtLeast(1))
+        val x = when {
+            releaseExpandedActive -> releaseExpandedOriginX
+            positionInitialized -> (logicalX - margin).coerceIn(0, (screen.x - windowW).coerceAtLeast(0))
+            else -> params.x
+        }
+        val y = when {
+            releaseExpandedActive -> releaseExpandedOriginY
+            positionInitialized -> (logicalY - margin).coerceIn(0, (screen.y - windowH).coerceAtLeast(0))
+            else -> params.y
+        }
+        val extraLeft = if (positionInitialized && !releaseExpandedActive) logicalX - x else 0
+        val extraTop = if (positionInitialized && !releaseExpandedActive) logicalY - y else 0
         if (params.width != windowW || params.height != windowH ||
             params.x != x || params.y != y
         ) {
@@ -6325,13 +6316,17 @@ class MascotService : Service() {
         params.height = windowH
         params.x = x
         params.y = y
-        // マスコット（wrap）を窓内の正しい位置へ置く（オフセット＝グロー余白）
+        // 表示枠の左上を、画面内に収めた窓の原点からの相対位置へ置く。
         animWrap?.let { wrap ->
             val current = wrap.layoutParams as? FrameLayout.LayoutParams
             if (current == null || current.width != frameW || current.height != frameH ||
-                current.leftMargin != extraLeft || current.topMargin != extraTop
+                current.leftMargin != extraLeft || current.topMargin != extraTop ||
+                current.gravity != (Gravity.TOP or Gravity.LEFT)
             ) {
+                // 画面端の移動では窓が静止したまま表示枠だけが動く場合もある。
+                bodyWindowBounds = null
                 val lp = current ?: FrameLayout.LayoutParams(frameW, frameH)
+                lp.gravity = Gravity.TOP or Gravity.LEFT
                 lp.width = frameW
                 lp.height = frameH
                 lp.leftMargin = extraLeft
@@ -7930,6 +7925,7 @@ class MascotService : Service() {
         val loc = IntArray(2)
         try {
             root.getLocationOnScreen(loc)
+            root.getLocationInWindow(bodyWindowLocation)
         } catch (_: Exception) {
             return
         }
@@ -7947,6 +7943,12 @@ class MascotService : Service() {
         sb.append(" logical=(").append(logicalX).append(',').append(logicalY).append(')')
             .append(" logicalDelta=(").append(loc[0] - logicalX)
             .append(',').append(loc[1] - logicalY).append(')')
+        animWrap?.let { wrap ->
+            val frameX = loc[0] - bodyWindowLocation[0] + wrap.left
+            val frameY = loc[1] - bodyWindowLocation[1] + wrap.top
+            sb.append(" frameDelta=(").append(frameX - mascotScreenX())
+                .append(',').append(frameY - mascotScreenY()).append(')')
+        }
         fun appendActual(name: String, view: View?, params: WindowManager.LayoutParams?) {
             if (view == null || !view.isAttachedToWindow) return
             val vl = IntArray(2)
@@ -9558,7 +9560,7 @@ class MascotService : Service() {
         }
         container.addView(
             gesture,
-            FrameLayout.LayoutParams(dp(48), dp(48))
+            FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.LEFT)
         )
         touchView = gesture
         layoutGestureView()
@@ -9568,7 +9570,7 @@ class MascotService : Service() {
      * 判定ビューを表示枠・現在の状態に合わせて窓内に配置する。
      * 窓内座標で計算するため、本体の画面位置には依存しない（サイズ変更・状態切替の
      * たびに applyWindowGeometry 経由でも再計算される。座標はグロー余白
-     * （extraLeftPx/extraTopPx）ぶんを加えた窓内座標で、判定矩形の画面上の
+     * （表示枠の実オフセット）ぶんを加えた窓内座標で、判定矩形の画面上の
      * 位置は余白導入前と一致する）。
      */
     private fun layoutGestureView() {
@@ -9613,6 +9615,8 @@ class MascotService : Service() {
         // 96px→97px）。広げた場合に限れば、79px の例でも右端は
         // 基礎枠の 73px に固定され、1746 の修正（縮みの解消）は
         // そのまま保たれる。
+        val frameLeft = frameLeftInWindow()
+        val frameTop = frameTopInWindow()
         val baseRectLeft = rect[0]
         var tailgazeWidened = false
         if (!releaseExpandedActive && tailgazeVisible) {
@@ -9626,11 +9630,11 @@ class MascotService : Service() {
         val h = overlayHeightPx()
         // 基礎枠（従来式）: 左端と幅をそれぞれ切り捨て、クランプ後の
         // 左端に幅を足した右端までをここで確定する。
-        val baseLeftPx = (extraLeftPx() + (baseRectLeft * w + artworkOffsetX)).toInt()
+        val baseLeftPx = (frameLeft + (baseRectLeft * w + artworkOffsetX)).toInt()
         val baseWidth = ((rect[2] - baseRectLeft) * w).toInt().coerceAtLeast(1)
-        // クランプ上限は窓座標（グロー余白ぶん左へずれた表示枠の右端まで）
-        val baseRightPx = baseLeftPx.coerceIn(0, extraLeftPx() + w - baseWidth) + baseWidth
-        val frameLeftPx = (extraLeftPx() + (rect[0] * w + artworkOffsetX)).toInt()
+        // クランプ上限は窓内の表示枠の右端まで。
+        val baseRightPx = baseLeftPx.coerceIn(0, frameLeft + w - baseWidth) + baseWidth
+        val frameLeftPx = (frameLeft + (rect[0] * w + artworkOffsetX)).toInt()
         // 広げたときだけ右端を基礎枠に固定して幅を引き直し、
         // 広げていないときは基礎枠の幅そのものを使う（親コミットと
         // 完全一致）。
@@ -9659,9 +9663,9 @@ class MascotService : Service() {
             )
         } else {
             Pair(
-                frameLeftPx.coerceIn(0, extraLeftPx() + w - newWidth),
-                (extraTopPx() + (rect[1] * h + artworkOffsetY))
-                    .toInt().coerceIn(0, extraTopPx() + h - newHeight)
+                frameLeftPx.coerceIn(0, frameLeft + w - newWidth),
+                (frameTop + (rect[1] * h + artworkOffsetY))
+                    .toInt().coerceIn(0, frameTop + h - newHeight)
             )
         }
         val lp = (view.layoutParams as? FrameLayout.LayoutParams)
@@ -9748,8 +9752,7 @@ class MascotService : Service() {
         baseHeightPx.takeIf { it > 0 } ?: mascotHeightPx(overlayWidthPx())
 
     /** 通常表示枠を基準に、画面内の論理座標を確定する。 */
-    private fun setLogicalPosition(x: Int, y: Int) {
-        val screen = realScreenSize()
+    private fun setLogicalPosition(x: Int, y: Int, screen: Point = realScreenSize()) {
         logicalX = x.coerceIn(0, (screen.x - overlayWidthPx()).coerceAtLeast(0))
         logicalY = y.coerceIn(0, (screen.y - overlayHeightPx()).coerceAtLeast(0))
         positionInitialized = true
@@ -9762,11 +9765,12 @@ class MascotService : Service() {
         offsetY: Float = artworkOffsetY
     ) {
         if (overlayParams == null) return
-        setLogicalPosition(x, y)
+        val screen = realScreenSize()
+        setLogicalPosition(x, y, screen)
         if (offsetX != artworkOffsetX || offsetY != artworkOffsetY) {
             applyArtworkOffset(offsetX, offsetY)
         }
-        applyWindowGeometry()
+        applyWindowGeometry(screen)
     }
 
     private fun dragOverlayBy(dx: Int, dy: Int) {
