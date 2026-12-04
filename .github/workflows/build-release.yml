@@ -27,15 +27,9 @@ name: build-release
 
 on:
   workflow_dispatch:
-    inputs:
-      upload-v3952:
-        description: Upload the verified v3.9.52 APK from its completed build to the release draft
-        type: boolean
-        default: false
 
 jobs:
   build-release:
-    if: ${{ !inputs.upload-v3952 }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -208,30 +202,3 @@ jobs:
           name: myuchan-mascot-signed
           path: app/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-
-  upload-v3952:
-    if: ${{ inputs.upload-v3952 && github.repository == 'hid4ro/myuchan-mascot' && github.ref == 'refs/heads/fix/release-contact-v3950' }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: write
-    steps:
-      - name: Download the verified build artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: myuchan-mascot-signed
-          run-id: 47261331628
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/v3952
-
-      - name: Upload the matching APK to the release draft
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/v3952"
-          mv app-debug.apk myuchan_mascot_v3952.apk
-          echo '0e9d10c17fc3400b819206c304a6d1be84a11b7fab759f2a8ba250ed48f70b39  myuchan_mascot_v3952.apk' | sha256sum --check -
-          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/468664694" --jq '.tag_name + "/" + (.draft | tostring)')" = 'v3.9.52/true'
-          gh release upload v3.9.52 myuchan_mascot_v3952.apk --repo "$GITHUB_REPOSITORY"
