@@ -2179,10 +2179,22 @@ class MascotService : Service() {
     private val relayWaitingIds = LinkedHashSet<String>()
     /** 読み取りの実行中フラグ（ポーリングの重なり防止）。 */
     private var relayFetchRunning = false
+    /** 最終同期時刻（sub 2120、F-A）。最後に GET /state が成功した
+     *  時刻を SystemClock.elapsedRealtime 基準で保持する（壁時計
+     *  ではなく単調時計なので、端末の時計変更で狂わない）。
+     *  -1 は未同期（初回取得前）。信号の行ごとの updated_at では
+     *  なく「アプリが中継と最後に同期できた時刻」が基準。
+     *  承認（approval）行は Worker 側で期限なし（sub 2126 の決定）
+     *  だが、アプリが中継に届かなくなれば受信済みの信号も
+     *  3分で非表示にする（F7 のアプリ側の期限切れ処理）。 */
+    private var relayLastSyncElapsedMs = -1L
     /** 10秒ポーリング＋起動時照合。取得自体は別スレッドで行い、
-     *  結果だけメインスレッドへ戻す（NetworkOnMainThread 回避）。 */
+     *  結果だけメインスレッドへ戻す（NetworkOnMainThread 回避）。
+     *  取得の前に期限切れの掃き出しを行う（取得スレッドが詰まって
+     *  完了ハンドラが来ない回でも、10秒ごとに掃き出される）。 */
     private val glowRelayPollRunnable = object : Runnable {
         override fun run() {
+            expireStaleRelaySignals()
             fetchGlowRelayState()
             handler.postDelayed(this, GLOW_RELAY_POLL_INTERVAL_MS)
         }
@@ -3708,8 +3720,12 @@ class MascotService : Service() {
     // ---------- subtask 1961 (v3.9.43): グロー信号の中継読み取り ----------
 
     /** 中継の状態を取得する（別スレッド）。結果はメインスレッドで
-     *  反映する。取得に失敗した回は何も変えない（直前の状態を維持し、
-     *  中継の一時的な到達不能で赤・黄が落ちるのを防ぐ）。 */
+     *  反映する。成功時は最終同期時刻を進める（信号の内容が変わら
+     *  なくても同期は成立しているため、期限の起点は毎回更新する）。
+     *  取得に失敗した回は直前の状態を維持するが、最終同期から
+     *  3分を超えていれば中継由来の信号を消す（sub 2120、F-A。
+     *  一時的な到達不能では赤・黄を落とさないが、死んだ中継の
+     *  古い信号をいつまでも表示し続けない）。 */
     private fun fetchGlowRelayState() {
         if (relayFetchRunning) return
         relayFetchRunning = true
@@ -3717,7 +3733,12 @@ class MascotService : Service() {
             val fetched = fetchGlowRelayStateOnce()
             handler.post {
                 relayFetchRunning = false
-                if (fetched != null) applyGlowRelayState(fetched)
+                if (fetched != null) {
+                    relayLastSyncElapsedMs = SystemClock.elapsedRealtime()
+                    applyGlowRelayState(fetched)
+                } else {
+                    expireStaleRelaySignals()
+                }
             }
         }.apply {
             name = "glow-relay-fetch"
@@ -3807,7 +3828,13 @@ class MascotService : Service() {
      *  変わった時だけ refreshEffect でグローを再解決する。再起動直後
      *  の初回取得でもここを通るため、赤・黄が復元される。glowView が
      *  まだ無い時（showOverlay 前）は refreshEffect が何もせず、
-     *  showOverlay 内の refreshEffect で再解決される。 */
+     *  showOverlay 内の refreshEffect で再解決される。
+     *  なお応答の signals は Worker 側で行単位の TTL による選別済み
+     *  のものとして扱う（sub 2126 の決定）。Worker の stale フラグや
+     *  行ごとの updated_at でアプリ側がさらに落とすことはしない。
+     *  承認行は Worker 側で期限なしのため、stale:true の応答に承認
+     *  行が含まれていればそれは生きた承認として表示する。アプリ側
+     *  の期限切れは最終同期時刻だけを見る（expireStaleRelaySignals）。 */
     private fun applyGlowRelayState(
         fetched: Pair<Set<String>, Set<String>>
     ) {
@@ -3817,6 +3844,42 @@ class MascotService : Service() {
         relayApprovalIds.addAll(approval)
         relayWaitingIds.clear()
         relayWaitingIds.addAll(waiting)
+        refreshEffect()
+    }
+
+    // ---------- subtask 2120 (F-A): 中継信号のアプリ側期限切れ ----------
+
+    /** 最終同期から GLOW_RELAY_STALE_AFTER_MS を超えたかを判定する
+     *  純粋述語（JVM 切り出し検証用に時刻を引数で受ける）。
+     *  境界は「3分超えたら」なのでちょうど 180,000ms は期限切れに
+     *  しない（> で比較する）。未同期（lastSyncElapsedMs < 0）は
+     *  期限切れにしない（初回取得前は集合が空で消すものが無い）。 */
+    private fun isRelaySyncStale(
+        lastSyncElapsedMs: Long,
+        nowElapsedMs: Long
+    ): Boolean =
+        lastSyncElapsedMs >= 0 &&
+            nowElapsedMs - lastSyncElapsedMs > GLOW_RELAY_STALE_AFTER_MS
+
+    /** 最終同期から3分を超えた中継由来の信号を非表示にする。
+     *  対象は中継由来の集合（relayApprovalIds／relayWaitingIds）
+     *  だけで、通知リスナー由来などローカルの集合には触らない。
+     *  集合が既に空の時は何もしない（ログも出さないため、期限切れ
+     *  のままポーリングが続いてもログが膨れない）。消した時だけ
+     *  refreshEffect でグローを再解決する。 */
+    private fun expireStaleRelaySignals() {
+        if (relayApprovalIds.isEmpty() && relayWaitingIds.isEmpty()) return
+        if (!isRelaySyncStale(
+                relayLastSyncElapsedMs,
+                SystemClock.elapsedRealtime()
+            )
+        ) return
+        relayApprovalIds.clear()
+        relayWaitingIds.clear()
+        Log.w(
+            "MascotService",
+            "glow relay signals expired: last sync more than 3 min ago"
+        )
         refreshEffect()
     }
 
@@ -14110,13 +14173,17 @@ class MascotService : Service() {
          *  信号の kind 語彙（書き込み側＝エージェント側と共有）:
          *  "approval"＝承認待ち・ブラウザ「対応が必要」（赤）、
          *  "waiting"＝対応待ち（黄）。未知の kind は無視する。
-         *  失敗時は直前の状態を維持し、グローは消さない（中継の
-         *  一時的な到達不能で赤が落ちるのを防ぐ）。
+         *  失敗時は直前の状態を維持するが、最終同期から 3分を超えて
+         *  いれば中継由来の信号は消す（sub 2120、F-A）。
          *  Cloudflare のエッジは既定の UA だと弾くことがあるため
          *  （sub 1961 第3工程の実測）、明示の UA を付ける。 */
         private const val GLOW_RELAY_URL =
             "https://glow-relay.hid4ro.workers.dev/state"
         private const val GLOW_RELAY_POLL_INTERVAL_MS = 10_000L
+        /** アプリ側の信号期限（sub 2120、F-A／設計書 (B)(vi)）。
+         *  最終同期時刻からこの時間を超えた中継由来の信号は非表示に
+         *  する。値は F7 の期限と同じ 3分（180,000ms）。 */
+        private const val GLOW_RELAY_STALE_AFTER_MS = 180_000L
         private const val GLOW_RELAY_CONNECT_TIMEOUT_MS = 5_000
         private const val GLOW_RELAY_READ_TIMEOUT_MS = 5_000
         /** 軽いリトライ（第3工程の実測で初回接続の切断が1回あった）。 */

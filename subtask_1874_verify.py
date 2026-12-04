@@ -1082,9 +1082,9 @@ def main():
         and "handler.post {" in function(code, "fetchGlowRelayState"),
     )
     check(
-        "中継読み取り: 取得失敗時は apply せず直前状態を維持する",
-        "if (fetched != null) applyGlowRelayState(fetched)"
-        in function(code, "fetchGlowRelayState"),
+        "中継読み取り: 取得失敗時は apply せず直前状態を維持する（3分以内）",
+        "applyGlowRelayState(fetched)" in function(code, "fetchGlowRelayState")
+        and "expireStaleRelaySignals()" in function(code, "fetchGlowRelayState"),
     )
     check(
         "中継読み取り: 承認（赤）の判定に中継の承認集合が入る",
