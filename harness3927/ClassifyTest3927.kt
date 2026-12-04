@@ -139,6 +139,25 @@ val TASK_CARD_GUARD_WORDS =
 val TASK_CARD_GUARD_WORDS_EN =
     listOf("Browser", "Running", "Completed", "Failed")
 
+val REQUIREMENT_DISPLAY_MENTION = run {
+    // 引用助詞「と」と表示動詞の間は、表示内容を指す主語と
+    // 頻度・場所・書式の修飾句を受ける。「鍵が」など別の主語は受けない。
+    val spaces = "[ \t　]*"
+    val displaySubject =
+        "(?:赤字|文字|文言|警告(?:文|メッセージ)?|(?:エラー|注意|通知|案内)?メッセージ|通知文|テキスト)が$spaces"
+    val frequency = "(?:(?:何度|何回|幾度|数回)も|何回か|繰り返し|時々|ときどき|毎回|常に|再度)"
+    val screen = "[a-zA-Z0-9０-９ァ-ヶー一-龯]*(?:画面|ウィンドウ|ダイアログ|ページ|パネル)"
+    val screenArea = "(?:${screen}の)?(?:中央|真ん中|上|下|左|右|左上|左下|右上|右下)(?:の?隅|端|部)?"
+    val position = "(?:$screenArea|$screen|ここ|そこ)(?:に|で)"
+    val format = "(?:赤字|黒字|青字|太字|斜体|(?:赤い|黒い|青い|白い|大きな|小さな)?文字|" +
+        "英語|日本語|吹き出し|ポップアップ)(?:で|に)"
+    val manner = "(?:(?:とても|より|もっと|少し)?(?:大きく|小さく)|はっきり|目立つように)"
+    val modifiers = "(?:(?:$frequency|$position|$format|$manner)$spaces)*+"
+    val verb = "(?:表示(?:され|する|し(?:ます|ました|た|て|ない|ません))|" +
+        "言(?:われ|って|った|います|いました|う))"
+    Regex("が必要です[、 \t　]*と$spaces$modifiers(?:$displaySubject$modifiers)?$verb")
+}
+
 fun parseSpecialTag(text: String): SpecialTag? {
     val words = listOf(
         "承認待ち" to SPECIAL_APPROVAL_START,
@@ -534,8 +553,9 @@ fun isBrowserActionStatusCard(title: String, body: String): Boolean {
             // が、ログインが必要です。」は、後半の節が実際の対
             // 応要件。マーカーより前にある「が必要です」は表示
             // 内容そのもののため言及のまま。
-            if (mentionMarkers.any { s.contains(it) }) {
-                if (hasSeparateRequirementClause(s)) {
+            val requirementMentions = REQUIREMENT_DISPLAY_MENTION.findAll(s).toList()
+            if (requirementMentions.isNotEmpty() || mentionMarkers.any { s.contains(it) }) {
+                if (hasSeparateRequirementClause(s, requirementMentions)) {
                     hasActionSentence = true
                 } else {
                     hasExampleSentence = true
@@ -567,33 +587,14 @@ fun removeQuotedParts(line: String): String? {
         '「' to '」', '『' to '』', '"' to '"', '“' to '”',
         '‘' to '’', '\'' to '\''
     )
-    // 単語内のアポストロフィ（前が英字・数字で後が英字の '）。
-    // Don't（n'…'t）・Tom's（m'…'s）・80's（0'…'s）が該当する。
-    // 引用符の開き（前が文頭・空白・句読点）や閉じ（後が文末・
-    // 空白・句読点）はここに当たらない。
-    // v3.9.41 (subtask 2267): アポストロフィ判定は英数字の単語
-    // 内に絞る（Codex 6回目レビュー指摘1）。日本語の文字（かな・
-    // 漢字）も isLetter() に当たるため、従来の判定では閉じる '
-    // の前後が日本語の文字（'続行'ボタンの「行」「ボ」）の場合
-    // まで単語内のアポストロフィ扱いになり、閉じ引用符が認識
-    // されず行全体が null（引用の疑い）になっていた。英字は
-    // ASCII の a-z・A-Z に絞り、数字は従来どおり前だけに許す。
-    // Don't・Tom's・80's の短縮形・所有格は引き続き通す。
-    // 閉じる ' の直後に英字が続く形（'Continue'button のよう
-    // な空白なしの連結）は、区別がつかないため引き続きアポス
-    // トロフィ扱いになる点は既知の制限（通知文面では実例なし）。
-    // v3.9.42 (subtask 2268): 単語内判定はラテン文字も扱う（Codex 7回目
-    // レビュー指摘4）。「L'écran」の L と é の間の ' は単語内のアポス
-    // トロフィ。対象は ASCII 英字に加え、アクセント付きラテン文字
-    // （U+00C0〜U+00FF・U+0100〜U+017F）とする。かな・漢字は含めない
-    // ため、「'続行'ボタン」の閉じ引用符の判定は従来どおり。
+    // Don't・Tom's・80's や L'écran の ' は単語内のアポストロフィ。
+    // 英字・ラテン文字と、日本語のラベルに続く「'ボタン」を区別する。
     fun isLatinLetter(ch: Char): Boolean {
         return ch in 'a'..'z' || ch in 'A'..'Z' ||
             ch in '\u00C0'..'\u00D6' || ch in '\u00D8'..'\u00F6' ||
             ch in '\u00F8'..'\u00FF' || ch in '\u0100'..'\u017F'
     }
     fun isApostrophe(index: Int): Boolean {
-        if (line[index] != '\'') return false
         if (index <= 0 || index >= line.length - 1) return false
         val prev = line[index - 1]
         val next = line[index + 1]
@@ -601,35 +602,26 @@ fun removeQuotedParts(line: String): String? {
         val nextIsWordChar = isLatinLetter(next)
         return prevIsWordChar && nextIsWordChar
     }
+    val labelSuffix = Regex(
+        "buttons?|links?|labels?|menus?|tabs?|icons?|checkbox(?:es)?", RegexOption.IGNORE_CASE
+    )
     val out = StringBuilder()
     val stack = mutableListOf<Char>()
     var i = 0
     while (i < line.length) {
         val ch = line[i]
         if (ch == '\'' && isApostrophe(i)) {
-            // v3.9.43 (subtask 2269): 引用の内側で、行の最後の '
-            // の場合は閉じ引用符として扱う（Codex 8回目レビュー
-            // 指摘7）。「'Confirmé'button」のように、閉じる '
-            // の直後に英字が空白なしで続く形はアポストロフィと
-            // 区別がつかないが、引用が開いている状態でそれが
-            // 最後の ' なら、閉じる以外に解釈がない。内側の短縮
-            // 形（「'Don't ask again'」の Don't）は最後の ' で
-            // はないため従来どおりアポストロフィとして扱う。
-            // 既知の制限だった「'Continue'button」も同じ形で
-            // 閉じ引用符になる。
-            if (stack.isNotEmpty() && stack.last() == '\'' &&
-                line.indexOf('\'', i + 1) < 0
-            ) {
-                stack.removeAt(stack.size - 1)
+            // 'Continue'button は、直後に独立した UI 名詞があるため
+            // 引用を閉じる。単語内の ' は行末近くでもスタックを動かさない。
+            val suffix = if (stack.lastOrNull() == '\'') labelSuffix.matchAt(line, i + 1) else null
+            val closesLabel = suffix != null && line.getOrNull(suffix.range.last + 1).let {
+                it == null || (!isLatinLetter(it) && !it.isDigit())
+            }
+            if (!closesLabel) {
+                if (stack.isEmpty()) out.append(ch)
                 i++
                 continue
             }
-            // 単語内のアポストロフィは引用符ではない。引用の外側
-            // ではそのまま残し、引用の内側では除去対象の文字として
-            // 無視する（スタックを動かさない）。
-            if (stack.isEmpty()) out.append(ch)
-            i++
-            continue
         }
         if (stack.isEmpty()) {
             val close = openToClose[ch]
@@ -655,68 +647,29 @@ fun removeQuotedParts(line: String): String? {
     return out.toString()
 }
 
-fun hasSeparateRequirementClause(sentence: String): Boolean {
-    val displayMentionMarkers = listOf(
-        "と表示され", "と言われ", "という表示", "とのこと",
-        "って言", "と言って"
-    )
-    // v3.9.43 (subtask 2269): 表示の修飾句と動詞の活用を認識する
-    // （Codex 8回目レビュー指摘5・6）。修飾語は「で」「く」「に」
-    // で終わる副詞的な句（「赤字で」「赤い文字で」「大きく」「画面
-    // の中央に」「とても大きく」）に限り、文字数だけでは許容しな
-    // い。「鍵が」のような表示内容でない名詞＋がは拾わず、赤のま
-    // まにする。表示を表す名詞（「赤字」「文字」「文言」）＋がの
-    // 形だけは、要件そのものの表示のため対象にする。動詞は活用形
-    // （「表示します」「表示した」「表示して」「言います」「言っ
-    // た」）も拾う。「表示され」は「表示されます」「表示される」
-    // の語幹としても働く。
-    val displayVerbAfterTo =
-        Regex("^と(([^、。]{0,8}(で|く|に))|((赤字|文字|文言)が))?(表示され|表示する|表示します|表示した|表示して|言われ|言って|言います|言った)")
+fun hasSeparateRequirementClause(
+    sentence: String,
+    requirementMentions: List<MatchResult>
+): Boolean {
+    val displayMentionMarkers = Regex("と表示され|と言われ|という表示|とのこと|って言|と言って")
+    val directMention = displayMentionMarkers.find(sentence)
+    val firstMentionEnd = listOfNotNull(
+        directMention?.range?.last,
+        requirementMentions.firstOrNull()?.range?.last
+    ).minOrNull()?.plus(1) ?: return false
     val clauseSeparators = listOf("が", "けど", "けれど", "しかし", "、")
-    for (marker in displayMentionMarkers) {
-        var from = 0
-        while (true) {
-            val markerAt = sentence.indexOf(marker, from)
-            if (markerAt < 0) break
-            val after = markerAt + marker.length
-            var reqAt = sentence.indexOf("が必要です", after)
-            while (reqAt >= 0) {
-                // v3.9.41 (subtask 2267): 「が必要です」の候補自体が
-                // 表示・伝聞の内容に含まれる場合は、独立した要件として
-                // 数えない（Codex 6回目レビュー指摘3）。「ログインが
-                // 必要ですと表示されます」のように、要件の直後に表示・
-                // 伝聞のマーカーが続く場合は、その要件は表示内容そのも
-                // ので、直前の「と表示され」との間に節の区切りがあって
-                // も実際の対応ではない。直後の「、」は挟まってもよい
-                // （「が必要です、と表示されます」）。別の節の表示
-                // （「が必要です、画面にエラーと表示されます」）は直後
-                // ではないため対象外。除外した候補は飛ばし、次の「が
-                // 必要です」を探す（表示内容の要件の後に独立した要件が
-                // あれば、そちらは赤になる）。
-                val afterReq = sentence.substring(reqAt + "が必要です".length)
-                    .trimStart('、', ' ', '　')
-                if (displayMentionMarkers.any { afterReq.startsWith(it) }) {
-                    reqAt = sentence.indexOf("が必要です", reqAt + 1)
-                    continue
-                }
-                // v3.9.42 (subtask 2268): 要件の直後に表示動詞が続く場合、
-                // 引用助詞「と」と表示動詞の間に短い修飾語（「赤字で」「大き
-                // く」など）が挟まっても表示内容として扱う（Codex 7回目レ
-                // ビュー・赤の確認候補）。「ログインが必要ですと赤字で表示
-                // されます」は表示内容そのもののため赤にしない。読点の後に
-                // 別の節が続く形は直後ではないため対象外（従来どおり）。
-                if (displayVerbAfterTo.containsMatchIn(afterReq)) {
-                    reqAt = sentence.indexOf("が必要です", reqAt + 1)
-                    continue
-                }
-                val between = sentence.substring(after, reqAt)
-                if (clauseSeparators.any { between.contains(it) }) {
-                    return true
-                }
-                reqAt = sentence.indexOf("が必要です", reqAt + 1)
-            }
-            from = markerAt + 1
+    val requirement = "が必要です"
+    var reqAt = sentence.indexOf(requirement, if (directMention == null) 0 else firstMentionEnd)
+    while (reqAt >= 0) {
+        val afterReq = sentence.substring(reqAt + requirement.length).trimStart('、', ' ', '　')
+        val isMentioned = requirementMentions.any { it.range.first == reqAt } ||
+            displayMentionMarkers.matchAt(afterReq, 0) != null
+        if (!isMentioned && (reqAt < firstMentionEnd ||
+                clauseSeparators.any { sentence.substring(firstMentionEnd, reqAt).contains(it) })
+        ) {
+            return true
         }
+        reqAt = sentence.indexOf(requirement, reqAt + requirement.length)
     }
     return false
 }
@@ -1199,16 +1152,17 @@ object DedupeSim {
 
 }
 
+private var passed = 0
+private var failed = 0
+
 fun check(name: String, actual: Boolean, expected: Boolean) {
-    val ok = actual == expected
-    println((if (ok) "PASS" else "FAIL") + " " + name + " -> " + actual + " (expected " + expected + ")")
-    if (!ok) kotlin.system.exitProcess(1)
+    checkEq(name, actual, expected)
 }
 
 fun checkEq(name: String, actual: Any?, expected: Any?) {
     val ok = actual == expected
     println((if (ok) "PASS" else "FAIL") + " " + name + " -> " + actual + " (expected " + expected + ")")
-    if (!ok) kotlin.system.exitProcess(1)
+    if (ok) passed++ else failed++
 }
 
 fun main() {
@@ -2102,5 +2056,40 @@ fun main() {
         classifyNotification("ブラウザ", "対応が必要です\n画面にはエラーと表示されますが、ログインが必要ですと赤字が表示されます。"),
         KIND_BROWSER)
 
+    // ---- Codex 9回目レビュー: 引用の後ろの表示内容・位置・頻度・活用 ----
+    val neededLead = "対応が必要です\n画面にはエラーと表示されますが、"
+    checkEq("display with a frequency modifier is browser not action",
+        classifyNotification("ブラウザ", neededLead + "時々ログインが必要ですと何度も表示されます。"),
+        KIND_BROWSER)
+    checkEq("a key displayed in the center does not make the requirement a quote",
+        classifyNotification("ブラウザ", neededLead + "ログインが必要ですと鍵が中央に表示されます。"),
+        KIND_BROWSER_ACTION)
+    checkEq("a warning displaying the requirement is browser not action",
+        classifyNotification("ブラウザ", neededLead + "時々ログインが必要ですと警告が表示されます。"),
+        KIND_BROWSER)
+    checkEq("a message displaying the requirement is browser not action",
+        classifyNotification("ブラウザ", neededLead + "時々ログインが必要ですとメッセージが表示されます。"),
+        KIND_BROWSER)
+    checkEq("display at the upper right of the login screen is browser not action",
+        classifyNotification("ブラウザ", neededLead + "時々ログインが必要ですとログイン画面の右上に表示されます。"),
+        KIND_BROWSER)
+    checkEq("display in red with a polite past verb is browser not action",
+        classifyNotification("ブラウザ", neededLead + "時々ログインが必要ですと赤字で表示しました。"),
+        KIND_BROWSER)
+    checkEq("display with frequency and position needs no preceding display marker",
+        classifyNotification("ブラウザ", "対応が必要です\nログインが必要ですと何度も右上に表示されます。"),
+        KIND_BROWSER)
+    checkEq("a display noun and a location can both follow the quoted requirement",
+        classifyNotification("ブラウザ", neededLead + "ログインが必要ですと警告が中央に表示されます。"),
+        KIND_BROWSER)
+    checkEq("a real requirement after a modified display stays browser_action",
+        classifyNotification("ブラウザ", "対応が必要です\nログインが必要ですと赤字で表示しましたが、再登録が必要です。"),
+        KIND_BROWSER_ACTION)
+    checkEq("a real requirement before a modified display stays browser_action",
+        classifyNotification("ブラウザ", "対応が必要です\n本人確認が必要です、ログインが必要ですと赤字で表示しました。"),
+        KIND_BROWSER_ACTION)
+
+    println("TOTAL: ${passed + failed} / PASS: $passed / FAIL: $failed")
+    if (failed > 0) kotlin.system.exitProcess(1)
     println("ALL PASS")
 }

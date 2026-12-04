@@ -8,11 +8,13 @@ parseNotificationSpecial が、本文が空でない場合に parseApprovalNotic
 既存の分類（通常／作業中／ブラウザ／対応必須／完了／失敗／UNKNOWN_TASK／
 タグ方式の承認開始／ダウンロード完了）が壊れていないことを確認する。
 切り出し方式は harness1142 と同じ（現行ソースから機械的に切り出す）。"""
-import sys
+from pathlib import Path
 
-SRC = "/home/hatch/workspace/mascot-apk-1473/app/app/src/main/java/jp/hiromu/myuchan/mascot/MascotService.kt"
-OUT = "/home/hatch/workspace/mascot-apk-1473/harness3927/ClassifyTest3927.kt"
-lines = open(SRC, encoding="utf-8").read().splitlines()
+HARNESS = Path(__file__).resolve().parent
+SOURCE_DIR = HARNESS.parent / "app/app/src/main/java/jp/hiromu/myuchan/mascot"
+SRC = SOURCE_DIR / "MascotService.kt"
+OUT = HARNESS / "ClassifyTest3927.kt"
+lines = SRC.read_text(encoding="utf-8").splitlines()
 
 
 def find_block(start_pred, end_pred):
@@ -119,6 +121,10 @@ for name in ("BROWSER_SUCCESS_HEADER", "BROWSER_FAILURE_HEADER",
     )))
 parts.append(lines_from("val TASK_CARD_GUARD_WORDS =", 2))
 parts.append(lines_from("val TASK_CARD_GUARD_WORDS_EN =", 2))
+parts.append(dedent(find_block(
+    lambda ln: "val REQUIREMENT_DISPLAY_MENTION =" in ln,
+    lambda ln: ln == "        }",
+)))
 
 # ---- 関数 ----
 for name in ("parseSpecialTag", "downloadSpecial", "parseNotificationSpecial",
@@ -140,8 +146,8 @@ parts.append(dedent(find_block(
 body = "\n\n".join("\n".join(p) for p in parts)
 
 # ---- SpeechListener の sticky／墓標（subtask 1264、P2-1） ----
-SL_SRC = "/home/hatch/workspace/mascot-apk-1473/app/app/src/main/java/jp/hiromu/myuchan/mascot/SpeechListener.kt"
-sl_lines = open(SL_SRC, encoding="utf-8").read().splitlines()
+SL_SRC = SOURCE_DIR / "SpeechListener.kt"
+sl_lines = SL_SRC.read_text(encoding="utf-8").splitlines()
 
 
 def sl_extract_fun(name):
@@ -198,16 +204,17 @@ dd_parts.append(["}"])
 body += "\n\n" + "\n\n".join("\n".join(p) for p in dd_parts)
 
 test = r'''
+private var passed = 0
+private var failed = 0
+
 fun check(name: String, actual: Boolean, expected: Boolean) {
-    val ok = actual == expected
-    println((if (ok) "PASS" else "FAIL") + " " + name + " -> " + actual + " (expected " + expected + ")")
-    if (!ok) kotlin.system.exitProcess(1)
+    checkEq(name, actual, expected)
 }
 
 fun checkEq(name: String, actual: Any?, expected: Any?) {
     val ok = actual == expected
     println((if (ok) "PASS" else "FAIL") + " " + name + " -> " + actual + " (expected " + expected + ")")
-    if (!ok) kotlin.system.exitProcess(1)
+    if (ok) passed++ else failed++
 }
 
 fun main() {
@@ -1101,10 +1108,45 @@ fun main() {
         classifyNotification("ブラウザ", "対応が必要です\n画面にはエラーと表示されますが、ログインが必要ですと赤字が表示されます。"),
         KIND_BROWSER)
 
+    // ---- Codex 9回目レビュー: 引用の後ろの表示内容・位置・頻度・活用 ----
+    val neededLead = "対応が必要です\n画面にはエラーと表示されますが、"
+    checkEq("display with a frequency modifier is browser not action",
+        classifyNotification("ブラウザ", neededLead + "時々ログインが必要ですと何度も表示されます。"),
+        KIND_BROWSER)
+    checkEq("a key displayed in the center does not make the requirement a quote",
+        classifyNotification("ブラウザ", neededLead + "ログインが必要ですと鍵が中央に表示されます。"),
+        KIND_BROWSER_ACTION)
+    checkEq("a warning displaying the requirement is browser not action",
+        classifyNotification("ブラウザ", neededLead + "時々ログインが必要ですと警告が表示されます。"),
+        KIND_BROWSER)
+    checkEq("a message displaying the requirement is browser not action",
+        classifyNotification("ブラウザ", neededLead + "時々ログインが必要ですとメッセージが表示されます。"),
+        KIND_BROWSER)
+    checkEq("display at the upper right of the login screen is browser not action",
+        classifyNotification("ブラウザ", neededLead + "時々ログインが必要ですとログイン画面の右上に表示されます。"),
+        KIND_BROWSER)
+    checkEq("display in red with a polite past verb is browser not action",
+        classifyNotification("ブラウザ", neededLead + "時々ログインが必要ですと赤字で表示しました。"),
+        KIND_BROWSER)
+    checkEq("display with frequency and position needs no preceding display marker",
+        classifyNotification("ブラウザ", "対応が必要です\nログインが必要ですと何度も右上に表示されます。"),
+        KIND_BROWSER)
+    checkEq("a display noun and a location can both follow the quoted requirement",
+        classifyNotification("ブラウザ", neededLead + "ログインが必要ですと警告が中央に表示されます。"),
+        KIND_BROWSER)
+    checkEq("a real requirement after a modified display stays browser_action",
+        classifyNotification("ブラウザ", "対応が必要です\nログインが必要ですと赤字で表示しましたが、再登録が必要です。"),
+        KIND_BROWSER_ACTION)
+    checkEq("a real requirement before a modified display stays browser_action",
+        classifyNotification("ブラウザ", "対応が必要です\n本人確認が必要です、ログインが必要ですと赤字で表示しました。"),
+        KIND_BROWSER_ACTION)
+
+    println("TOTAL: ${passed + failed} / PASS: $passed / FAIL: $failed")
+    if (failed > 0) kotlin.system.exitProcess(1)
     println("ALL PASS")
 }
 '''
 
 out = body + "\n" + test
-open(OUT, "w", encoding="utf-8").write(out)
-print("written " + OUT)
+OUT.write_text(out, encoding="utf-8")
+print(f"written {OUT}")

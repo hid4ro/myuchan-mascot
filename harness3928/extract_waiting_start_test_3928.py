@@ -7,8 +7,9 @@
 """
 import pathlib
 
-SRC = pathlib.Path.home() / "workspace/mascot-apk/app/app/src/main/java/jp/hiromu/myuchan/mascot/MascotService.kt"
-OUT = pathlib.Path.home() / "workspace/mascot-apk/harness3928/WaitingStartTest3928.kt"
+HARNESS = pathlib.Path(__file__).resolve().parent
+SRC = HARNESS.parent / "app/app/src/main/java/jp/hiromu/myuchan/mascot/MascotService.kt"
+OUT = HARNESS / "WaitingStartTest3928.kt"
 lines = SRC.read_text(encoding="utf-8").splitlines()
 
 
@@ -296,6 +297,40 @@ fun main() {
     // 7の変形：アクセント付き文字を含む引用ラベル（内側にアポストロフィ
     // がある形）でも、閉じ引用符が認識されて発火する。
     check("行単位: アクセント付き引用ラベルでも発火する", "対応待ちです\\n'L'écran'ボタンの確認をお願いします。", true)
+
+    // --- Codex 9回目レビュー: 提示と依頼の見出し、ASCII 引用の境界 ---
+    check("9回目 (a): 別件で使った一節の再掲は発火しない",
+        "対応待ちです\\n依頼のメッセージはこうですが、念のため別件で使った一節を再掲します：確認をお願いします。", false)
+    check("9回目 (b): 念のため確認を依頼する見出しは発火する",
+        "対応待ちです\\nエラーメッセージはこうですが、念のため確認を依頼します：ログイン画面の確認をお願いします。", true)
+    check("9回目 (b): 依頼内容の再掲は発火しない",
+        "対応待ちです\\n依頼のメッセージはこうですが、念のため依頼内容を再掲します：確認をお願いします。", false)
+    check("9回目 (c): 原文をそのまま引用する提示は発火しない",
+        "対応待ちです\\n画面に表示された依頼文ですが、原文をそのまま引用します：確認をお願いします。", false)
+    check("9回目 (c): 原文を繰り返す提示は発火しない",
+        "対応待ちです\\n原文を繰り返す：確認をお願いします。", false)
+    check("9回目 (c): 引用が確認依頼の手段であれば発火する",
+        "対応待ちです\\n原文を引用して確認をお願いします：ログイン画面の確認をお願いします。", true)
+    check("9回目 (d): 文言の確認で記録した一節の提示は発火しない",
+        "対応待ちです\\n文言の確認で記録した一節は次のとおりです：確認をお願いします。", false)
+    check("9回目 (d): 画面の文言が確認対象の見出しは発火する",
+        "対応待ちです\\n画面の文言の確認は次のとおりです：ログインボタンの文言の確認をお願いします。", true)
+    check("9回目 (g): 閉じていない引用内の短縮形で引用を閉じない",
+        "対応待ちです\\n'Don't forget. 確認をお願いします。", false)
+    check("9回目 (g): 複数の引用ラベルを個別に閉じる",
+        "対応待ちです\\n'Continue'button と 'Cancel' ボタンの確認をお願いします。", true)
+    check("9回目 (g): 英語の接続詞と引用ラベルの間の空白を保つ",
+        "対応待ちです\\n'Continue'button and 'Cancel'button の確認をお願いします。", true)
+    check("9回目 (h): 確認内容に続く同じ行の依頼本文で発火する",
+        "対応待ちです\\n確認内容：ログイン画面の確認をお願いします。", true)
+    check("9回目 (h): 確認内容に続く次行の依頼本文で発火する",
+        "対応待ちです\\n確認内容：\\nログイン画面の確認をお願いします。", true)
+    check("9回目 (h): 確認内容の見出しだけでは発火しない",
+        "対応待ちです\\n確認内容：", false)
+    check("9回目 (h): 確認内容に続く次行が引用だけなら発火しない",
+        "対応待ちです\\n確認内容:\\n「ログイン画面の確認をお願いします。」", false)
+    check("9回目 (h): 提示見出しの次行に依頼形があっても発火しない",
+        "対応待ちです\\n画面の文言：\\n確認をお願いします。", false)
 
     println("----")
     println("TOTAL: ${passed + failed} / PASS: $passed / FAIL: $failed")

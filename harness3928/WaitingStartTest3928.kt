@@ -3,33 +3,14 @@ fun removeQuotedParts(line: String): String? {
         '「' to '」', '『' to '』', '"' to '"', '“' to '”',
         '‘' to '’', '\'' to '\''
     )
-    // 単語内のアポストロフィ（前が英字・数字で後が英字の '）。
-    // Don't（n'…'t）・Tom's（m'…'s）・80's（0'…'s）が該当する。
-    // 引用符の開き（前が文頭・空白・句読点）や閉じ（後が文末・
-    // 空白・句読点）はここに当たらない。
-    // v3.9.41 (subtask 2267): アポストロフィ判定は英数字の単語
-    // 内に絞る（Codex 6回目レビュー指摘1）。日本語の文字（かな・
-    // 漢字）も isLetter() に当たるため、従来の判定では閉じる '
-    // の前後が日本語の文字（'続行'ボタンの「行」「ボ」）の場合
-    // まで単語内のアポストロフィ扱いになり、閉じ引用符が認識
-    // されず行全体が null（引用の疑い）になっていた。英字は
-    // ASCII の a-z・A-Z に絞り、数字は従来どおり前だけに許す。
-    // Don't・Tom's・80's の短縮形・所有格は引き続き通す。
-    // 閉じる ' の直後に英字が続く形（'Continue'button のよう
-    // な空白なしの連結）は、区別がつかないため引き続きアポス
-    // トロフィ扱いになる点は既知の制限（通知文面では実例なし）。
-    // v3.9.42 (subtask 2268): 単語内判定はラテン文字も扱う（Codex 7回目
-    // レビュー指摘4）。「L'écran」の L と é の間の ' は単語内のアポス
-    // トロフィ。対象は ASCII 英字に加え、アクセント付きラテン文字
-    // （U+00C0〜U+00FF・U+0100〜U+017F）とする。かな・漢字は含めない
-    // ため、「'続行'ボタン」の閉じ引用符の判定は従来どおり。
+    // Don't・Tom's・80's や L'écran の ' は単語内のアポストロフィ。
+    // 英字・ラテン文字と、日本語のラベルに続く「'ボタン」を区別する。
     fun isLatinLetter(ch: Char): Boolean {
         return ch in 'a'..'z' || ch in 'A'..'Z' ||
             ch in '\u00C0'..'\u00D6' || ch in '\u00D8'..'\u00F6' ||
             ch in '\u00F8'..'\u00FF' || ch in '\u0100'..'\u017F'
     }
     fun isApostrophe(index: Int): Boolean {
-        if (line[index] != '\'') return false
         if (index <= 0 || index >= line.length - 1) return false
         val prev = line[index - 1]
         val next = line[index + 1]
@@ -37,35 +18,26 @@ fun removeQuotedParts(line: String): String? {
         val nextIsWordChar = isLatinLetter(next)
         return prevIsWordChar && nextIsWordChar
     }
+    val labelSuffix = Regex(
+        "buttons?|links?|labels?|menus?|tabs?|icons?|checkbox(?:es)?", RegexOption.IGNORE_CASE
+    )
     val out = StringBuilder()
     val stack = mutableListOf<Char>()
     var i = 0
     while (i < line.length) {
         val ch = line[i]
         if (ch == '\'' && isApostrophe(i)) {
-            // v3.9.43 (subtask 2269): 引用の内側で、行の最後の '
-            // の場合は閉じ引用符として扱う（Codex 8回目レビュー
-            // 指摘7）。「'Confirmé'button」のように、閉じる '
-            // の直後に英字が空白なしで続く形はアポストロフィと
-            // 区別がつかないが、引用が開いている状態でそれが
-            // 最後の ' なら、閉じる以外に解釈がない。内側の短縮
-            // 形（「'Don't ask again'」の Don't）は最後の ' で
-            // はないため従来どおりアポストロフィとして扱う。
-            // 既知の制限だった「'Continue'button」も同じ形で
-            // 閉じ引用符になる。
-            if (stack.isNotEmpty() && stack.last() == '\'' &&
-                line.indexOf('\'', i + 1) < 0
-            ) {
-                stack.removeAt(stack.size - 1)
+            // 'Continue'button は、直後に独立した UI 名詞があるため
+            // 引用を閉じる。単語内の ' は行末近くでもスタックを動かさない。
+            val suffix = if (stack.lastOrNull() == '\'') labelSuffix.matchAt(line, i + 1) else null
+            val closesLabel = suffix != null && line.getOrNull(suffix.range.last + 1).let {
+                it == null || (!isLatinLetter(it) && !it.isDigit())
+            }
+            if (!closesLabel) {
+                if (stack.isEmpty()) out.append(ch)
                 i++
                 continue
             }
-            // 単語内のアポストロフィは引用符ではない。引用の外側
-            // ではそのまま残し、引用の内側では除去対象の文字として
-            // 無視する（スタックを動かさない）。
-            if (stack.isEmpty()) out.append(ch)
-            i++
-            continue
         }
         if (stack.isEmpty()) {
             val close = openToClose[ch]
@@ -109,8 +81,9 @@ fun isWaitingStartText(text: String): Boolean {
     // 最小限の正規化だけを行う: 空白（半角・全角・改行）を
     // 除き、末尾の文末記号（。／！）を落とす。それ以外の
     // 加工（部分一致・語幹照合など）はしない。
-    val normalized = text.replace(Regex("[\\s　]+"), "")
-        .trimEnd('。', '！')
+    val whitespace = Regex("[\\s　]+")
+    fun normalize(line: String) = line.replace(whitespace, "").trimEnd('。', '！')
+    val normalized = normalize(text)
     if (normalized.isEmpty()) return false
     if (normalized in startTexts) return true
     // v3.9.34 (subtask 1473): 定型文が行単位で入っている場合も
@@ -163,245 +136,91 @@ fun isWaitingStartText(text: String): Boolean {
     // のメッセージ」「通知文面」の言い回しで拾う（「ログイン
     // 通知：」のような依頼の見出しは発火する）。詳細は下の
     // requestLine 処理を参照。
-    val lines = text.lineSequence().map { line ->
-        line.replace(Regex("[\\s　]+"), "")
-            .trimEnd('。', '！')
-    }.filter { it.isNotEmpty() }.toList()
-    if (lines.size < 2) return false
-    if (lines[0] !in startTexts) return false
-    // v3.9.37 (subtask 2261): 2行目の絞り込みをさらに精緻化する
-    // （Codex再々レビュー指摘3）。
-    // (a) 説明導入＋コロン型の言及を外す。「画面に出る文言は次
-    // のとおりです：確認をお願いします」のように、依頼語が
-    // 「：」の後に説明として出る形は、行末が依頼形でも実際の
-    // 依頼ではない。説明導入の印（「画面に出る」「文言は」）を
-    // マーカーへ追加し、コロンの前が説明導入（「次のとおり」
-    // 「文言」「表示」「画面」「以下」「例」「内容」）の場合も
-    // 外す。「次のとおり」は単独では実依頼の導入（「次のとお
-    // り確認をお願いします」）にもなりうるため、 blanket の
-    // マーカーには入れずコロン前だけに絞る。「文言」も同じ理由
-    // で blanket は「文言は」に留め、コロン前だけ「文言」とする。
-    // (b) 引用符の扱いを見直す。2260 では引用符を含む行を一律
-    // に外していたため、「「続行」ボタンの確認をお願いします。」
-    // のような、引用符の外側に依頼の本体がある実際の依頼文まで
-    // 外れてしまう。引用符で囲まれた部分だけを取り除いて判定
-    // し、外側に依頼の言い回しが残る場合は発火する。引用符の
-    // 中にしか依頼語がない行（「確認をお願いします」は表示例で
-    // す）は、除いた後に依頼形が残らないため従来どおり外れる。
-    // 対になっていない引用符が残る行は、言及の疑いがあるため
-    // 従来どおり外す。
-    val requestLine = lines[1]
-    // v3.9.38 (subtask 2264): 引用符の除去を入れ子対応の走査へ
-    // 置き換える（Codex再々々レビュー指摘3）。正規表現では
-    // 「「ログイン時に「続行」を押す」」のような入れ子が内側の
-    // 最初の 」 で切れてしまい、残った外側の 」 が対になってい
-    // ない引用符として扱われて依頼を取りこぼす。閉じていない
-    // 引用符や対応する開きのない閉じ引用符がある行は、従来ど
-    // おり言及の疑いがあるものとして外す。
-    val unquoted = removeQuotedParts(requestLine) ?: return false
+    val lines = text.lineSequence().filter { normalize(it).isNotEmpty() }.toList()
+    if (lines.size < 2 || normalize(lines[0]) !in startTexts) return false
+    // 見出しだけの「確認内容：」は次の本文行を評価する。
+    val requestLine = when (normalize(lines[1])) {
+        "確認内容：", "確認内容:" -> lines.getOrNull(2) ?: return false
+        else -> lines[1]
+    }
+    // 引用符の境界を判定してから空白を除く。
+    val unquoted = normalize(removeQuotedParts(requestLine) ?: return false)
     val exampleMarkers = listOf(
         "表示例", "例です", "例文", "例えば", "例：", "例:",
         "上の行", "この文面は例", "実際には", "サンプル",
         "という表示", "と表示され", "と言われ", "とのこと",
-        "って言", "と言って",
-        // v3.9.38: 「画面に出る」「文言は」の単独マーカーはやめ、
-        // 説明導入の言い回し全体（「画面に出る文言」「文言は次の
-        // とおり」）に絞る。単独では「画面に出る「続行」ボタン」
-        // のように依頼対象を修飾する言い回しまで拾ってしまう。
-        // コロン型の説明導入は下のコロン規則で拾う。
-        "画面に出る文言", "文言は次のとおり", "文言は次の通り"
+        "って言", "と言って"
     )
     if (exampleMarkers.any { unquoted.contains(it) }) return false
+    val displayPhrases = listOf("画面に出る文言", "文言は次のとおり", "文言は次の通り")
     val colonIndex = unquoted.indexOfFirst { it == '：' || it == ':' }
-    if (colonIndex >= 0) {
+    val requestBody = if (colonIndex < 0) {
+        if (displayPhrases.any { unquoted.contains(it) }) return false
+        unquoted
+    } else {
         val intro = unquoted.substring(0, colonIndex)
-        // v3.9.39 (subtask 2265): 説明導入の語がある場合は、
-        // 導入に「依頼」が含まれていても外す（Codex再々々々
-        // レビュー指摘5・6）。「依頼文の表示内容を読み上げま
-        // す：」は「表示内容」「読み上げ」が説明・紹介の印で、
-        // 「画面にはこう表示されます：」は「表示され」が表示の
-        // 言及の印。「依頼」ガードは、説明導入の語が無い場合
-        // だけ効く（「依頼内容：」は実際の依頼の見出しのため
-        // 従来どおり発火）。表示系の語は活用形をまとめて扱う
-        // （「表示され」で表示される／表示されます／表示された
-        // を、「表示する」で表示しますを、「読み上げ」で読み上
-        // げます／読み上げるを拾う）。
-        // v3.9.40 (subtask 2266): 「次のとおり」「次の通り」は
-        // 単独では除外しない（Codex 5回目レビュー指摘4）。表示・
-        // 読み上げなど、後続の内容を紹介する文脈と組み合わさっ
-        // ている場合だけ説明導入として外す。「依頼内容は次のと
-        // おりです：」は組み合わせの語を含まないため発火する。
-        // 「画面に出る文言は次のとおりです：」は「画面に出る文
-        // 言」が強いマーカーのため従来どおり外れる。「メッセー
-        // ジはこうです」のような文面の紹介（Codex 5回目レビュー
-        // 指摘5）も説明導入として扱う。「ログイン通知：」のよう
-        // な見出しはこの言い回しを含まないため従来どおり発火する。
-        // v3.9.41 (subtask 2267): 強い説明導入マーカーは、コロ
-        // ンに直接つながる節（最終節）で判定する（Codex 6回目レ
-        // ビュー指摘4）。「エラーメッセージはこうですが、別件の
-        // 依頼です：」は、後続の依頼がコロンにつながるため発火
-        // する。「画面」が依頼対象（「画面確認」「画面の確認」）
-        // の場合は、「次のとおり」との共起だけでは除外しない
-        // （同補足）。詳細は下の requestLine 処理を参照。
-        // v3.9.41 (subtask 2267): 強い説明導入マーカーは、コロン
-        // に直接つながる節（最終節）で判定する（Codex 6回目レ
-        // ビュー指摘4）。「エラーメッセージはこうですが、別件の
-        // 依頼です：」のように、導入の語がコロンより前の節にあ
-        // り、コロンにつながる節が別の依頼の場合は、後続の依頼を
-        // 評価する前に行を除外してしまう。節の区切りは「、」
-        // 「。」「けど」「けれど」「しかし」とする。裸の「が」
-        // は主語の「が」（「画面が出る文言」）にも当たるため区切
-        // りには使わない。「ですが」も区切りにしない（「メッ
-        // セージはこうですが：」のように末尾の「が」だけの場合
-        // に、導入の語が最終節から外れてしまうため）。「こうです
-        // が別件の依頼です：」のように「、」の無い形は拾えない
-        // 点は既知の制限（通知文面では実例なし）。
         val finalClause = intro.split("、", "。", "けど", "けれど", "しかし")
-            .map { it.trim() }.lastOrNull { it.isNotEmpty() } ?: intro
-        val strongIntroMarkers = listOf(
-            "表示内容", "表示され", "表示する", "読み上げ",
-            "画面に出る文言", "文言は次のとおり", "文言は次の通り",
-            "画面に出る",
-            "メッセージはこうです", "メッセージはこのとおり",
-            "メッセージは次のとおり", "メッセージは次の通り"
+            .lastOrNull { it.isNotEmpty() } ?: intro
+
+        // 節末の述語で、コロンの後ろが再掲・引用の文面かを決める。
+        // 「別件で使った一節」や「依頼内容」は再掲の目的語にもなる。
+        val suruEnding = "(?:する|し(?:ます|た|ました)|いたし(?:ます|ました))"
+        val repeatPredicate = "繰り返(?:す|し(?:ます|た|ました))"
+        val repost = Regex("(?:再掲|再提示)(?:$suruEnding)?$")
+        val originalTextPresentation = Regex(
+            "原文(?:は(?:次の(?:とおり|通り)|このとおり|こう)(?:です)?|" +
+                "を.*(?:(?:引用|紹介)(?:$suruEnding)?|$repeatPredicate))$"
         )
-        // v3.9.42 (subtask 2268): 最終節が文面の再提示（再掲など）の
-        // 続きの場合は、導入全体で強いマーカーを判定する（Codex 7回目
-        // レビュー指摘2）。「依頼のメッセージはこうですが、念のため
-        // 原文を再掲します：」は、コロンに続くのが再掲された文面その
-        // もので、別件の依頼への切り替えではない。ただし最終節が依頼
-        // の見出し（「別件の依頼です」など）の場合は切り替えのため、
-        // 従来どおり最終節だけを見る。再提示の印は「再掲」「繰り返」
-        // 「もう一度」「改めて」「念のため」。「原文」だけでは対象に
-        // しない（「原文の確認をお願いします：」のような依頼の見出し
-        // まで拾ってしまうため）。
-        val repostMarkers = listOf("再掲", "繰り返", "もう一度", "改めて", "念のため")
-        // v3.9.43 (subtask 2269): 切り替えの印（Codex 8回目レビュー
-        // 指摘1）。最終節に「別件」「別の」「他の」がある場合は、
-        // 再提示の続きではなく別件への切り替えのため、導入全体を
-        // 見ない。「念のため別件の確認です」のように、最終節に
-        // 「依頼」「お願い」が無くても切り替えとして発火する。
-        val switchMarkers = listOf("別件", "別の", "他の")
-        val finalClauseIsSwitch =
-            switchMarkers.any { finalClause.contains(it) }
-        // v3.9.43 (subtask 2269): 依頼の見出しの判定は、見出しの形
-        // に絞る（同指摘2）。「依頼文を再掲します」のように再掲の
-        // 対象が「依頼文」の場合は見出しではなく、導入全体の強い
-        // マーカーで外れる。従来の「依頼」部分一致では、この形が
-        // 切り替えガードに当たって前節の強いマーカーを拾えなかっ
-        // た。「別件の依頼です」「依頼内容は次のとおりです」のよ
-        // うな見出しの形は引き続き拾う。
-        val requestHeadingMarkers = listOf(
-            "依頼です", "依頼内容", "依頼は", "依頼の確認",
-            "お願いします", "お願いいたします", "お願いです", "お願いが"
-        )
-        val finalClauseIsRequestHeading =
-            requestHeadingMarkers.any { finalClause.contains(it) }
-        val introForStrongMarkers =
-            if (!finalClauseIsRequestHeading && !finalClauseIsSwitch &&
-                repostMarkers.any { finalClause.contains(it) }
-            ) intro else finalClause
-        if (strongIntroMarkers.any { introForStrongMarkers.contains(it) }) return false
-        // v3.9.43 (subtask 2269): 原文の提示も説明導入として外す
-        // （同指摘3）。「原文は次のとおりです」「原文を引用しま
-        // す」のように、コロンの後に原文そのものが続く形は文面の
-        // 紹介で、実際の依頼ではない。旧分岐（2268 以前）は導入
-        // 全体の共起で拾えていたが、2268 で共起を最終節に限定し
-        // たため漏れるようになった。提示の言い回しが節末にある場
-        // 合だけ拾う（「原文を引用して確認をお願いします」のよう
-        // な、提示を手段とする依頼の見出しまで拾わない）。「原文
-        // の確認」は依頼のため対象外。
-        val originalTextMarkers = listOf(
-            "原文は次のとおり", "原文は次の通り", "原文はこうです",
-            "原文はこのとおり", "原文を引用", "原文を再掲",
-            "原文を紹介", "原文を繰り返", "原文を再提示"
-        )
-        val originalTextPresented = originalTextMarkers.any { marker ->
-            finalClause.endsWith(marker) ||
-                finalClause.endsWith(marker + "です") ||
-                finalClause.endsWith(marker + "します") ||
-                finalClause.endsWith(marker + "する") ||
-                finalClause.endsWith(marker + "いたします")
-        }
-        if (originalTextPresented) return false
-        // v3.9.42 (subtask 2268): 共起判定も、コロンにつながる同じ節
-        // （最終節）に限定する（Codex 7回目レビュー指摘1）。前節の
-        // 「メッセージ」と最終節の「次のとおり」を結びつけて、別件の
-        // 依頼まで除外してしまうのを防ぐ。あわせて「画面」は、「画面
-        // 確認」「画面の確認」に含まれる出現箇所だけを除き、残りの
-        // 「画面」（「依頼画面」など）は評価する（同指摘3）。「画面確
-        // 認で開いた依頼画面は次のとおりです：」は、紹介対象の「依頼
-        // 画面」が残るため外れる。「画面確認の依頼内容は次のとおりで
-        // す：」は画面が確認する対象のため発火する（2267 の補足のまま）。
-        // v3.9.43 (subtask 2269): 確認対象を表す言い回しは、共起
-        // 判定の文脈の語として数えない（Codex 8回目レビュー指摘
-        // 4）。「画面を再確認」「画面を確認」「文言の確認」など
-        // は画面・文言が確認する対象で、提示対象の「画面の文言」
-        // 「依頼画面」とは別。「画面確認後にログイン画面を再確認
-        // する依頼は次のとおりです」「文言の確認は次のとおりで
-        // す」のような依頼の見出しは発火する。「画面の文言は次
-        // のとおりです」は提示対象のため従来どおり外れる。
-        val finalClauseForContext = finalClause
-            .replace("画面確認", "").replace("画面の確認", "")
-            .replace("画面を再確認", "").replace("画面を確認", "")
-            .replace("画面の再確認", "")
-            .replace("文言の確認", "").replace("文言を確認", "")
-            .replace("文言を再確認", "").replace("文言の再確認", "")
-        if ((finalClause.contains("次のとおり") || finalClause.contains("次の通り")) &&
-            listOf("表示", "読み上げ", "画面", "文言", "例", "メッセージ")
-                .any { finalClauseForContext.contains(it) }
+        if (repost.containsMatchIn(finalClause) ||
+            originalTextPresentation.containsMatchIn(finalClause)
         ) return false
-        // v3.9.38: 依頼語を含む導入は実際の依頼の見出しのため
-        // 外さない（「依頼内容：ログイン画面の確認をお願いしま
-        // す」。コロン前の「内容」の部分一致だけで外れていたの
-        // が Codex再々々レビュー指摘3）。「画面」「表示」の単独
-        // マーカーはやめ、説明導入の言い回し（「画面に出る」
-        // 「表示される」「表示内容」）に絞る（「ログイン画面：」
-        // のような見出しまで拾わない）。通知文面の紹介（「通知
-        // メッセージはこの一文で終わります：」）も外す対象に加
-        // える。
-        // v3.9.39 (subtask 2265): コロン前の「通知」だけでは
-        // 外さない（Codex再々々々レビュー指摘7）。「ログイン
-        // 通知：」は依頼の対象を示す見出しのため発火する。通知
-        // 文面の紹介は「通知メッセージ」「通知のメッセージ」
-        // 「通知文面」「一文」「終わります」の言い回しで拾う
-        // （「通知メッセージはこの一文で終わります：」「通知の
-        // メッセージ：」は従来どおり外れる）。
-        if (!intro.contains("依頼") && !intro.contains("お願い")) {
-            // v3.9.43 (subtask 2269): 確認対象を表す言い回しは、説明
-            // 導入の印として数えない（Codex 8回目レビュー指摘4）。
-            // 「文言の確認」「内容の確認」のように、文言・内容が
-            // 確認する対象の場合は実際の依頼の見出しで、提示対象の
-            // 「画面の文言」「内容は次のとおり」とは別。共起判定の
-            // 文脈の語と同じ考え方。「文言の確認は次のとおりで
-            // す：」のような見出しは発火する。「画面の文言は次の
-            // とおりです」は強いマーカーで先に外れるため従来どお
-            // り発火しない。
-            val introWithoutConfirmationTargets = intro
-                .replace("文言の確認", "").replace("文言を確認", "")
-                .replace("文言を再確認", "").replace("文言の再確認", "")
-                .replace("内容の確認", "").replace("内容を確認", "")
-                .replace("内容を再確認", "").replace("内容の再確認", "")
+
+        // 確認そのものを見出しにする形に絞る。「確認で記録した一節」
+        // のように、確認が提示対象を修飾する場合は下の提示判定に進む。
+        val headingEnding = "(?:です|は次の(?:とおり|通り)(?:です)?)?"
+        val confirmationHeading = Regex(
+            "(?:再?確認(?:(?:する|の)依頼(?:内容)?)?$headingEnding|^確認内容$headingEnding)$"
+        )
+        val requestPredicate = Regex("(?:依頼$suruEnding|お願いします|お願いいたします)$")
+        if (!confirmationHeading.containsMatchIn(finalClause) &&
+            !requestPredicate.containsMatchIn(finalClause)
+        ) {
+            // 文面を補足・反復する節では、直前の提示と合わせて評価する。
+            // 「念のため」などの副詞だけでは評価する節を広げない。
+            val presentationContinuation = Regex(
+                "(?:(?:補足|引用|紹介)$suruEnding|$repeatPredicate)$"
+            )
+            val markerIntro = if (presentationContinuation.containsMatchIn(finalClause)) {
+                intro
+            } else {
+                finalClause
+            }
+            val strongIntroMarkers = displayPhrases + listOf(
+                "表示内容", "表示され", "表示する", "読み上げ", "画面に出る",
+                "メッセージはこうです", "メッセージはこのとおり",
+                "メッセージは次のとおり", "メッセージは次の通り"
+            )
+            if (strongIntroMarkers.any { markerIntro.contains(it) }) return false
+            val presentedTargets = listOf("表示", "画面", "文言", "例", "メッセージ", "一節", "文面")
+            if ((finalClause.contains("次のとおり") || finalClause.contains("次の通り")) &&
+                presentedTargets.any { finalClause.contains(it) }
+            ) return false
             val introMarkers = listOf(
                 "文言", "以下", "例", "内容",
-                "通知メッセージ", "通知のメッセージ", "通知文面",
-                "一文", "終わります"
+                "通知メッセージ", "通知のメッセージ", "通知文面", "一文", "終わります"
             )
-            if (introMarkers.any { marker ->
-                if (marker == "文言" || marker == "内容") {
-                    introWithoutConfirmationTargets.contains(marker)
-                } else {
-                    intro.contains(marker)
-                }
-            }) return false
+            if (!finalClause.contains("依頼") && !finalClause.contains("お願い") &&
+                introMarkers.any { markerIntro.contains(it) }
+            ) return false
         }
+        unquoted.substring(colonIndex + 1)
     }
-    return unquoted.endsWith("お願いします") ||
-        unquoted.endsWith("お願いしますね") ||
-        unquoted.endsWith("お願いいたします") ||
-        unquoted.endsWith("お願いいたしますね") ||
-        unquoted.endsWith("よろしく") ||
-        unquoted.endsWith("よろしくね")
+    return requestBody.endsWith("お願いします") ||
+        requestBody.endsWith("お願いしますね") ||
+        requestBody.endsWith("お願いいたします") ||
+        requestBody.endsWith("お願いいたしますね") ||
+        requestBody.endsWith("よろしく") ||
+        requestBody.endsWith("よろしくね")
 }
 
 private var passed = 0
@@ -647,6 +466,40 @@ fun main() {
     // 7の変形：アクセント付き文字を含む引用ラベル（内側にアポストロフィ
     // がある形）でも、閉じ引用符が認識されて発火する。
     check("行単位: アクセント付き引用ラベルでも発火する", "対応待ちです\n'L'écran'ボタンの確認をお願いします。", true)
+
+    // --- Codex 9回目レビュー: 提示と依頼の見出し、ASCII 引用の境界 ---
+    check("9回目 (a): 別件で使った一節の再掲は発火しない",
+        "対応待ちです\n依頼のメッセージはこうですが、念のため別件で使った一節を再掲します：確認をお願いします。", false)
+    check("9回目 (b): 念のため確認を依頼する見出しは発火する",
+        "対応待ちです\nエラーメッセージはこうですが、念のため確認を依頼します：ログイン画面の確認をお願いします。", true)
+    check("9回目 (b): 依頼内容の再掲は発火しない",
+        "対応待ちです\n依頼のメッセージはこうですが、念のため依頼内容を再掲します：確認をお願いします。", false)
+    check("9回目 (c): 原文をそのまま引用する提示は発火しない",
+        "対応待ちです\n画面に表示された依頼文ですが、原文をそのまま引用します：確認をお願いします。", false)
+    check("9回目 (c): 原文を繰り返す提示は発火しない",
+        "対応待ちです\n原文を繰り返す：確認をお願いします。", false)
+    check("9回目 (c): 引用が確認依頼の手段であれば発火する",
+        "対応待ちです\n原文を引用して確認をお願いします：ログイン画面の確認をお願いします。", true)
+    check("9回目 (d): 文言の確認で記録した一節の提示は発火しない",
+        "対応待ちです\n文言の確認で記録した一節は次のとおりです：確認をお願いします。", false)
+    check("9回目 (d): 画面の文言が確認対象の見出しは発火する",
+        "対応待ちです\n画面の文言の確認は次のとおりです：ログインボタンの文言の確認をお願いします。", true)
+    check("9回目 (g): 閉じていない引用内の短縮形で引用を閉じない",
+        "対応待ちです\n'Don't forget. 確認をお願いします。", false)
+    check("9回目 (g): 複数の引用ラベルを個別に閉じる",
+        "対応待ちです\n'Continue'button と 'Cancel' ボタンの確認をお願いします。", true)
+    check("9回目 (g): 英語の接続詞と引用ラベルの間の空白を保つ",
+        "対応待ちです\n'Continue'button and 'Cancel'button の確認をお願いします。", true)
+    check("9回目 (h): 確認内容に続く同じ行の依頼本文で発火する",
+        "対応待ちです\n確認内容：ログイン画面の確認をお願いします。", true)
+    check("9回目 (h): 確認内容に続く次行の依頼本文で発火する",
+        "対応待ちです\n確認内容：\nログイン画面の確認をお願いします。", true)
+    check("9回目 (h): 確認内容の見出しだけでは発火しない",
+        "対応待ちです\n確認内容：", false)
+    check("9回目 (h): 確認内容に続く次行が引用だけなら発火しない",
+        "対応待ちです\n確認内容:\n「ログイン画面の確認をお願いします。」", false)
+    check("9回目 (h): 提示見出しの次行に依頼形があっても発火しない",
+        "対応待ちです\n画面の文言：\n確認をお願いします。", false)
 
     println("----")
     println("TOTAL: ${passed + failed} / PASS: $passed / FAIL: $failed")
