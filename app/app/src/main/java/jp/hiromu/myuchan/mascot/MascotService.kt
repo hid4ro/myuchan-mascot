@@ -15190,6 +15190,100 @@ class MascotService : Service() {
          * （waitingStartMatched）。
          * 切り出しハーネス（harness3928）でこの関数をそのまま検証する。
          */
+        /**
+         * v3.9.38 (subtask 2264): 引用符で囲まれた部分を取り除く。
+         * Codex再々々レビュー指摘3の「「ログイン時に「続行」を押す」」
+         * のように、同じ種類の引用符が入れ子になる場合、正規表現の
+         * 「「[^」]*」」では内側の最初の 」 で切れてしまい、残った外側
+         * の 」 が対になっていない引用符として扱われて依頼を取りこぼ
+         * す。引用符の対応を走査で取ることで、入れ子でも外側の対応
+         * する閉じ引用符までを1つの引用として除く。異なる種類の引用
+         * 符の入れ子（「『…』」）も、期待する閉じ引用符のスタックで
+         * 扱う。閉じていない引用符が残る行や、対応する開き引用符の
+         * ない閉じ引用符がある行は null を返し、呼び出し側は言及の疑
+         * いがあるものとして扱う（従来の「対になっていない引用符が
+         * 残る行は外す」と同じ扱い）。
+         * v3.9.39 (subtask 2265): ASCII のアポストロフィ（'）は引用
+         * 符として扱わない（Codex再々々々レビュー指摘4）。「Don't
+         * ask again」の ' を開き引用符として積むと、外側の「」」を
+         * 閉じられず行全体が null になって依頼を取りこぼす。所有格・
+         * 短縮形の ' は引用符ではないため、走査の対象から外す。全角
+         * の引用符（‘’）は従来どおり扱う。
+         * v3.9.40 (subtask 2266): ASCII の ' は、単語内のアポストロ
+         * フィと対になった引用符を区別する（Codex 5回目レビュー指摘
+         * 1）。Don't・Tom's のように前後が英字（・数字）の ' はアポ
+         * ストロフィとして扱い、'ログインが必要です' のように対に
+         * なった '…' は引き続き引用として除去する。アポストロフィ
+         * の判定には前後の文字を見るため、走査を添字つきの while
+         * ループへ変えた。末尾にだけ付く所有格（dogs' のような形）
+         * は引用符として扱われ、閉じが無ければ null になる点は既知
+         * の制限（この通知文面では実例なし）。
+         */
+        private fun removeQuotedParts(line: String): String? {
+            val openToClose = mapOf(
+                '「' to '」', '『' to '』', '"' to '"', '“' to '”',
+                '‘' to '’', '\'' to '\''
+            )
+            // Don't・Tom's・80's や L'écran の ' は単語内のアポストロフィ。
+            // 英字・ラテン文字と、日本語のラベルに続く「'ボタン」を区別する。
+            fun isLatinLetter(ch: Char): Boolean {
+                return ch in 'a'..'z' || ch in 'A'..'Z' ||
+                    ch in '\u00C0'..'\u00D6' || ch in '\u00D8'..'\u00F6' ||
+                    ch in '\u00F8'..'\u00FF' || ch in '\u0100'..'\u017F'
+            }
+            fun isApostrophe(index: Int): Boolean {
+                if (index <= 0 || index >= line.length - 1) return false
+                val prev = line[index - 1]
+                val next = line[index + 1]
+                val prevIsWordChar = isLatinLetter(prev) || prev.isDigit()
+                val nextIsWordChar = isLatinLetter(next)
+                return prevIsWordChar && nextIsWordChar
+            }
+            val labelSuffix = Regex(
+                "buttons?|links?|labels?|menus?|tabs?|icons?|checkbox(?:es)?", RegexOption.IGNORE_CASE
+            )
+            val out = StringBuilder()
+            val stack = mutableListOf<Char>()
+            var i = 0
+            while (i < line.length) {
+                val ch = line[i]
+                if (ch == '\'' && isApostrophe(i)) {
+                    // 'Continue'button は、直後に独立した UI 名詞があるため
+                    // 引用を閉じる。単語内の ' は行末近くでもスタックを動かさない。
+                    val suffix = if (stack.lastOrNull() == '\'') labelSuffix.matchAt(line, i + 1) else null
+                    val closesLabel = suffix != null && line.getOrNull(suffix.range.last + 1).let {
+                        it == null || (!isLatinLetter(it) && !it.isDigit())
+                    }
+                    if (!closesLabel) {
+                        if (stack.isEmpty()) out.append(ch)
+                        i++
+                        continue
+                    }
+                }
+                if (stack.isEmpty()) {
+                    val close = openToClose[ch]
+                    if (close != null) {
+                        stack.add(close)
+                    } else if (ch == '」' || ch == '』' || ch == '”' || ch == '’') {
+                        // 対応する開き引用符のない閉じ引用符。
+                        return null
+                    } else {
+                        out.append(ch)
+                    }
+                } else {
+                    if (ch == stack.last()) {
+                        stack.removeAt(stack.size - 1)
+                    } else {
+                        val close = openToClose[ch]
+                        if (close != null) stack.add(close)
+                    }
+                }
+                i++
+            }
+            if (stack.isNotEmpty()) return null
+            return out.toString()
+        }
+
         private fun isWaitingStartText(text: String): Boolean {
             // 待ち開始を表す短文の定型（全文一致の対象）。
             // 「対応待ちが発生しました」は、タグ経路（開始タグ）で
@@ -15208,10 +15302,146 @@ class MascotService : Service() {
             // 最小限の正規化だけを行う: 空白（半角・全角・改行）を
             // 除き、末尾の文末記号（。／！）を落とす。それ以外の
             // 加工（部分一致・語幹照合など）はしない。
-            val normalized = text.replace(Regex("[\\s　]+"), "")
-                .trimEnd('。', '！')
+            val whitespace = Regex("[\\s　]+")
+            fun normalize(line: String) = line.replace(whitespace, "").trimEnd('。', '！')
+            val normalized = normalize(text)
             if (normalized.isEmpty()) return false
-            return normalized in startTexts
+            if (normalized in startTexts) return true
+            // v3.9.34 (subtask 1473): 定型文が行単位で入っている場合も
+            // 検知する。タグなしで「対応待ちです」と依頼文を複数行で
+            // 送った通知では、全文一致が通らず黄色が出なかった。
+            // v3.9.35 (subtask 2259): 行単位の補助検知は、実例で確認
+            // した形に絞る。定型行が先頭行にあり、直後に依頼行（「お願
+            // い」／「よろしく」を含む行）が続く場合だけ発火する。定型
+            // 行が途中行にある説明文（「表示例：」の後に定型行が来る
+            // 形）や、定型行の後に説明文が続く形は発火しない。1473 で
+            // 入れた「依頼行の後の定型行」（定型行が末尾）は実例で確認
+            // された形ではないため対象外にする。
+            // v3.9.36 (subtask 2260): 2行目を実際の依頼文の形式に絞る。
+            // 依頼語（「お願い」／「よろしく」）を含むだけでは、依頼文
+            // を引用した説明文（「確認をお願いします」は表示例です。
+            // 実際には対応不要です）まで拾ってしまう（Codex再レビュー
+            // 指摘3）。引用符や例示・伝聞のマーカーを含む行は、依頼文
+            // の言及であり実際の依頼ではないため外す。残った行も、行末
+            // が実際の依頼の言い回し（「お願いします」「お願いいたし
+            // ます」「よろしく」「よろしくね」）の場合だけ発火する。
+            // 質問形（〜か？）や途中で切れる形（〜と表示されました等）
+            // は行末が依頼形にならないため外れる。
+            // v3.9.37 (subtask 2261): 引用符の扱いと説明導入型の言及
+            // を精緻化する（Codex再々レビュー指摘3）。引用符を含む行
+            // の一律除外はやめ、引用符で囲まれた部分だけを除いて判定
+            // する（外側に依頼の本体がある「「続行」ボタンの確認をお
+            // 願いします。」は発火する）。説明導入（「画面に出る文言
+            // は次のとおりです：」）＋コロンで依頼語が出る形も外す。
+            // 詳細は下の requestLine 処理を参照。
+            // v3.9.38 (subtask 2264): 3点をさらに精緻化する（Codex再々々
+            // レビュー指摘3）。(1) 引用符の除去を正規表現から入れ子対応
+            // の走査（removeQuotedParts）へ置き換える。同じ種類の引用符
+            // の入れ子（「「ログイン時に「続行」を押す」」）で外側の閉じ
+            // 引用符が残って依頼を取りこぼしていた。(2) 「画面に出る」
+            // 「文言は」の単独マーカーはやめ、説明導入の言い回し全体
+            // （「画面に出る文言」「文言は次のとおり」）に絞る。単独で
+            // は「画面に出る「続行」ボタン」のように依頼対象を修飾する
+            // 言い回しまで拾ってしまう。(3) コロン前の判定は、依頼語を
+            // 含む導入（「依頼内容：」）は実際の依頼の見出しとして外さ
+            // ない。「画面」「表示」の単独マーカーはやめ、説明導入の言い
+            // 回し（「画面に出る」「表示される」「表示内容」）に絞る。
+            // 通知文面の紹介（「通知メッセージはこの一文で終わります：」）
+            // も外す対象に加える。詳細は下の requestLine 処理を参照。
+            // v3.9.39 (subtask 2265): コロン規則をさらに精緻化する
+            // （Codex再々々々レビュー指摘5・6・7）。(5) 説明導入の語
+            // （「表示内容」「読み上げ」）がある場合は、導入に「依頼」
+            // が含まれていても外す。(6) 表示系の語は活用形をまとめて
+            // 扱う（「表示され」「表示する」）。(7) コロン前の「通知」
+            // だけでは外さず、通知文面の紹介は「通知メッセージ」「通知
+            // のメッセージ」「通知文面」の言い回しで拾う（「ログイン
+            // 通知：」のような依頼の見出しは発火する）。詳細は下の
+            // requestLine 処理を参照。
+            val lines = text.lineSequence().filter { normalize(it).isNotEmpty() }.toList()
+            if (lines.size < 2 || normalize(lines[0]) !in startTexts) return false
+            // 見出しだけの「確認内容：」は次の本文行を評価する。
+            val requestLine = when (normalize(lines[1])) {
+                "確認内容：", "確認内容:" -> lines.getOrNull(2) ?: return false
+                else -> lines[1]
+            }
+            // 引用符の境界を判定してから空白を除く。
+            val unquoted = normalize(removeQuotedParts(requestLine) ?: return false)
+            val exampleMarkers = listOf(
+                "表示例", "例です", "例文", "例えば", "例：", "例:",
+                "上の行", "この文面は例", "実際には", "サンプル",
+                "という表示", "と表示され", "と言われ", "とのこと",
+                "って言", "と言って"
+            )
+            if (exampleMarkers.any { unquoted.contains(it) }) return false
+            val displayPhrases = listOf("画面に出る文言", "文言は次のとおり", "文言は次の通り")
+            val colonIndex = unquoted.indexOfFirst { it == '：' || it == ':' }
+            val requestBody = if (colonIndex < 0) {
+                if (displayPhrases.any { unquoted.contains(it) }) return false
+                unquoted
+            } else {
+                val intro = unquoted.substring(0, colonIndex)
+                val finalClause = intro.split("、", "。", "けど", "けれど", "しかし")
+                    .lastOrNull { it.isNotEmpty() } ?: intro
+
+                // 節末の述語で、コロンの後ろが再掲・引用の文面かを決める。
+                // 「別件で使った一節」や「依頼内容」は再掲の目的語にもなる。
+                val suruEnding = "(?:する|し(?:ます|た|ました)|いたし(?:ます|ました))"
+                val repeatPredicate = "繰り返(?:す|し(?:ます|た|ました))"
+                val repost = Regex("(?:再掲|再提示)(?:$suruEnding)?$")
+                val originalTextPresentation = Regex(
+                    "原文(?:は(?:次の(?:とおり|通り)|このとおり|こう)(?:です)?|" +
+                        "を.*(?:(?:引用|紹介)(?:$suruEnding)?|$repeatPredicate))$"
+                )
+                if (repost.containsMatchIn(finalClause) ||
+                    originalTextPresentation.containsMatchIn(finalClause)
+                ) return false
+
+                // 確認そのものを見出しにする形に絞る。「確認で記録した一節」
+                // のように、確認が提示対象を修飾する場合は下の提示判定に進む。
+                val headingEnding = "(?:です|は次の(?:とおり|通り)(?:です)?)?"
+                val confirmationHeading = Regex(
+                    "(?:再?確認(?:(?:する|の)依頼(?:内容)?)?$headingEnding|^確認内容$headingEnding)$"
+                )
+                val requestPredicate = Regex("(?:依頼$suruEnding|お願いします|お願いいたします)$")
+                if (!confirmationHeading.containsMatchIn(finalClause) &&
+                    !requestPredicate.containsMatchIn(finalClause)
+                ) {
+                    // 文面を補足・反復する節では、直前の提示と合わせて評価する。
+                    // 「念のため」などの副詞だけでは評価する節を広げない。
+                    val presentationContinuation = Regex(
+                        "(?:(?:補足|引用|紹介)$suruEnding|$repeatPredicate)$"
+                    )
+                    val markerIntro = if (presentationContinuation.containsMatchIn(finalClause)) {
+                        intro
+                    } else {
+                        finalClause
+                    }
+                    val strongIntroMarkers = displayPhrases + listOf(
+                        "表示内容", "表示され", "表示する", "読み上げ", "画面に出る",
+                        "メッセージはこうです", "メッセージはこのとおり",
+                        "メッセージは次のとおり", "メッセージは次の通り"
+                    )
+                    if (strongIntroMarkers.any { markerIntro.contains(it) }) return false
+                    val presentedTargets = listOf("表示", "画面", "文言", "例", "メッセージ", "一節", "文面")
+                    if ((finalClause.contains("次のとおり") || finalClause.contains("次の通り")) &&
+                        presentedTargets.any { finalClause.contains(it) }
+                    ) return false
+                    val introMarkers = listOf(
+                        "文言", "以下", "例", "内容",
+                        "通知メッセージ", "通知のメッセージ", "通知文面", "一文", "終わります"
+                    )
+                    if (!finalClause.contains("依頼") && !finalClause.contains("お願い") &&
+                        introMarkers.any { markerIntro.contains(it) }
+                    ) return false
+                }
+                unquoted.substring(colonIndex + 1)
+            }
+            return requestBody.endsWith("お願いします") ||
+                requestBody.endsWith("お願いしますね") ||
+                requestBody.endsWith("お願いいたします") ||
+                requestBody.endsWith("お願いいたしますね") ||
+                requestBody.endsWith("よろしく") ||
+                requestBody.endsWith("よろしくね")
         }
 
         /**
@@ -15419,6 +15649,303 @@ class MascotService : Service() {
                 it in "、。・，,.　 \n\t：:！!？?"
             }
             return BROWSER_ACTION_TEMPLATE.matches(normalized)
+        }
+
+        private val REQUIREMENT_DISPLAY_MENTION = run {
+            // 引用助詞「と」と表示動詞の間は、表示内容を指す主語と
+            // 頻度・場所・書式の修飾句を受ける。「鍵が」など別の主語は受けない。
+            val spaces = "[ \t　]*"
+            val displaySubject =
+                "(?:赤字|文字|文言|警告(?:文|メッセージ)?|(?:エラー|注意|通知|案内)?メッセージ|通知文|テキスト)が$spaces"
+            val frequency = "(?:(?:何度|何回|幾度|数回)も|何回か|繰り返し|時々|ときどき|毎回|常に|再度)"
+            val screen = "[a-zA-Z0-9０-９ァ-ヶー一-龯]*(?:画面|ウィンドウ|ダイアログ|ページ|パネル)"
+            val screenArea = "(?:${screen}の)?(?:中央|真ん中|上|下|左|右|左上|左下|右上|右下)(?:の?隅|端|部)?"
+            val position = "(?:$screenArea|$screen|ここ|そこ)(?:に|で)"
+            val format = "(?:赤字|黒字|青字|太字|斜体|(?:赤い|黒い|青い|白い|大きな|小さな)?文字|" +
+                "英語|日本語|吹き出し|ポップアップ)(?:で|に)"
+            val manner = "(?:(?:とても|より|もっと|少し)?(?:大きく|小さく)|はっきり|目立つように)"
+            val modifiers = "(?:(?:$frequency|$position|$format|$manner)$spaces)*+"
+            val verb = "(?:表示(?:され|する|し(?:ます|ました|た|て|ない|ません))|" +
+                "言(?:われ|って|った|います|いました|う))"
+            Regex("が必要です[、 \t　]*と$spaces$modifiers(?:$displaySubject$modifiers)?$verb")
+        }
+
+        // 従来の表示・伝聞マーカーより後ろの節から要件を探す。
+        // 要件に直接つながる表示句しかない文では、その表示句より前の要件も探す。
+        private fun hasSeparateRequirementClause(
+            sentence: String,
+            requirementMentions: List<MatchResult>
+        ): Boolean {
+            val displayMentionMarkers = Regex("と表示され|と言われ|という表示|とのこと|って言|と言って")
+            val directMention = displayMentionMarkers.find(sentence)
+            val firstMentionEnd = listOfNotNull(
+                directMention?.range?.last,
+                requirementMentions.firstOrNull()?.range?.last
+            ).minOrNull()?.plus(1) ?: return false
+            val clauseSeparators = listOf("が", "けど", "けれど", "しかし", "、")
+            val requirement = "が必要です"
+            var reqAt = sentence.indexOf(requirement, if (directMention == null) 0 else firstMentionEnd)
+            while (reqAt >= 0) {
+                val afterReq = sentence.substring(reqAt + requirement.length).trimStart('、', ' ', '　')
+                val isMentioned = requirementMentions.any { it.range.first == reqAt } ||
+                    displayMentionMarkers.matchAt(afterReq, 0) != null
+                if (!isMentioned && (reqAt < firstMentionEnd ||
+                        clauseSeparators.any { sentence.substring(firstMentionEnd, reqAt).contains(it) })
+                ) {
+                    return true
+                }
+                reqAt = sentence.indexOf(requirement, reqAt + requirement.length)
+            }
+            return false
+        }
+
+        /**
+         * v3.9.34 (subtask 1473): ブラウザの状態カードが「対応が必要
+         * です」を示す場合の対応必須検知。2026-11-25 の実機確認で、
+         * ブラウザ担当が「待機中・対応が必要です」状態になっても赤
+         * グローにならなかった。原因は、引き継ぎ要求の文型
+         * （isBrowserActionRequired の定型）とタグ
+         * （#ブラウザ対応必須）のどちらにも当たらず、汎用のブラウザ
+         * カード（青）として拾われていたため。状態カードの文面は、
+         * 実効テキスト（本文、空ならタイトル）の先頭行だけを見て、
+         * 行全体が「対応が必要です」または「待機中・対応が必要です」
+         * の場合だけ対象にする（v3.9.35 subtask 2259 で行単位照合を
+         * 先頭行だけに絞った）。タイトルがブラウザラベルそのもの
+         * （「ブラウザ」／「Browser」等）であることが前提のため、
+         * 会話文の引用は拾わない。行全体が引用符で囲まれた形は、
+         * 句読点・空白の除去では引用符が残るため一致しない（言及と
+         * して外れる）。疑問符を含む行は照合前に除外する（質問は
+         * 状態ではない）。明示的な再開通知は対象外にする。
+         * v3.9.36 (subtask 2260): 先頭行が定型句でも、後続行に定型句
+         * が表示例だと分かる文が来る説明文は対象外にする。実通知の
+         * カードは後続行も状態文だけのため、後続行に例示・引用・伝聞
+         * のマーカーがあれば赤にしない。
+         * v3.9.37 (subtask 2261): 後続行の説明文マーカーを拡充する。
+         * 「待機中・対応が必要です\n上記は通知画面の見本です。操作は
+         * 不要です。」のように、既存マーカーを含まない表示例の言及
+         * でも赤が発火してしまう（Codex再々レビュー指摘2）。「見本」
+         * 「上記は」「不要です」「説明です」を追加する。実通知の後続
+         * 行は状態文だけ（「ログインが必要です」等）で、これらの語を
+         * 含まないため正系は維持される。
+         * v3.9.38 (subtask 2264): 後続行の判定を文単位に分ける（Codex
+         * 再々々レビュー指摘2）。「ログインが必要です。再登録は不要で
+         * す。」のように、対応が残っている文と「不要です」の文が同じ
+         * 行にある場合、行全体にマーカーを当てると対応そのものまで除
+         * 外してしまう。文ごとに分け、「〜が必要です」のように対応が
+         * 残っている文が1つでもあれば赤を維持し、説明文だけの場合だ
+         * け赤にしない。引用符の中の「が必要です」は言及のため、引用
+         * 部分を除いてから判定する（「「対応が必要です」と表示されま
+         * した」のような引用行は従来どおり赤にしない）。行全体が引用
+         * 符で囲まれた言及だけの行も、従来どおり説明文として扱う。
+         * v3.9.39 (subtask 2265): 後続行の判定をさらに精緻化する
+         * （Codex再々々々レビュー指摘1・2・3）。(a) 文の中で表示・言
+         * 及のマーカー（「と表示され」など）を「が必要です」より先に
+         * 評価する。同じ文に両方が同居する場合は文全体を表示の言及と
+         * し、対応の文にはしない。ただし「不要です」だけはこの優先判
+         * 定に入れない（不要なのが別の対象なら対応は残るため）。
+         * (b) 行の先頭に「以下は表示例です」のような例示導入がある場
+         * 合、その行全体を例として扱う（例示のスコープを行全体に広げ
+         * る）。(c) 引用除去後に句読点・空白だけが残る行は、引用だけ
+         * の行として扱う（「「ログインが必要です」。」は除いた後に
+         * 「。」だけが残るため、従来は末尾の return true に達して赤に
+         * なっていた）。
+         * v3.9.40 (subtask 2266): 表示・伝聞のマーカーと「が必要です」
+         * が同じ文にあっても、要件が別の節にある場合は対応の文として
+         * 数える（Codex 5回目レビュー指摘3）。「画面にエラーと表示さ
+         * れていますが、ログインが必要です。」は、後半の節が実際の対
+         * 応要件。名詞型のマーカー（「表示例」「例文」「サンプル」
+         * 「見本」）は言及マーカーから外し、対応対象の名詞に付く場合
+         * は実際の対応として数える（Codex 5回目レビュー指摘2）。
+         * 例示導入の行全体化は、先頭文が後続の例を導入する形に絞る
+         * （同指摘2）。
+         * v3.9.41 (subtask 2267): 例示導入の語に「これは」を加える
+         * （Codex 6回目レビュー指摘2）。「これは表示例です」は例示
+         * を明示する文だが、「これは」は「この」を含まないため従来の
+         * 判定に当たらなかった。要件の候補が表示・伝聞の内容そのもの
+         * （「ログインが必要ですと表示されます」）の場合は、独立した
+         * 要件として数えない（同指摘3）。
+         * 解除はタスクの完了・失敗・再開・終了タグ・設定からの手動
+         * 解除で行い、通常メッセージの到着では解除しない（設計どおり）。
+         */
+        fun isBrowserActionStatusCard(title: String, body: String): Boolean {
+            // v3.9.35 (subtask 2259): 明示的な再開通知は対象外にする。
+            // 再開の信号は同じタスクの赤グロー解除に使うため、再開通知
+            // に定型句が併記されていても赤へ振り分けない。
+            if (isBrowserResumeSignal(title, body)) return false
+            // v3.9.35 (subtask 2259): カード形を実通知で確認した形に
+            // 絞る。タイトルがブラウザラベルそのもの（「ブラウザ」／
+            // 「Browser」等）の場合だけ対象にする。「ブラウザ通知の
+            // 説明」のように「ブラウザ」を含むだけのタイトルは、会話文・
+            // 説明文の可能性があるため外す。
+            if (!BROWSER_LABEL.matches(terminalFirstLine(title))) {
+                return false
+            }
+            val text = (if (body.isNotBlank()) body else title).trim()
+            if (text.isEmpty()) return false
+            // 状態行は先頭行だけを見る。実通知のカード（2026-11-25）は
+            // 状態行が先頭にあり、2行目以降は別の状態文が続く形だった。
+            // 「表示例：」の後に状態行が来る説明文は対象外になる。
+            val firstLine = text.lineSequence().first().trim()
+            // 疑問符を含む行は照合前に除外する（isBrowserResumeSignal
+            // と同じ考え方）。「対応が必要です？」は質問であり状態では
+            // ないため、正規化で疑問符を落として一致させない。
+            if (firstLine.contains('？') || firstLine.contains('?')) {
+                return false
+            }
+            // isBrowserActionRequired と同じ正規化（句読点・空白を除く）
+            // で行全体と照合する。
+            val normalized = firstLine.filterNot {
+                it in "、。・，,.　 \n\t：:！!"
+            }
+            if (normalized != "対応が必要です" &&
+                normalized != "待機中対応が必要です"
+            ) {
+                return false
+            }
+            // v3.9.36 (subtask 2260): 定型句の後に表示例だと分かる文が
+            // 続く説明文は対象外にする。実通知のカードは後続行も状態文
+            // だけだが、「待機中・対応が必要です\n上の行は通知の表示例
+            // です。」のように先頭行が表示例だと分かる文が来る形は、
+            // 定型句の言及であり実通知ではない（Codex再レビュー指摘2）。
+            // 後続行に例示・引用・伝聞のマーカーがあれば赤にしない
+            // （isApprovalBannerLine・BROWSER_ACTION_QUOTE_MARKERS と
+            // 同じ考え方）。
+            // v3.9.37 (subtask 2261): 説明文マーカーを拡充する。既存の
+            // マーカーに加え、「見本」「上記は」「不要です」「説明です」
+            // も説明文の印とする。「上記は通知画面の見本です。操作は
+            // 不要です。」のような表示例の言及は、これらのいずれかに
+            // 当たるため赤にしない。実通知の後続行は状態文だけのため
+            // 正系は維持される。
+            // v3.9.38 (subtask 2264): 後続行の判定を文単位に分ける
+            // （Codex再々々レビュー指摘2）。「ログインが必要です。再登
+            // 録は不要です。」のように、対応が残っている文と「不要です」
+            // の文が同じ行にある場合、行全体にマーカーを当てると対応
+            // そのものまで除外してしまう。文ごとに分け、「〜が必要です」
+            // のように対応が残っている文が1つでもあれば赤を維持し、説
+            // 明文だけの場合だけ赤にしない。引用符の中の「が必要です」
+            // は言及のため、引用部分を除いてから判定する。引用符の扱い
+            // は removeQuotedParts に寄せたため、引用符そのもののマー
+            // カーは一覧から外す（行全体が引用だけの行は、除いた後に空
+            // になるため説明文として扱う）。
+            val exampleMarkers = listOf(
+                "表示例", "例です", "例文", "例えば", "例：", "例:",
+                "上の行は", "この文面は例", "実際には", "サンプル",
+                "という表示", "と表示され", "と言われ", "とのこと",
+                "って言", "と言って",
+                "見本", "上記は", "不要です", "説明です"
+            )
+            // v3.9.39 (subtask 2265): 後続行の判定をさらに精緻化する
+            // （Codex再々々々レビュー指摘1・2・3）。(a) 文の中では表示・
+            // 言及のマーカーを先に評価する。「ログインが必要ですと表示
+            // されても、対応は不要です。」のように、同じ文に「が必要です」
+            // と「と表示され」が同居する場合は、文全体が表示の言及のた
+            // め対応の文として数えない。マーカーを含む文は例示の文と
+            // し、「が必要です」を含んでいても対応にはしない。ただし
+            // 「不要です」だけは別で、同じ文に「が必要です」と「不要です」
+            // が同居しても、不要なのが別の対象（再登録）なら対応は残る
+            // ため、「不要です」はこの優先判定には入れない（「不要です」
+            // だけの文は従来どおり例示の文）。(b) 行の先頭に「以下は表示
+            // 例です」のような例示導入がある場合、その行に続く例文（2文
+            // 目以降の「が必要です」）も例として扱う。例示のスコープを
+            // 行全体に広げる。導入の印は「表示例」「例です」「例文」
+            // 「見本」「サンプル」など、文面そのものが例だと示す語に限
+            // る。(c) 引用除去後に句読点・空白だけが残る行は、引用だけの
+            // 行として扱う。「「ログインが必要です」。」は除いた後に
+            // 「。」だけが残るため、従来は文分割後に空文しかなく末尾の
+            // return true に達して赤になっていた。
+            // v3.9.40 (subtask 2266): 名詞型のマーカー（「表示例」
+            // 「例文」「サンプル」「見本」）は言及マーカーから外す
+            // （Codex 5回目レビュー指摘2）。これらは対応対象を表す名詞
+            // の修飾語になりうるため、「サンプル画像のアップロードが
+            // 必要です。」のような実際の対応要件まで例示にしてしまう。
+            // これらの語だけの文（「これはサンプルです」）は、後段の
+            // exampleMarkers で従来どおり例示になる。
+            val mentionMarkers = exampleMarkers.filter {
+                it != "不要です" && it != "表示例" && it != "例文" &&
+                    it != "サンプル" && it != "見本"
+            }
+            val framingMarkers = listOf(
+                "表示例", "例です", "例文", "例えば", "例：", "例:",
+                "見本", "サンプル"
+            )
+            // v3.9.40 (subtask 2266): 行全体を例とするのは、先頭文が
+            // 後続の例を導入する形の場合に絞る（Codex 5回目レビュー指
+            // 摘2）。導入の印は「以下は」「次の」「下記」「上記」
+            // 「この」のような後続を示す語で、先頭文そのものが対応要
+            // 件の文（「が必要です」を含む）場合は導入ではない。
+            // v3.9.41 (subtask 2267): 「これは」も導入の語に加える
+            // （Codex 6回目レビュー指摘2）。「これは表示例です」は
+            // 例示を明示する文だが、「これは」は「この」を部分文字列
+            // として含まない（これは＝こ・れ・は、に対して「この」は
+            // こ・の）ため従来の判定に当たらず、2文目の「が必要です」
+            // が実際の要件として拾われて赤になっていた。「サンプル画
+            // 像」のような対応対象の名詞との区別は、従来どおり先頭文
+            // そのものに「が必要です」が無い場合だけ導入とする条件で
+            // 保つ（「サンプル画像のアップロードが必要です。」は「これ
+            // は」を含まず、先頭文そのものが対応要件のため赤のまま）。
+            val framingIntroWords = listOf(
+                "以下は", "以下に", "次の", "下記の", "下記は",
+                "上記の", "上記は", "この", "これは"
+            )
+            var hasActionSentence = false
+            var hasExampleSentence = false
+            for (line in text.lineSequence().drop(1)) {
+                val rest = line.trim()
+                if (rest.isEmpty()) continue
+                val unquotedLine = removeQuotedParts(rest) ?: return false
+                // (c) 引用除去後に句読点・空白だけが残る行は、引用だけの
+                // 言及の行（空の行も同じ扱い）。
+                if (unquotedLine.filterNot {
+                        it in "、。・，,.　 \n\t：:！!？?"
+                    }.isEmpty()
+                ) {
+                    hasExampleSentence = true
+                    continue
+                }
+                val sentences = unquotedLine.split('。', '！', '？')
+                    .map { it.trim() }.filter { it.isNotEmpty() }
+                // (b) 行の先頭の文が例示導入なら、その行全体を例として
+                // 扱う（2文目以降の「が必要です」も例文）。v3.9.40
+                // (subtask 2266): 導入の形に絞る。先頭文が例を示す語を
+                // 含むだけでは足りず、後続を示す語（「以下は」「次の」
+                // など）も含み、かつ先頭文そのものに「が必要です」が無
+                // い場合だけ行全体を例とする。「サンプル画像のアップ
+                // ロードが必要です。」は先頭文そのものが対応要件の文
+                // のため導入ではない。
+                if (sentences.isNotEmpty() &&
+                    framingMarkers.any { sentences[0].contains(it) } &&
+                    framingIntroWords.any { sentences[0].contains(it) } &&
+                    !sentences[0].contains("が必要です")
+                ) {
+                    hasExampleSentence = true
+                    continue
+                }
+                for (s in sentences) {
+                    // (a) 表示・言及のマーカーを含む文は例示の文とし、
+                    // 「が必要です」を含んでいても対応の文にはしない。
+                    // v3.9.40 (subtask 2266): ただし表示・伝聞のマー
+                    // カーの後ろの別の節に「が必要です」がある場合は、
+                    // その要件は実際の対応として数える（Codex 5回目レ
+                    // ビュー指摘3）。「画面にエラーと表示されています
+                    // が、ログインが必要です。」は、後半の節が実際の対
+                    // 応要件。マーカーより前にある「が必要です」は表示
+                    // 内容そのもののため言及のまま。
+                    val requirementMentions = REQUIREMENT_DISPLAY_MENTION.findAll(s).toList()
+                    if (requirementMentions.isNotEmpty() || mentionMarkers.any { s.contains(it) }) {
+                        if (hasSeparateRequirementClause(s, requirementMentions)) {
+                            hasActionSentence = true
+                        } else {
+                            hasExampleSentence = true
+                        }
+                    } else if (s.contains("が必要です")) {
+                        hasActionSentence = true
+                    } else if (exampleMarkers.any { s.contains(it) }) {
+                        hasExampleSentence = true
+                    }
+                }
+            }
+            if (hasExampleSentence && !hasActionSentence) return false
+            return true
         }
 
         /**
@@ -16002,6 +16529,17 @@ class MascotService : Service() {
             // ブラウザカード（作業中）として拾わず、対応必須の解除
             // 信号専用の分類にする
             if (isBrowserFailure(title, body)) return KIND_BROWSER_FAILED
+            // v3.9.34 (subtask 1473): ブラウザの状態カードが「対応が必要
+            // です」を示す場合も同じ理由で汎用ブラウザ判定より前に置く。
+            // 文型・タグのどちらにも当たらない実例（2026-11-25「待機中・
+            // 対応が必要です」）が青の作業中として拾われ、赤グローに
+            // ならなかったため。
+            // v3.9.35 (subtask 2259): 状態カード判定は完了・失敗判定の
+            // 後に置く。1473 では完了・失敗判定より前に置いていたため、
+            // 完了・失敗・再開の通知に定型句が併記されていると赤へ横取り
+            // され、同じタスクの赤グロー解除（完了・失敗・再開の信号）に
+            // 届かなかった。再開信号の除外は isBrowserActionStatusCard 側。
+            if (isBrowserActionStatusCard(title, body)) return KIND_BROWSER_ACTION
             if (isBrowserNotification(title, body)) return KIND_BROWSER
             if (isStatusNotification(title, body)) return KIND_WORKING
             if (looksLikeTaskCard(title, body)) return KIND_UNKNOWN_TASK
