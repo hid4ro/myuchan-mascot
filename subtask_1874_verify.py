@@ -467,8 +467,8 @@ def main():
 
     # --- 版 ---
     check(
-        "version.properties が 104 / 3.9.47",
-        "versionCode=104" in version and "versionName=3.9.47" in version,
+        "version.properties が 110 / 3.9.53",
+        "versionCode=110" in version and "versionName=3.9.53" in version,
     )
 
     # --- subtask 2035 (v3.9.46): 下隅のアシスタント起動ジェスチャーへの隅ガード ---
