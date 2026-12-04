@@ -4025,13 +4025,27 @@ class MascotService : Service() {
             glowCurrentAlpha = 0
             return
         }
-        view.setGlow(
-            color,
-            TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, radiusDp, resources.displayMetrics
-            ),
-            alpha
+        val radiusPxRaw = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, radiusDp, resources.displayMetrics
         )
+        // subtask 2165（v3.9.50 の3人レビュー一致の次版申し送り）:
+        // 半径の参照元（touchView.currentSizeDp）と余白の参照元
+        // （overlayWidthPx 由来の glowMarginPx）は別系統で、リサイズ
+        // 中に片方だけ先に更新される瞬間は半径が余白を一瞬超えて、
+        // ハローが窓端で切れうる。参照元を余白側へ統一する案は、
+        // v3.9.49（subtask 2135）の「ピンチ中も半径がリサイズへ
+        // 追従する」修正を巻き戻すため採らず、通常窓のときだけ
+        // min でクランプして「半径 ≤ 余白」を保証する（両者が
+        // 一致している通常時は無変化で、ズレた瞬間だけ効く）。
+        // リリース拡大中は glowMarginPx() が 0（拡大枠側に独自の
+        // 20dp 余白がある）ため、クランプすると半径まで 0 に
+        // なってしまう。拡大中は対象外にする。
+        val radiusPx = if (releaseExpandedActive) {
+            radiusPxRaw
+        } else {
+            radiusPxRaw.coerceAtMost(glowMarginPx().toFloat())
+        }
+        view.setGlow(color, radiusPx, alpha)
     }
 
     /** v3.9.25: グローの遷移状態を畳む（本体窓の付け直し・失敗時の後片付け用）。 */
@@ -9633,7 +9647,21 @@ class MascotService : Service() {
         val baseLeftPx = (frameLeft + (baseRectLeft * w + artworkOffsetX)).toInt()
         val baseWidth = ((rect[2] - baseRectLeft) * w).toInt().coerceAtLeast(1)
         // クランプ上限は窓内の表示枠の右端まで。
-        val baseRightPx = baseLeftPx.coerceIn(0, frameLeft + w - baseWidth) + baseWidth
+        // subtask 2166（v3.9.50 の3人レビュー一致の次版申し送り。sub 2274 で
+        // リリースラインへ取り込み）: クランプ下限も上限と同じく表示枠の
+        // 原点（frameLeft。画面端では実測の枠原点で、通常時はグロー余白ぶん
+        // に相当）へ揃え、余白帯の内側へはみ出さないようにする。
+        // 下限が 0 のままだと判定矩形が左・上へ余白帯ぶんはみ出せて非対称に
+        // なる（実際の VISUAL_BOUNDS では下限へ当たる値は出ないため、通常の
+        // 表示では無変化の対称化）。
+        // subtask 2166 レビュー修正（あいすたん指摘）: 下限を上げたため、
+        // w == 0 等で上限が下限を下回ると coerceIn(min > max) で
+        // IllegalArgumentException になる。上限側にも下限ガードを付ける
+        // （拡大分岐の (frameW - newWidth).coerceAtLeast(0) と同じ流儀）。
+        val baseRightPx = baseLeftPx.coerceIn(
+            frameLeft,
+            (frameLeft + w - baseWidth).coerceAtLeast(frameLeft)
+        ) + baseWidth
         val frameLeftPx = (frameLeft + (rect[0] * w + artworkOffsetX)).toInt()
         // 広げたときだけ右端を基礎枠に固定して幅を引き直し、
         // 広げていないときは基礎枠の幅そのものを使う（親コミットと
@@ -9662,10 +9690,20 @@ class MascotService : Service() {
                 (baseTop + dy).coerceIn(0, (frameH - newHeight).coerceAtLeast(0))
             )
         } else {
+            // subtask 2166（sub 2274 でリリースラインへ取り込み）: 下限も
+            // frameLeft／frameTop（表示枠の原点）へ揃える（上記の baseRightPx
+            // と同じ対称化）。上限側にはレビュー修正で下限ガードも付ける
+            // （newWidth > w 等で上限が下限を下回ると coerceIn が例外になるため）。
             Pair(
-                frameLeftPx.coerceIn(0, frameLeft + w - newWidth),
+                frameLeftPx.coerceIn(
+                    frameLeft,
+                    (frameLeft + w - newWidth).coerceAtLeast(frameLeft)
+                ),
                 (frameTop + (rect[1] * h + artworkOffsetY))
-                    .toInt().coerceIn(0, frameTop + h - newHeight)
+                    .toInt().coerceIn(
+                        frameTop,
+                        (frameTop + h - newHeight).coerceAtLeast(frameTop)
+                    )
             )
         }
         val lp = (view.layoutParams as? FrameLayout.LayoutParams)
