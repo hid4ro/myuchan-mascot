@@ -94,6 +94,8 @@
 
 ### M-14　アプリを更新すると常駐が戻らない　優先度：高
 
+実装版：v3.9.52（versionCode 109）
+
 - 現状：APK を入れ替えるとプロセスが止まる。`START_STICKY` では戻らず、設定画面を開くまでマスコットが消えたままになる。Manifest に `MY_PACKAGE_REPLACED` の受け口がない。
 - 直し方：`MY_PACKAGE_REPLACED` を受ける receiver を足し、`Prefs.isResidentEnabled()` が true のときだけ `MascotService.start` 相当（ただし `setHidden(false)` はしない。退避中なら退避のまま）を呼ぶ。この Intent からの前面サービス起動は Android の例外で許されている。再起動の後の自動起動（BOOT_COMPLETED）は、インカムの仕様の 1章の3でひろむが決めるので、ここでは足さない。
 

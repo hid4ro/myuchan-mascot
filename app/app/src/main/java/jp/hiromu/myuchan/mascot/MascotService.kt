@@ -16161,19 +16161,24 @@ class MascotService : Service() {
             Prefs.setResidentEnabled(context, true)
             // 設定画面からの明示的な開始は「表示する」操作なので、退避状態も解除する
             Prefs.setHidden(context, false)
-            val intent = Intent(context, MascotService::class.java)
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
-                }
-            } catch (_: Exception) {
-            }
+            launchResident(context)
             // v3.9.19: 明示的な開始操作のついでに通知リスナーの
             // 健全性も確認する（subtask 936）。未接続なら再バインド
             // を要求する（本体の起動時チェックと同じ入口）。
             SpeechListener.ensureListenerConnection(context)
+        }
+
+        /** APK 更新後は保存されている退避状態を引き継ぐ。 */
+        fun restoreResident(context: Context) {
+            if (Prefs.isResidentEnabled(context)) launchResident(context)
+        }
+
+        private fun launchResident(context: Context) {
+            try {
+                context.startForegroundService(Intent(context, MascotService::class.java))
+            } catch (e: RuntimeException) {
+                Log.w("MascotService", "Unable to start resident service", e)
+            }
         }
 
         fun stop(context: Context) {

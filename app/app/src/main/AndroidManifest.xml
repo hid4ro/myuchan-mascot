@@ -29,6 +29,14 @@
             </intent-filter>
         </activity>
 
+        <receiver
+            android:name=".ResidentRestartReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <!-- v3.5.2: CopyRelayActivity / FreeInputActivity / AutoSendService は
              機能削除に伴い宣言も除去した（仕様書 §36）。 -->
 
