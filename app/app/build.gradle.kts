@@ -50,5 +50,6 @@ android {
 }
 
 dependencies {
-    // 依存ライブラリなし（フレームワークAPIのみで実装）
+    // 実行時はフレームワークAPIのみ。
+    testImplementation("junit:junit:4.13.2")
 }

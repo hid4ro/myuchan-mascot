@@ -27,6 +27,8 @@ import android.widget.Toast
 
 class MainActivity : Activity() {
 
+    private lateinit var settingsScroll: ScrollView
+    private lateinit var intercomSettings: IntercomSettings
     private lateinit var statusText: TextView
     private lateinit var targetText: TextView
     private lateinit var sizeText: TextView
@@ -383,6 +385,9 @@ class MainActivity : Activity() {
             ) { chooseApprovalToClear() }.root
         )
 
+        intercomSettings = IntercomSettings(this)
+        root.addView(intercomSettings.card)
+
         // v3.5.2: 長い説明文は末尾の「使い方」カードへ移した（文言は不変）。
         val helpCard = settingsCard("使い方")
         root.addView(helpCard)
@@ -416,18 +421,52 @@ class MainActivity : Activity() {
 
         // （v2.6: 診断セクションは削除した。幽霊化の原因が確定し、単一窓化で解消済み）
 
-        setContentView(ScrollView(this).apply {
+        settingsScroll = ScrollView(this).apply {
             setBackgroundColor(0xFFF2F3F8.toInt())
             addView(root)
-        })
+        }
+        setContentView(settingsScroll)
+        openIntercomIfRequested(intent)
 
         requestNotificationPermissionIfNeeded()
         refreshStatus()
     }
 
+    override fun onStart() {
+        super.onStart()
+        intercomSettings.start()
+    }
+
     override fun onResume() {
         super.onResume()
         if (::statusText.isInitialized) refreshStatus()
+        intercomSettings.resume()
+    }
+
+    override fun onStop() {
+        intercomSettings.stop()
+        super.onStop()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openIntercomIfRequested(intent)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == IntercomSettings.REQUEST_PERMISSION) {
+            intercomSettings.permissionResult(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+        }
+    }
+
+    private fun openIntercomIfRequested(intent: Intent) {
+        if (!intent.getBooleanExtra(MascotService.EXTRA_OPEN_INTERCOM, false)) return
+        intent.removeExtra(MascotService.EXTRA_OPEN_INTERCOM)
+        settingsScroll.post { settingsScroll.smoothScrollTo(0, intercomSettings.card.top) }
     }
 
     private fun showGlowRelaySettings() {
@@ -768,7 +807,7 @@ class MainActivity : Activity() {
     }
 
     /** v3.5.1: 設定画面のカード（白背景・角丸・細い枠線＋見出し）。 */
-    private fun settingsCard(title: String): LinearLayout {
+    internal fun settingsCard(title: String): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(16))
@@ -793,7 +832,7 @@ class MainActivity : Activity() {
     }
 
     /** v3.5.2: カード内の行の区切り線。 */
-    private fun divider(): View =
+    internal fun divider(): View =
     View(this).apply {
         setBackgroundColor(0xFFE9EBF2.toInt())
         layoutParams = LinearLayout.LayoutParams(
@@ -802,7 +841,7 @@ class MainActivity : Activity() {
     }
 
     /** v3.5.2: 設定行の構成要素（動的ラベルの書き換え用）。 */
-    private class RowViews(
+    internal class RowViews(
     val root: LinearLayout,
     val title: TextView,
     val value: TextView?,
@@ -815,7 +854,7 @@ class MainActivity : Activity() {
     * 現在値を出さない。タイトルが空文字の行は refreshStatus が後から
     * ラベルを設定する（⑦⑧⑨と表示コーナー）。
     */
-    private fun actionRow(
+    internal fun actionRow(
     title: String,
     desc: String?,
     value: String?,
@@ -875,7 +914,7 @@ class MainActivity : Activity() {
     * 無効化する。v3.5.2: タイトル＋補足説明（左）とスイッチ（右）の
     * 行レイアウトに統一した。
     */
-    private fun addSwitchRow(
+    internal fun addSwitchRow(
     parent: LinearLayout,
     label: String,
     desc: String?,
@@ -919,7 +958,7 @@ class MainActivity : Activity() {
         return switch
     }
 
-    private fun dp(value: Int): Int =
+    internal fun dp(value: Int): Int =
     TypedValue.applyDimension(
     TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics
 ).toInt()

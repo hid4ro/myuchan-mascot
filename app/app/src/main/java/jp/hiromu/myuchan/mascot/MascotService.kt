@@ -2190,6 +2190,7 @@ class MascotService : Service() {
         override fun run() {
             if (!screenInteractive || glowRelayConfig == null) return
             fetchGlowRelayState()
+            if (IntercomPrefs.isEnabled(this@MascotService)) IntercomRecorder.prepare(this@MascotService)
             handler.postDelayed(this, GLOW_RELAY_POLL_INTERVAL_MS)
         }
     }
@@ -2389,6 +2390,34 @@ class MascotService : Service() {
         if (screenInteractive && glowRelayConfig != null) handler.post(glowRelayPollRunnable)
     }
 
+    private lateinit var intercomMonitor: IntercomMonitor
+    private var intercomUpdateRegistered = false
+    private var lastIntercomConnectionSeq = 0L
+    private val intercomUpdateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == IntercomRecorder.ACTION_CHANGED) {
+                updateForegroundNotification()
+                showIntercomGoodbye()
+            }
+        }
+    }
+
+    private fun showIntercomGoodbye() {
+        val state = IntercomRecorder.state
+        val connection = state.liveConnection ?: return
+        if (connection.seq <= lastIntercomConnectionSeq) return
+        lastIntercomConnectionSeq = connection.seq
+        val text = IntercomPrefs.goodbyeText ?: return
+        if (state.connected != true || !IntercomPrefs.isEnabled(this) ||
+            !IntercomPrefs.saysGoodbye(this) || Prefs.isHidden(this) || suppressed || !isOverlayShown
+        ) return
+        if (!IntercomPrefs.reserveGoodbye(this, connection.stamp)) return
+        if (enqueueBubbleMessage(text, categoryRes = null, interrupt = false)) {
+            syncBubbleView()
+            refreshBubbleTimer()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         isRunning = true
@@ -2405,6 +2434,16 @@ class MascotService : Service() {
         } catch (e: RuntimeException) {
             Log.w("MascotService", "Unable to monitor screen state", e)
         }
+        lastIntercomConnectionSeq = IntercomRecorder.state.liveConnection?.seq ?: 0L
+        intercomMonitor = IntercomMonitor(this, handler)
+        intercomMonitor.start()
+        val intercomFilter = IntentFilter(IntercomRecorder.ACTION_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(intercomUpdateReceiver, intercomFilter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(intercomUpdateReceiver, intercomFilter)
+        }
+        intercomUpdateRegistered = true
         createChannels()
         getSystemService(NotificationManager::class.java)?.cancel(NOTIF_STOPPED_ID)
         // v3.9.15: 未読件数を復元する（subtask 843）。showOverlay 内の
@@ -2764,6 +2803,10 @@ class MascotService : Service() {
                 updateBrowserStatus(intent.getStringExtra(EXTRA_BROWSER_TEXT).orEmpty())
             }
             ACTION_UPDATE_SIZE -> applyMascotSize()
+            ACTION_REFRESH_INTERCOM -> {
+                intercomMonitor.refresh()
+                updateForegroundNotification()
+            }
             ACTION_REFRESH_GLOW_RELAY -> {
                 val previous = glowRelayConfig
                 val saved = RelayCredentials.read(this, RelayCredentials.Purpose.GLOW)
@@ -2829,6 +2872,11 @@ class MascotService : Service() {
             } catch (_: Exception) {
             }
             screenStateReceiverRegistered = false
+        }
+        intercomMonitor.stop()
+        if (intercomUpdateRegistered) {
+            unregisterReceiver(intercomUpdateReceiver)
+            intercomUpdateRegistered = false
         }
         // v3.6.0: 隅フリックのスライド移動が残っていたら止める
         cancelCornerSlide()
@@ -5004,10 +5052,17 @@ class MascotService : Service() {
     private val stopConfirmationTimeout = Runnable { clearStopConfirmation() }
     private var recallPreview: String? = null
 
-    private fun settingsPendingIntent(): PendingIntent = PendingIntent.getActivity(
-        this, RC_OPEN_SETTINGS, Intent(this, MainActivity::class.java),
-        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-    )
+    private fun settingsPendingIntent(openIntercom: Boolean = false): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java)
+        if (openIntercom) {
+            intent.putExtra(EXTRA_OPEN_INTERCOM, true)
+            intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        return PendingIntent.getActivity(
+            this, if (openIntercom) RC_OPEN_INTERCOM else RC_OPEN_SETTINGS, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
 
     private fun requestStopConfirmation(notificationId: Int) {
         if (!Prefs.isResidentEnabled(this) || stopConfirmation != null) return
@@ -5069,6 +5124,27 @@ class MascotService : Service() {
             return stopConfirmationNotification(confirmation, CHANNEL_FGS)
         }
         val hidden = Prefs.isHidden(this)
+        val intercomEnabled = IntercomPrefs.isEnabled(this)
+        val intercomPermissionMissing = intercomEnabled && !IntercomPrefs.hasPermission(this)
+        val link = IntercomRecorder.state
+        val residentText = when {
+            hidden -> "呼び戻し通知から再表示できます"
+            suppressed -> "対象アプリを表示中なので隠れています"
+            else -> "長押しで通知に引っ込めます"
+        }
+        val intercomText = when {
+            !intercomEnabled -> null
+            intercomPermissionMissing -> "インカムの記録が止まっています。触って許可を確認"
+            IntercomPrefs.address(this) == null -> "インカム：機器を選んでください"
+            link.connected == true -> {
+                val since = link.connectedSince?.let { intercomShortTime.format(it) }
+                if (since == null) "インカム：つながっています"
+                else "インカム：つながっています（${since}から）"
+            }
+            link.connected == false -> "インカム：はずれています"
+            else -> "インカム：接続状態を確認中です"
+        }
+        val body = if (intercomText == null) residentText else "$residentText\n$intercomText"
         val builder = Notification.Builder(this, CHANNEL_FGS)
             .setSmallIcon(R.drawable.mascot_still)
             .setContentTitle(
@@ -5078,18 +5154,13 @@ class MascotService : Service() {
                     else -> "みゅーちゃん常駐中"
                 }
             )
-            .setContentText(
-                when {
-                    hidden -> "呼び戻し通知から再表示できます"
-                    suppressed -> "対象アプリを表示中なので隠れています"
-                    else -> "長押しで通知に引っ込めます"
-                }
-            )
-            .setContentIntent(settingsPendingIntent())
+            .setContentText(if (intercomPermissionMissing) intercomText else body)
+            .setContentIntent(settingsPendingIntent(openIntercom = intercomPermissionMissing))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
             .setVisibility(Notification.VISIBILITY_SECRET)
+        if (intercomText != null) builder.setStyle(Notification.BigTextStyle().bigText(body))
         when {
             hidden -> {
                 builder.addAction(0, "再表示", servicePendingIntent(ACTION_SHOW, RC_SHOW, foreground = true))
@@ -13978,6 +14049,8 @@ class MascotService : Service() {
         private const val ACTION_BROWSER_ACTION_KEY_REMOVED = "jp.hiromu.myuchan.mascot.BROWSER_ACTION_KEY_REMOVED"
         const val ACTION_WORKING_ALIVE = "jp.hiromu.myuchan.mascot.WORKING_ALIVE"
         const val ACTION_BROWSER_ALIVE = "jp.hiromu.myuchan.mascot.BROWSER_ALIVE"
+        private const val ACTION_REFRESH_INTERCOM = "jp.hiromu.myuchan.mascot.REFRESH_INTERCOM"
+        internal const val EXTRA_OPEN_INTERCOM = "extra_open_intercom"
         private const val ACTION_REFRESH_GLOW_RELAY = "jp.hiromu.myuchan.mascot.REFRESH_GLOW_RELAY"
         const val ACTION_UPDATE_SIZE = "jp.hiromu.myuchan.mascot.UPDATE_SIZE"
         const val ACTION_REFRESH_TOP_FADE = "jp.hiromu.myuchan.mascot.REFRESH_TOP_FADE"
@@ -14158,6 +14231,7 @@ class MascotService : Service() {
         private const val NOTIF_STOPPED_ID = 1003
         private const val STOP_CONFIRMATION_MS = 5_000L
         private const val RC_OPEN_SETTINGS = 13
+        private const val RC_OPEN_INTERCOM = 14
 
         /**
          * v3.5.7: 吹き出しの標準表示時間を 12 秒 → 約5秒へ短縮した（本人の
@@ -14220,7 +14294,7 @@ class MascotService : Service() {
         /** 軽いリトライ（第3工程の実測で初回接続の切断が1回あった）。 */
         private const val GLOW_RELAY_MAX_ATTEMPTS = 2
         private const val GLOW_RELAY_RETRY_DELAY_MS = 500L
-        private const val GLOW_RELAY_USER_AGENT = "MyuchanMascot (Android)"
+        internal const val GLOW_RELAY_USER_AGENT = "MyuchanMascot (Android)"
         private const val GLOW_RELAY_KIND_APPROVAL = "approval"
         private const val GLOW_RELAY_KIND_WAITING = "waiting"
 
@@ -16327,6 +16401,16 @@ class MascotService : Service() {
             try {
                 context.startService(intent)
             } catch (_: Exception) {
+            }
+        }
+
+        fun notifyIntercomSettingsChanged(context: Context) {
+            if (!isRunning) return
+            val intent = Intent(context, MascotService::class.java).setAction(ACTION_REFRESH_INTERCOM)
+            try {
+                context.startService(intent)
+            } catch (e: RuntimeException) {
+                Log.w("MascotService", "Unable to refresh intercom settings", e)
             }
         }
 
