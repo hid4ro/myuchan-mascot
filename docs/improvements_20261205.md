@@ -11,6 +11,8 @@
 
 ### M-01　画面が消えている間もポーリングが回り続ける　優先度：高
 
+実装版：v3.9.53（versionCode 110）
+
 - 現状：`MascotService` の4つの定期処理は、画面の状態に関係なく予約され続ける。前面アプリの確認（`fgPollRunnable`、900ms。中で UsageStatsManager.queryEvents と、5分ごとの通知リスナー確認）、グロー中継の取得（`glowRelayPollRunnable`、10秒、毎回 HTTPS）、IME の配置確認（`placementInsetsPoll`、250ms。画面が消えていると中身は飛ばすが、予約は続く）、API 29 のインセット再配信（2秒）。登録している receiver は `ACTION_SCREEN_ON` だけで、画面が消えたことを知る手段がない。中継の取得は1日に約8,600回になる。
 - 直し方：`ACTION_SCREEN_OFF` も受ける（今の `screenOnReceiver` を `screenStateReceiver` に広げる）。画面が消えたら4つの Runnable を `removeCallbacks` する。画面がついたら、今の SCREEN_ON の処理の後に再開する。再開した直後に、前面の確認とグローの取得を1回ずつすぐ走らせる。画面が消えている間に必要な期限の処理（`reconcileStateTimeouts` の120秒タイマー）は、`handler.postDelayed` で一番近い期限に1回だけ予約する。
 - 確かめ方：画面を消して10分置き、ログで4つの Runnable が一度も走っていないこと。画面をつけて1秒以内に、グローと前面の判定が戻ること。

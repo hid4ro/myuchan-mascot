@@ -13,8 +13,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.BitmapFactory
@@ -32,6 +34,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.text.TextUtils
@@ -770,7 +773,6 @@ class MascotService : Service() {
     private var browserActive: Boolean = false
     /** ブラウザカードのアクション文（キャラの下に表示する）。 */
     private var browserActionText: String = ""
-    private var browserTimeout: Runnable? = null
     /** アクション文の小窓（吹き出しと同様の別窓・タッチ透過・本体と重ならない）。 */
     private var browserTextView: TextView? = null
     private var browserTextParams: WindowManager.LayoutParams? = null
@@ -791,7 +793,6 @@ class MascotService : Service() {
     // v2.5: この状態はアニメーション素材の切替（待機⇔作業中）を駆動するためだけに
     // 使う（作業中ハートは v2.5 で廃止。本人の決定 2026-11-14）。 ---
     private var workingActive: Boolean = false
-    private var statusTimeout: Runnable? = null
 
     // --- v3.3: ドラッグ3フェーズ（掴む→移動中→終わり） ---
     // v3.5.1: 本人の新仕様でドラッグ表現を変更した。ドラッグ中は専用素材へ
@@ -966,6 +967,7 @@ class MascotService : Service() {
     // インセットを独立した周期で読み、本体窓の移動による通知には依存しない。
     private val placementInsetsPoll = object : Runnable {
         override fun run() {
+            if (!screenInteractive) return
             val view = rootView ?: return
             if (!isOverlayShown) return
             if (view.display?.state == Display.STATE_ON) {
@@ -992,6 +994,7 @@ class MascotService : Service() {
     // 軽く、定常時のコストは再配信＋矩形比較だけ）。
     private val gestureInsetsRedispatchPoll = object : Runnable {
         override fun run() {
+            if (!screenInteractive) return
             val view = rootView ?: return
             if (!isOverlayShown) return
             if (view.display?.state == Display.STATE_ON) {
@@ -2183,6 +2186,7 @@ class MascotService : Service() {
      *  結果だけメインスレッドへ戻す（NetworkOnMainThread 回避）。 */
     private val glowRelayPollRunnable = object : Runnable {
         override fun run() {
+            if (!screenInteractive) return
             fetchGlowRelayState()
             handler.postDelayed(this, GLOW_RELAY_POLL_INTERVAL_MS)
         }
@@ -2204,15 +2208,13 @@ class MascotService : Service() {
         }
     }
 
-    // --- v3.8: 状態タイマーの世代と期限（仕様書 §57、処方項目6） ---
-    /** 作業中状態の世代番号。更新・解除のたびに進み、古いタイマーの
-     *  発火を無効化する。期限は SystemClock.elapsedRealtime 基準で保持し、
-     *  コールバック側でも世代と期限の両方を照合する。 */
-    private var workingStateGen = 0
+    // 状態の期限は画面のポーリングから独立して管理する。
     private var workingDeadlineElapsedMs = 0L
-    /** ブラウザ状態の世代番号と期限（作業中と同方式）。 */
-    private var browserStateGen = 0
     private var browserDeadlineElapsedMs = 0L
+    private val stateExpiryRunnable = Runnable {
+        reconcileStateTimeouts()
+        scheduleNextStateExpiry()
+    }
 
     // --- v2.3: 本体の出現・消滅トランジション（フェード）の世代管理と進行フラグ ---
     private var overlayTransitionGen = 0
@@ -2321,6 +2323,7 @@ class MascotService : Service() {
     private var lastListenerHealthCheckElapsedMs = 0L
     private val fgPollRunnable = object : Runnable {
         override fun run() {
+            if (!screenInteractive) return
             pollForeground()
             handler.postDelayed(this, FG_POLL_INTERVAL_MS)
         }
@@ -2338,31 +2341,60 @@ class MascotService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    /** v3.9.6: 画面点灯のタイミングで小窓の矩形を再計算する
-     *  （subtask 281。スリープ復帰で被りが直る性質への対策）。 */
-    private val screenOnReceiver = object : android.content.BroadcastReceiver() {
+    @Volatile private var screenInteractive = false
+    private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            handler.post {
-                if (rootView != null && isOverlayShown) {
-                    readPlacementInsets()
-                    layoutAuxiliaryWindows("screen-on")
-                    refreshImeDrivenLayout("screen-on")
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> pauseScreenPolling()
+                Intent.ACTION_SCREEN_ON -> {
+                    reconcileStateTimeouts()
+                    if (rootView != null && isOverlayShown) {
+                        readPlacementInsets()
+                        layoutAuxiliaryWindows("screen-on")
+                        refreshImeDrivenLayout("screen-on")
+                    }
+                    resumeScreenPolling()
                 }
             }
         }
     }
-    private var screenOnReceiverRegistered = false
+    private var screenStateReceiverRegistered = false
+
+    private fun pauseScreenPolling() {
+        screenInteractive = false
+        handler.removeCallbacks(fgPollRunnable)
+        handler.removeCallbacks(glowRelayPollRunnable)
+        handler.removeCallbacks(placementInsetsPoll)
+        handler.removeCallbacks(gestureInsetsRedispatchPoll)
+    }
+
+    private fun resumeScreenPolling() {
+        screenInteractive = true
+        handler.removeCallbacks(fgPollRunnable)
+        handler.removeCallbacks(glowRelayPollRunnable)
+        handler.post(fgPollRunnable)
+        handler.post(glowRelayPollRunnable)
+        if (isOverlayShown) {
+            startPlacementInsetsPolling()
+            startGestureInsetsRedispatchPolling()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         isRunning = true
         try {
-            registerReceiver(
-                screenOnReceiver,
-                android.content.IntentFilter(Intent.ACTION_SCREEN_ON)
-            )
-            screenOnReceiverRegistered = true
-        } catch (_: Exception) {
+            val filter = IntentFilter(Intent.ACTION_SCREEN_ON).apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenStateReceiver, filter)
+            }
+            screenStateReceiverRegistered = true
+        } catch (e: RuntimeException) {
+            Log.w("MascotService", "Unable to monitor screen state", e)
         }
         createChannels()
         // v3.9.15: 未読件数を復元する（subtask 843）。showOverlay 内の
@@ -2412,14 +2444,11 @@ class MascotService : Service() {
                 cancelRecallNotification()
             }
         }
-        // 対象アプリ前面の監視を開始（使用状況アクセス未許可なら poll 側で何もしない）
         lastPollEventTs = System.currentTimeMillis()
         firstPoll = true
-        handler.post(fgPollRunnable)
-        // subtask 1961 (v3.9.43): グロー信号の中継読み取りを開始する。
-        // 起動時照合（即時1回）＋10秒ポーリングで、中継の状態を正と
-        // して赤・黄を復元する。停止は onDestroy で行う。
-        handler.post(glowRelayPollRunnable)
+        if (getSystemService(PowerManager::class.java)?.isInteractive == true) {
+            resumeScreenPolling()
+        }
         // v3.9.19: 通知リスナーの健全性チェック（subtask 936、933 の
         // 再調査 §3／§6.1 の是正）。アプリ更新や OS 側の切断で
         // リスナーが無言で外れていると通知が1件も届かず、グロー
@@ -2761,28 +2790,23 @@ class MascotService : Service() {
         // v3.9.22 (subtask 1051): 前面パッケージの即時経路も解除する
         ForegroundPackageRepository.setListener(null)
         handler.removeCallbacks(provisionalSuppressTimeout)
-        if (screenOnReceiverRegistered) {
+        if (screenStateReceiverRegistered) {
             try {
-                unregisterReceiver(screenOnReceiver)
+                unregisterReceiver(screenStateReceiver)
             } catch (_: Exception) {
             }
-            screenOnReceiverRegistered = false
+            screenStateReceiverRegistered = false
         }
         // v3.6.0: 隅フリックのスライド移動が残っていたら止める
         cancelCornerSlide()
         // v3.6.1: 半透明化の遷移も止める
         cancelTopFade()
-        handler.removeCallbacks(fgPollRunnable)
-        // subtask 1961 (v3.9.43): 中継読み取りのポーリングも止める。
-        handler.removeCallbacks(glowRelayPollRunnable)
+        pauseScreenPolling()
         // v3.9.15: 未読ホップの繰り返しも止める（subtask 843）
         handler.removeCallbacks(unreadHopRunnable)
         // v3.8: 吹き出しタイマーも止める（セッション状態は removeBubbleView が畳む）
         disarmBubbleTimer()
-        statusTimeout?.let { handler.removeCallbacks(it) }
-        statusTimeout = null
-        browserTimeout?.let { handler.removeCallbacks(it) }
-        browserTimeout = null
+        handler.removeCallbacks(stateExpiryRunnable)
         handler.removeCallbacks(browserCompletionReadRunnable)
         // v3.9.22 (subtask 996): 小窓の短時間表示の予約も止める
         handler.removeCallbacks(browserPeekRunnable)
@@ -3386,11 +3410,7 @@ class MascotService : Service() {
      * からも呼ばれる。作業が長引いても表示が途切れないよう、確認のたびに
      * タイマーが張り直される。
      * v2.5: 状態の使い道はアニメーション切替の駆動のみ（ハート表示は廃止）。
-     * v3.8: タイマーは世代番号＋単調時計の期限で管理する（仕様書 §57）。
-     * 更新のたびに世代を進めて古い予約を取り消し、期限を
-     * SystemClock.elapsedRealtime 基準で記録して満了処理を予約する。
-     * コールバック側でも世代と期限を照合し、前面ポーリング側でも期限を
-     * 照合するため、イベントが一切来なくても期限で満了する。
+     * 単調時計の期限を延長し、状態のうち次に切れる期限を予約する。
      */
     private fun updateWorkingStatus() {
         workingActive = true
@@ -3399,32 +3419,9 @@ class MascotService : Service() {
         armWorkingTimeout()
     }
 
-    /** v3.8: 作業中状態の解除タイマーを張り直す（世代を進め、期限を記録する）。 */
     private fun armWorkingTimeout() {
-        val gen = ++workingStateGen
         workingDeadlineElapsedMs = SystemClock.elapsedRealtime() + STATUS_EXPIRY_MS
-        statusTimeout?.let { handler.removeCallbacks(it) }
-        statusTimeout = null
-        scheduleWorkingExpiry(gen)
-    }
-
-    /** v3.8: 満了処理を期限そのものへ予約する（世代・期限の照合つき）。 */
-    private fun scheduleWorkingExpiry(gen: Int) {
-        val remain = (workingDeadlineElapsedMs - SystemClock.elapsedRealtime())
-            .coerceAtLeast(0)
-        val timeout = Runnable {
-            // 世代が進んでいたら（更新・解除済みなら）古い予約として捨てる
-            if (gen != workingStateGen) return@Runnable
-            val left = workingDeadlineElapsedMs - SystemClock.elapsedRealtime()
-            if (left > 0) {
-                // 時計基準のずれで期限前に呼ばれた場合は、残りで張り直す
-                scheduleWorkingExpiry(gen)
-            } else {
-                clearWorkingStatus()
-            }
-        }
-        statusTimeout = timeout
-        handler.postDelayed(timeout, remain)
+        scheduleNextStateExpiry()
     }
 
     /**
@@ -3439,16 +3436,13 @@ class MascotService : Service() {
      * 2026-11-23、handleSpeech 側のコメント参照）。
      * v3.0: 解除はフラグを落とすだけで、実際の表示は refreshAnimState が
      * 優先順位（ブラウザ・吹き出し状態が残っていればそちら）で決める。
-     * v3.8: 解除でも世代を進め、張ってあった満了予約を無効化する。
      * 承認待ち（approvalRequestIds）はここでは解除しない（仕様書 §57）。
      */
     private fun clearWorkingStatus() {
-        if (!workingActive && statusTimeout == null) return
-        workingStateGen++
+        if (!workingActive) return
         workingDeadlineElapsedMs = 0
         workingActive = false
-        statusTimeout?.let { handler.removeCallbacks(it) }
-        statusTimeout = null
+        scheduleNextStateExpiry()
         refreshAnimState()
         refreshEffect()
     }
@@ -3456,25 +3450,15 @@ class MascotService : Service() {
     /**
      * v3.8: 分類できない通知削除へのフォールバック専用の一括解除
      * （仕様書 §57、処方項目6の「削除は共通処理に集約」）。
-     * 先に両状態の世代を進めてタイマーをすべて無効化してから、
-     * フラグ・小窓・表示をまとめて畳む。個別の解除は
+     * 両方の期限を取り消し、フラグ・小窓・表示をまとめて畳む。個別の解除は
      * ACTION_WORKING_REMOVED / ACTION_BROWSER_REMOVED が担う。
      * 承認待ちはここでも解除しない。
      */
     private fun clearAllStatesForRemoval() {
-        if (!workingActive && !browserActive &&
-            statusTimeout == null && browserTimeout == null
-        ) {
-            return
-        }
-        workingStateGen++
-        browserStateGen++
+        if (!workingActive && !browserActive) return
         workingDeadlineElapsedMs = 0
         browserDeadlineElapsedMs = 0
-        statusTimeout?.let { handler.removeCallbacks(it) }
-        statusTimeout = null
-        browserTimeout?.let { handler.removeCallbacks(it) }
-        browserTimeout = null
+        scheduleNextStateExpiry()
         val wasBrowser = browserActive
         workingActive = false
         browserActive = false
@@ -3501,6 +3485,26 @@ class MascotService : Service() {
             now >= browserDeadlineElapsedMs
         ) {
             clearBrowserStatus()
+        }
+        if (waitingResponseActive && now >= waitingDeadlineElapsedMs) {
+            waitingResponseActive = false
+            waitingDeadlineElapsedMs = 0L
+            scheduleNextStateExpiry()
+            refreshEffect()
+            refreshAnimState()
+        }
+    }
+
+    private fun scheduleNextStateExpiry() {
+        handler.removeCallbacks(stateExpiryRunnable)
+        val next = minOf(
+            workingDeadlineElapsedMs.takeIf { it > 0 } ?: Long.MAX_VALUE,
+            browserDeadlineElapsedMs.takeIf { it > 0 } ?: Long.MAX_VALUE,
+            waitingDeadlineElapsedMs.takeIf { it > 0 } ?: Long.MAX_VALUE
+        )
+        if (next != Long.MAX_VALUE) {
+            val delay = (next - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+            handler.postDelayed(stateExpiryRunnable, delay)
         }
     }
 
@@ -3561,28 +3565,12 @@ class MascotService : Service() {
 
     // ---------- v3.9.6: 対応待ち（subtask 690 のオレンジ） ----------
 
-    private val waitingClearRunnable = Runnable {
-        if (waitingResponseActive &&
-            SystemClock.elapsedRealtime() >= waitingDeadlineElapsedMs
-        ) {
-            waitingResponseActive = false
-            refreshEffect()
-            // v3.9.34 レビュー修正 (subtask 1515、指摘1): 失効時にも
-            // モーションを再評価する。従来はグローだけ更新していた
-            // ため、失効直前に記録された対応待ちプールへの保留が
-            // 残り、黄が消えた後に takeA が始まっていた（先生の
-            // JVM 再現）。再評価で保留は最新の行き先へ更新される。
-            refreshAnimState()
-        }
-    }
-
     /** 文面ベースの補助検知が成立したら対応待ち状態を立てる。 */
     private fun noteWaitingResponse() {
         waitingResponseActive = true
         waitingDeadlineElapsedMs =
             SystemClock.elapsedRealtime() + STATUS_TIMEOUT_MS
-        handler.removeCallbacks(waitingClearRunnable)
-        handler.postDelayed(waitingClearRunnable, STATUS_TIMEOUT_MS)
+        scheduleNextStateExpiry()
         refreshEffect()
         // v3.9.34 レビュー修正 (subtask 1515、指摘1): 開始時にも
         // モーションを再評価し、対応待ちプールへの行き先をその場で
@@ -3717,7 +3705,7 @@ class MascotService : Service() {
             val fetched = fetchGlowRelayStateOnce()
             handler.post {
                 relayFetchRunning = false
-                if (fetched != null) applyGlowRelayState(fetched)
+                if (screenInteractive && fetched != null) applyGlowRelayState(fetched)
             }
         }.apply {
             name = "glow-relay-fetch"
@@ -3732,7 +3720,7 @@ class MascotService : Service() {
         Pair<Set<String>, Set<String>>? {
         var attempt = 0
         var lastError: Exception? = null
-        while (attempt < GLOW_RELAY_MAX_ATTEMPTS) {
+        while (screenInteractive && attempt < GLOW_RELAY_MAX_ATTEMPTS) {
             attempt++
             try {
                 val connection = URL(GLOW_RELAY_URL)
@@ -4141,30 +4129,9 @@ class MascotService : Service() {
         handler.postDelayed(browserPeekRunnable, duration)
     }
 
-    /** v3.8: ブラウザ状態の解除タイマーを張り直す（世代を進め、期限を記録する）。 */
     private fun armBrowserTimeout() {
-        val gen = ++browserStateGen
         browserDeadlineElapsedMs = SystemClock.elapsedRealtime() + STATUS_EXPIRY_MS
-        browserTimeout?.let { handler.removeCallbacks(it) }
-        browserTimeout = null
-        scheduleBrowserExpiry(gen)
-    }
-
-    /** v3.8: 満了処理を期限そのものへ予約する（世代・期限の照合つき）。 */
-    private fun scheduleBrowserExpiry(gen: Int) {
-        val remain = (browserDeadlineElapsedMs - SystemClock.elapsedRealtime())
-            .coerceAtLeast(0)
-        val timeout = Runnable {
-            if (gen != browserStateGen) return@Runnable
-            val left = browserDeadlineElapsedMs - SystemClock.elapsedRealtime()
-            if (left > 0) {
-                scheduleBrowserExpiry(gen)
-            } else {
-                clearBrowserStatus()
-            }
-        }
-        browserTimeout = timeout
-        handler.postDelayed(timeout, remain)
+        scheduleNextStateExpiry()
     }
 
     /**
@@ -4176,20 +4143,17 @@ class MascotService : Service() {
      * あわせて、ブラウザタスクの完了信号で残りが無くなった場合の
      * 解除（ACTION_BROWSER_COMPLETED 経路）は、通知の削除ではなく
      * 明示的な完了の知らせなので従来どおり即時解除する。
-     * v3.8: 解除でも世代を進めて満了予約を無効化する。
      * 承認待ちはここでも解除しない（仕様書 §57）。
      */
     private fun clearBrowserStatus() {
-        if (!browserActive && browserTimeout == null) return
-        browserStateGen++
+        if (!browserActive) return
         browserDeadlineElapsedMs = 0
         browserActive = false
         browserActionText = ""
         // v3.9.22 (subtask 996): 短時間表示の予約も一緒に畳む
         handler.removeCallbacks(browserPeekRunnable)
         browserPeekDeadlineElapsedMs = 0
-        browserTimeout?.let { handler.removeCallbacks(it) }
-        browserTimeout = null
+        scheduleNextStateExpiry()
         refreshAnimState()
         refreshEffect()
         syncBrowserTextWindow()
@@ -6991,6 +6955,7 @@ class MascotService : Service() {
     }
 
     private fun startPlacementInsetsPolling() {
+        if (!screenInteractive) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             handler.removeCallbacks(placementInsetsPoll)
             handler.postDelayed(placementInsetsPoll, IME_POLL_INTERVAL_MS)
@@ -6999,6 +6964,7 @@ class MascotService : Service() {
 
     /** subtask 1743: API 29 専用のインセット再配信ポーリングを開始する。 */
     private fun startGestureInsetsRedispatchPolling() {
+        if (!screenInteractive) return
         if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
             handler.removeCallbacks(gestureInsetsRedispatchPoll)
             handler.postDelayed(
