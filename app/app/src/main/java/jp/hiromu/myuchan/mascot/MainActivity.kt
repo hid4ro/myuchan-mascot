@@ -355,16 +355,8 @@ class MainActivity : Activity() {
             Prefs.setVerboseDiagLogEnabled(this, checked)
         }
 
-        // v2.5: 作業中の表現は本体アニメーションの切り替えだけになった
-        // （v2.4.2〜v2.4.5 のドット/ハートは本人の決定で廃止）。説明文もそれに合わせる。
-        val workingCard = settingsCard("作業中の表示（v3.0で変更）")
+        val workingCard = settingsCard("作業中と承認待ち")
         root.addView(workingCard)
-        workingCard.addView(TextView(this).apply {
-            text = "通知元アプリが作業中（「処理中です」等の通知が出ている間）は、本体のアニメーションが作業中の動き（8種類をランダムに切替）に切り替わります。処理中通知の存在を最後に確認してから約30秒が経つと待機に戻ります。拾えるのは通知に出る状態だけです。"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(0xFF5A6070.toInt())
-        })
-        workingCard.addView(divider())
         workingCard.addView(
             actionRow(
                 "承認待ちの表示を解除",
@@ -387,6 +379,13 @@ class MainActivity : Activity() {
             "※v3.0: 本体はアニメーション表示です（Android 9以降。古い場合は静止画＋ゆらぎ表示）。待機・作業中・通常メッセージでは複数のアニメーションがランダムに切り替わり、文頭タグ付きの通知（#乗り換え等）では吹き出しが出ている間だけ専用アニメーションになります。ブラウザ操作中は専用アニメーション＋キャラの下にアクション文が出ます。タップ等の判定はキャラの体の範囲だけに絞ってあり、周りの透明な余白部分はタップしても反応しません。"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(0xFF5A6070.toInt())
+        })
+
+        helpCard.addView(TextView(this).apply {
+            text = "通知元アプリが作業中（「処理中です」等の通知が出ている間）は、本体のアニメーションが作業中の動き（8種類をランダムに切替）に切り替わります。処理中通知の存在を最後に確認してから約30秒が経つと待機に戻ります。拾えるのは通知に出る状態だけです。"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(0xFF5A6070.toInt())
+            setPadding(0, dp(10), 0, 0)
         })
 
         root.addView(TextView(this).apply {
