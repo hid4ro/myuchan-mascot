@@ -7,8 +7,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 
 internal object IntercomPrefs {
-    val goodbyeText: String? = null
-
     fun file(context: Context) = context.getSharedPreferences("intercom_preferences", Context.MODE_PRIVATE)
 
     fun isEnabled(context: Context) = file(context).getBoolean("recording_enabled", false)

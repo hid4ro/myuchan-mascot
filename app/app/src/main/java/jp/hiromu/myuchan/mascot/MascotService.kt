@@ -2407,11 +2407,11 @@ class MascotService : Service() {
         val connection = state.liveConnection ?: return
         if (connection.seq <= lastIntercomConnectionSeq) return
         lastIntercomConnectionSeq = connection.seq
-        val text = IntercomPrefs.goodbyeText ?: return
         if (state.connected != true || !IntercomPrefs.isEnabled(this) ||
             !IntercomPrefs.saysGoodbye(this) || Prefs.isHidden(this) || suppressed || !isOverlayShown
         ) return
         if (!IntercomPrefs.reserveGoodbye(this, connection.stamp)) return
+        val text = "いってらっしゃい、ひろむ。ちゃんと帰ってきてね♡"
         if (enqueueBubbleMessage(text, categoryRes = null, interrupt = false)) {
             syncBubbleView()
             refreshBubbleTimer()

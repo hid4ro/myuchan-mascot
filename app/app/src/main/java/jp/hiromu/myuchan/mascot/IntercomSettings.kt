@@ -174,9 +174,8 @@ internal class IntercomSettings(private val activity: MainActivity) {
             row.alpha = if (active) 1f else 0.45f
             row.isEnabled = active
         }
-        val goodbyeEnabled = active && IntercomPrefs.goodbyeText != null
-        goodbyeRow.alpha = if (goodbyeEnabled) 1f else 0.45f
-        goodbye.isEnabled = goodbyeEnabled
+        goodbyeRow.alpha = if (active) 1f else 0.45f
+        goodbye.isEnabled = active
 
         val strip = when {
             (!permitted && active) || (permissionDenied && !active) -> Strip(
