@@ -16247,7 +16247,7 @@ class MascotService : Service() {
             SpeechListener.ensureListenerConnection(context)
         }
 
-        /** APK 更新後は保存されている退避状態を引き継ぐ。 */
+        /** APK 更新や端末の再起動後は保存されている退避状態を引き継ぐ。 */
         fun restoreResident(context: Context) {
             if (Prefs.isResidentEnabled(context)) launchResident(context)
         }

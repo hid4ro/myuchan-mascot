@@ -6,8 +6,9 @@ import android.content.Intent
 
 class ResidentRestartReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            MascotService.restoreResident(context)
+        when (intent.action) {
+            Intent.ACTION_MY_PACKAGE_REPLACED, Intent.ACTION_BOOT_COMPLETED ->
+                MascotService.restoreResident(context)
         }
     }
 }
