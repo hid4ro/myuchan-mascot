@@ -1,0 +1,240 @@
+diff --git a/worker.js b/worker.js
+--- a/worker.js
++++ b/worker.js
+@@ -608,3 +608,217 @@
++const INTERCOM_PATH = "/intercom/events";
++const INTERCOM_MAX_EVENTS = 200;
++const INTERCOM_MAX_BYTES = 64 * 1024;
++const INTERCOM_MAX_WRITES_PER_MINUTE = 30;
++const INTERCOM_RETENTION_MS = 45 * 24 * 60 * 60 * 1000;
++const intercomEncoder = new TextEncoder();
++const intercomDecoder = new TextDecoder("utf-8", { fatal: true });
++const intercomEventTypes = new Set([
++  "connected", "disconnected", "snapshot", "adapter_on", "adapter_off",
++  "service_started", "service_stopped", "permission_missing", "dropped", "test",
++]);
++const intercomSources = new Set(["acl", "hfp", "manifest", "snapshot", "app"]);
++const intercomInstallIdFormat = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
++const intercomIsoTimeFormat = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/;
++
++const intercomReply = (data, status = 200, headers = {}) =>
++  Response.json(data, { status, headers: { "Cache-Control": "no-store", ...headers } });
++
++async function checkIntercomKey(received, expected) {
++  if (!received || typeof expected !== "string" || !expected) return false;
++  const [a, b] = await Promise.all(
++    [received, expected].map((key) => crypto.subtle.digest("SHA-256", intercomEncoder.encode(key))),
++  );
++  return crypto.subtle.timingSafeEqual(a, b);
++}
++
++function parseIntercomTime(value) {
++  return typeof value === "string" && intercomIsoTimeFormat.test(value) ? Date.parse(value) : NaN;
++}
++
++function isIntercomSeq(value) {
++  return Number.isSafeInteger(value) && value > 0;
++}
++
++function validateIntercomEvent(event, installId) {
++  if (!event || event.schema !== "intercom-event/1" || event.install_id !== installId ||
++      !isIntercomSeq(event.seq) || !intercomEventTypes.has(event.type) || event.device !== "intercom" ||
++      !intercomSources.has(event.source) || !Number.isFinite(parseIntercomTime(event.at)) ||
++      !Number.isSafeInteger(event.elapsed_ms) || event.elapsed_ms < 0 ||
++      !Number.isSafeInteger(event.boot_count) || event.boot_count < -1 ||
++      (event.type === "snapshot" ? typeof event.connected !== "boolean" : event.connected !== null) ||
++      (event.dup_of !== null && (!isIntercomSeq(event.dup_of) || event.dup_of >= event.seq ||
++        (event.type !== "connected" && event.type !== "disconnected"))) ||
++      typeof event.app_version !== "string" || !/^\d+(?:\.\d+)+(?:[-+][\w.-]+)?$/.test(event.app_version) ||
++      event.app_version.length > 40) {
++    return null;
++  }
++  const clean = {
++    schema: event.schema,
++    install_id: installId,
++    seq: event.seq,
++    type: event.type,
++    device: "intercom",
++    source: event.source,
++    at: event.at,
++    elapsed_ms: event.elapsed_ms,
++    boot_count: event.boot_count,
++    connected: event.connected,
++    dup_of: event.dup_of,
++    app_version: event.app_version,
++  };
++  if (event.type === "dropped") {
++    if (!isIntercomSeq(event.from_seq) || !isIntercomSeq(event.to_seq) ||
++        event.from_seq > event.to_seq || event.to_seq >= event.seq) return null;
++    clean.from_seq = event.from_seq;
++    clean.to_seq = event.to_seq;
++  }
++  return clean;
++}
++
++async function readIntercomBody(request) {
++  if (Number(request.headers.get("Content-Length")) > INTERCOM_MAX_BYTES) return { tooLarge: true };
++  if (!request.body) return {};
++  const reader = request.body.getReader();
++  const bytes = new Uint8Array(INTERCOM_MAX_BYTES);
++  let length = 0;
++  try {
++    for (;;) {
++      const { done, value } = await reader.read();
++      if (done) break;
++      if (value.byteLength > INTERCOM_MAX_BYTES - length) {
++        await reader.cancel();
++        return { tooLarge: true };
++      }
++      bytes.set(value, length);
++      length += value.byteLength;
++    }
++    return { body: JSON.parse(intercomDecoder.decode(bytes.subarray(0, length))) };
++  } catch {
++    return {};
++  } finally {
++    reader.releaseLock();
++  }
++}
++
++export class IntercomLog {
++  constructor(ctx) {
++    this.ctx = ctx;
++    this.sql = ctx.storage.sql;
++    this.sql.exec(`
++      CREATE TABLE IF NOT EXISTS events (
++        install_id TEXT NOT NULL,
++        seq INTEGER NOT NULL,
++        at_ms INTEGER NOT NULL,
++        event TEXT NOT NULL,
++        PRIMARY KEY (install_id, seq)
++      );
++      CREATE INDEX IF NOT EXISTS events_by_time ON events (at_ms, install_id, seq);
++      CREATE TABLE IF NOT EXISTS progress (
++        install_id TEXT PRIMARY KEY,
++        acked_seq INTEGER NOT NULL
++      );
++      CREATE TABLE IF NOT EXISTS receipts (
++        install_id TEXT NOT NULL,
++        first_seq INTEGER NOT NULL,
++        last_seq INTEGER NOT NULL,
++        PRIMARY KEY (install_id, first_seq)
++      );
++      CREATE TABLE IF NOT EXISTS write_times (at_ms INTEGER NOT NULL);
++      CREATE INDEX IF NOT EXISTS write_times_by_time ON write_times (at_ms);
++    `);
++  }
++
++  async fetch(request) {
++    if (request.method === "GET") return this.read(request);
++    const { body, tooLarge } = await readIntercomBody(request);
++    if (tooLarge) return intercomReply({ error: "body_too_large" }, 413);
++    if (!body || typeof body.install_id !== "string" || !intercomInstallIdFormat.test(body.install_id) ||
++        !Array.isArray(body.events) || body.events.length === 0) {
++      return intercomReply({ error: "invalid_body" }, 400);
++    }
++    if (body.events.length > INTERCOM_MAX_EVENTS) return intercomReply({ error: "too_many_events" }, 413);
++    const events = body.events.map((event) => validateIntercomEvent(event, body.install_id));
++    if (events.some((event) => event === null)) return intercomReply({ error: "invalid_event" }, 400);
++
++    const result = this.ctx.storage.transactionSync(() => this.write(body.install_id, events));
++    return result.rateLimited
++      ? intercomReply({ error: "rate_limited" }, 429, { "Retry-After": "60" })
++      : intercomReply({ ok: true, acked_seq: result.ackedSeq });
++  }
++
++  read(request) {
++    const url = new URL(request.url);
++    const since = parseIntercomTime(url.searchParams.get("since"));
++    const until = parseIntercomTime(url.searchParams.get("until"));
++    if (!Number.isFinite(since) || !Number.isFinite(until) || since >= until) {
++      return intercomReply({ error: "invalid_interval" }, 400);
++    }
++    const events = this.sql.exec(`
++      SELECT event FROM events WHERE at_ms >= ? AND at_ms < ?
++      ORDER BY at_ms, install_id, seq
++    `, Math.max(since, Date.now() - INTERCOM_RETENTION_MS), until)
++      .toArray().map(({ event }) => JSON.parse(event));
++    return intercomReply({ events });
++  }
++
++  write(installId, events) {
++    const now = Date.now();
++    this.sql.exec("DELETE FROM write_times WHERE at_ms <= ?", now - 60_000);
++    if (this.sql.exec("SELECT COUNT(*) AS count FROM write_times").one().count >= INTERCOM_MAX_WRITES_PER_MINUTE) {
++      return { rateLimited: true };
++    }
++    this.sql.exec("INSERT INTO write_times VALUES (?)", now);
++
++    let ackedSeq = this.sql.exec("SELECT acked_seq FROM progress WHERE install_id = ?", installId)
++      .toArray()[0]?.acked_seq ?? 0;
++    for (const event of events) {
++      if (event.seq <= ackedSeq) continue;
++      // An out-of-order event may already have expired from the events table.
++      const received = this.sql.exec(`
++        SELECT 1 FROM receipts WHERE install_id = ? AND first_seq <= ? AND last_seq >= ? LIMIT 1
++      `, installId, event.seq, event.seq).toArray().length > 0;
++      if (received) continue;
++      const inserted = this.sql.exec(`
++        INSERT OR IGNORE INTO events (install_id, seq, at_ms, event) VALUES (?, ?, ?, ?)
++      `, installId, event.seq, parseIntercomTime(event.at), JSON.stringify(event)).rowsWritten;
++      if (!inserted) continue;
++      this.addReceipt(installId, event.seq, event.seq);
++      if (event.type === "dropped" && event.to_seq > ackedSeq) {
++        this.addReceipt(installId, Math.max(ackedSeq + 1, event.from_seq), event.to_seq);
++      }
++    }
++    const next = this.sql.exec(`
++      SELECT last_seq FROM receipts
++      WHERE install_id = ? AND first_seq <= ? AND last_seq > ?
++      ORDER BY last_seq DESC LIMIT 1
++    `, installId, ackedSeq + 1, ackedSeq).toArray()[0];
++    if (next) {
++      ackedSeq = next.last_seq;
++      this.sql.exec("DELETE FROM receipts WHERE install_id = ? AND last_seq <= ?", installId, ackedSeq);
++    }
++    this.sql.exec(`
++      INSERT INTO progress VALUES (?, ?)
++      ON CONFLICT (install_id) DO UPDATE SET acked_seq = excluded.acked_seq
++    `, installId, ackedSeq);
++    this.sql.exec("DELETE FROM events WHERE at_ms < ?", now - INTERCOM_RETENTION_MS);
++    return { ackedSeq };
++  }
++
++  addReceipt(installId, first, last) {
++    const { earliest, latest } = this.sql.exec(`
++      SELECT MIN(first_seq) AS earliest, MAX(last_seq) AS latest FROM receipts
++      WHERE install_id = ? AND first_seq <= ? AND last_seq >= ?
++    `, installId, last + 1, first - 1).one();
++    if (earliest !== null) {
++      this.sql.exec(`
++        DELETE FROM receipts WHERE install_id = ? AND first_seq <= ? AND last_seq >= ?
++      `, installId, last + 1, first - 1);
++    }
++    this.sql.exec("INSERT INTO receipts VALUES (?, ?, ?)", installId,
++      Math.min(first, earliest ?? first), Math.max(last, latest ?? last));
++  }
++}
++
+ export default {
+   async fetch(request, env) {
+     const url = new URL(request.url);
+@@ -629,6 +843,18 @@
+       }
+       return stub.fetch("https://do/state", { method: "GET" });
+     }
++    if (request.method === "POST" && url.pathname === INTERCOM_PATH) {
++      if (!(await checkIntercomKey(request.headers.get("X-Device-Key"), env.DEVICE_KEY))) {
++        return intercomReply({ error: "unauthorized" }, 401);
++      }
++      return env.INTERCOM_LOG.get(env.INTERCOM_LOG.idFromName("main")).fetch(request);
++    }
++    if (request.method === "GET" && url.pathname === INTERCOM_PATH) {
++      if (!(await checkIntercomKey(request.headers.get("X-Diary-Key"), env.DIARY_READ_KEY))) {
++        return intercomReply({ error: "unauthorized" }, 401);
++      }
++      return env.INTERCOM_LOG.get(env.INTERCOM_LOG.idFromName("main")).fetch(request);
++    }
+     return new Response("not found", { status: 404 });
+   }
+ };
