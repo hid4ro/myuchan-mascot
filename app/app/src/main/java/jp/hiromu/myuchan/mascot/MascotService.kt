@@ -30,6 +30,7 @@ import android.graphics.drawable.Animatable2
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -64,6 +65,7 @@ import android.widget.Toast
 import kotlin.math.roundToInt
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.UUID
 import org.json.JSONObject
 
 /**
@@ -78,7 +80,7 @@ import org.json.JSONObject
  * - 抑制中（SUPPRESSED）: 対象アプリ（通知元アプリ）が前面にある間だけ一時的に隠した状態（v2.1新設）。
  *   退避とは別状態で、呼び戻し通知は出さない。対象アプリが前面でなくなれば自動で再表示する。
  *   退避中に抑制条件になっても、退避が優先され再表示はしない。
- * - 停止中（STOPPED）: サービス終了。通知は両方とも無い。再開は設定画面から。
+ * - 停止中（STOPPED）: サービス終了。通知から完全停止した場合は設定を開く停止通知を残す。
  *   ★v2.1原則: 停止中（resident_enabled=false）は通知が届いてもサービスを起動しない。
  *
  * Androidの制約上、Foreground Service には常駐通知が必須なので、
@@ -2347,6 +2349,9 @@ class MascotService : Service() {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> pauseScreenPolling()
                 Intent.ACTION_SCREEN_ON -> {
+                    if (stopConfirmation?.let { SystemClock.elapsedRealtime() >= it.expiresAt } == true) {
+                        clearStopConfirmation()
+                    }
                     reconcileStateTimeouts()
                     if (rootView != null && isOverlayShown) {
                         readPlacementInsets()
@@ -2397,6 +2402,7 @@ class MascotService : Service() {
             Log.w("MascotService", "Unable to monitor screen state", e)
         }
         createChannels()
+        getSystemService(NotificationManager::class.java)?.cancel(NOTIF_STOPPED_ID)
         // v3.9.15: 未読件数を復元する（subtask 843）。showOverlay 内の
         // refreshEffect が未読グローを再解決し、ホップも再開する。
         unreadMessageCount = Prefs.unreadMessageCount(this)
@@ -2768,7 +2774,18 @@ class MascotService : Service() {
             ACTION_TOGGLE -> {
                 if (Prefs.isHidden(this)) showOverlayInternal() else hideOverlayInternal()
             }
-            ACTION_STOP -> stopCompletely()
+            ACTION_STOP -> requestStopConfirmation(
+                intent.getIntExtra(EXTRA_NOTIFICATION_ID, NOTIF_FGS_ID)
+            )
+            ACTION_CONFIRM_STOP, ACTION_CANCEL_STOP -> {
+                val confirmation = stopConfirmation
+                if (confirmation != null && intent.data?.lastPathSegment == confirmation.token) {
+                    val confirmed = intent.action == ACTION_CONFIRM_STOP &&
+                        SystemClock.elapsedRealtime() < confirmation.expiresAt
+                    clearStopConfirmation(restore = !confirmed)
+                    if (confirmed) stopCompletely()
+                }
+            }
             ACTION_RESET_POSITION -> {
                 val home = Prefs.homeCorner(this)
                 if (rootView != null && positionInitialized) {
@@ -2807,6 +2824,7 @@ class MascotService : Service() {
         // v3.8: 吹き出しタイマーも止める（セッション状態は removeBubbleView が畳む）
         disarmBubbleTimer()
         handler.removeCallbacks(stateExpiryRunnable)
+        clearStopConfirmation(restore = false)
         handler.removeCallbacks(browserCompletionReadRunnable)
         // v3.9.22 (subtask 996): 小窓の短時間表示の予約も止める
         handler.removeCallbacks(browserPeekRunnable)
@@ -4182,6 +4200,7 @@ class MascotService : Service() {
         // v2.3: 即時除去ではなく、早めのフェードアウト（160ms）で消す
         removeOverlayViewAnimated()
         Prefs.setHidden(this, true)
+        clearStopConfirmation()
         showRecallNotification()
         updateForegroundNotification()
     }
@@ -4193,6 +4212,7 @@ class MascotService : Service() {
      */
     private fun showOverlayInternal() {
         Prefs.setHidden(this, false)
+        clearStopConfirmation()
         // v3.8: 復帰時にも状態タイマーの期限を照合する（§57）
         reconcileStateTimeouts()
         if (!suppressed) {
@@ -4208,7 +4228,7 @@ class MascotService : Service() {
         updateForegroundNotification()
     }
 
-    /** 完全停止: 両方の通知を消してサービスを終了する。自動復活もしない。 */
+    /** 通知からの完全停止を確定し、設定を開ける停止通知を残す。 */
     private fun stopCompletely() {
         Prefs.setResidentEnabled(this, false)
         Prefs.setHidden(this, false)
@@ -4216,6 +4236,17 @@ class MascotService : Service() {
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {
+        }
+        try {
+            val notification = Notification.Builder(this, CHANNEL_FGS)
+                .setSmallIcon(R.drawable.mascot_still)
+                .setContentTitle("みゅーちゃんは止まっています")
+                .setContentIntent(settingsPendingIntent())
+                .setAutoCancel(true)
+                .build()
+            getSystemService(NotificationManager::class.java)?.notify(NOTIF_STOPPED_ID, notification)
+        } catch (e: RuntimeException) {
+            Log.w("MascotService", "Unable to show stopped notification", e)
         }
         stopSelf()
     }
@@ -4943,13 +4974,81 @@ class MascotService : Service() {
         )
     }
 
-    private fun buildForegroundNotification(): Notification {
-        val hidden = Prefs.isHidden(this)
-        val openApp = PendingIntent.getActivity(
-            this, RC_OPEN_SETTINGS,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    private data class StopConfirmation(
+        val notificationId: Int,
+        val token: String,
+        val expiresAt: Long
+    )
+
+    private var stopConfirmation: StopConfirmation? = null
+    private val stopConfirmationTimeout = Runnable { clearStopConfirmation() }
+    private var recallPreview: String? = null
+
+    private fun settingsPendingIntent(): PendingIntent = PendingIntent.getActivity(
+        this, RC_OPEN_SETTINGS, Intent(this, MainActivity::class.java),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    private fun requestStopConfirmation(notificationId: Int) {
+        if (!Prefs.isResidentEnabled(this) || stopConfirmation != null) return
+        if (notificationId == NOTIF_RECALL_ID && !Prefs.isHidden(this)) return
+        stopConfirmation = StopConfirmation(
+            notificationId, UUID.randomUUID().toString(),
+            SystemClock.elapsedRealtime() + STOP_CONFIRMATION_MS
         )
+        handler.postDelayed(stopConfirmationTimeout, STOP_CONFIRMATION_MS)
+        if (notificationId == NOTIF_RECALL_ID) updateRecallNotification()
+        else updateForegroundNotification()
+    }
+
+    private fun clearStopConfirmation(restore: Boolean = true) {
+        val confirmation = stopConfirmation ?: return
+        stopConfirmation = null
+        handler.removeCallbacks(stopConfirmationTimeout)
+        if (restore) {
+            if (confirmation.notificationId == NOTIF_FGS_ID) updateForegroundNotification()
+            else if (Prefs.isHidden(this)) updateRecallNotification()
+        }
+    }
+
+    private fun stopRequestPendingIntent(notificationId: Int): PendingIntent {
+        val intent = Intent(this, MascotService::class.java)
+            .setAction(ACTION_STOP)
+            .putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+        return PendingIntent.getService(
+            this, notificationId, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
+    private fun stopConfirmationNotification(confirmation: StopConfirmation, channel: String): Notification {
+        fun actionIntent(action: String): PendingIntent {
+            val intent = Intent(this, MascotService::class.java).setAction(action)
+                .setData(Uri.parse("mascot://stop/${confirmation.token}"))
+            return PendingIntent.getService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+        }
+
+        return Notification.Builder(this, channel)
+            .setSmallIcon(R.drawable.mascot_still)
+            .setContentTitle("止めますか？")
+            .setContentIntent(settingsPendingIntent())
+            .addAction(0, "止める", actionIntent(ACTION_CONFIRM_STOP))
+            .addAction(0, "やめる", actionIntent(ACTION_CANCEL_STOP))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(
+                if (channel == CHANNEL_FGS) Notification.VISIBILITY_SECRET
+                else Notification.VISIBILITY_PRIVATE
+            )
+            .build()
+    }
+
+    private fun buildForegroundNotification(): Notification {
+        val confirmation = stopConfirmation
+        if (confirmation?.notificationId == NOTIF_FGS_ID) {
+            return stopConfirmationNotification(confirmation, CHANNEL_FGS)
+        }
+        val hidden = Prefs.isHidden(this)
         val builder = Notification.Builder(this, CHANNEL_FGS)
             .setSmallIcon(R.drawable.mascot_still)
             .setContentTitle(
@@ -4966,7 +5065,7 @@ class MascotService : Service() {
                     else -> "長押しで通知に引っ込めます"
                 }
             )
-            .setContentIntent(openApp)
+            .setContentIntent(settingsPendingIntent())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
@@ -4983,7 +5082,7 @@ class MascotService : Service() {
                 builder.addAction(0, "隠す", servicePendingIntent(ACTION_HIDE, RC_HIDE, foreground = false))
             }
         }
-        builder.addAction(0, "完全停止", servicePendingIntent(ACTION_STOP, RC_STOP, foreground = false))
+        builder.addAction(0, "完全停止", stopRequestPendingIntent(NOTIF_FGS_ID))
         return builder.build()
     }
 
@@ -5020,7 +5119,26 @@ class MascotService : Service() {
      * preview が渡された場合は、退避中に届いた通知の内容を文面へ反映する（再表示はしない）。
      */
     private fun showRecallNotification(preview: String? = null) {
-        val notification = Notification.Builder(this, CHANNEL_RECALL)
+        recallPreview = preview
+        updateRecallNotification()
+    }
+
+    private fun updateRecallNotification() {
+        val confirmation = stopConfirmation
+        val notification = if (confirmation?.notificationId == NOTIF_RECALL_ID) {
+            stopConfirmationNotification(confirmation, CHANNEL_RECALL)
+        } else {
+            buildRecallNotification()
+        }
+        try {
+            getSystemService(NotificationManager::class.java)?.notify(NOTIF_RECALL_ID, notification)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun buildRecallNotification(): Notification {
+        val preview = recallPreview
+        return Notification.Builder(this, CHANNEL_RECALL)
             .setSmallIcon(R.drawable.mascot_still)
             .setContentTitle("みゅーちゃんは待機中")
             .setContentText(
@@ -5029,27 +5147,16 @@ class MascotService : Service() {
             )
             .setContentIntent(servicePendingIntent(ACTION_SHOW, RC_SHOW, foreground = true))
             .addAction(0, "再表示", servicePendingIntent(ACTION_SHOW, RC_SHOW, foreground = true))
-            .addAction(
-                0, "設定",
-                PendingIntent.getActivity(
-                    this, RC_OPEN_SETTINGS,
-                    Intent(this, MainActivity::class.java),
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                )
-            )
-            .addAction(0, "完全停止", servicePendingIntent(ACTION_STOP, RC_STOP, foreground = false))
+            .addAction(0, "設定", settingsPendingIntent())
+            .addAction(0, "完全停止", stopRequestPendingIntent(NOTIF_RECALL_ID))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .build()
-        try {
-            getSystemService(NotificationManager::class.java)
-                ?.notify(NOTIF_RECALL_ID, notification)
-        } catch (_: Exception) {
-        }
     }
 
     private fun cancelRecallNotification() {
+        recallPreview = null
         try {
             getSystemService(NotificationManager::class.java)?.cancel(NOTIF_RECALL_ID)
         } catch (_: Exception) {
@@ -13855,7 +13962,10 @@ class MascotService : Service() {
         const val ACTION_HIDE = "jp.hiromu.myuchan.mascot.HIDE"
         const val ACTION_SHOW = "jp.hiromu.myuchan.mascot.SHOW"
         const val ACTION_TOGGLE = "jp.hiromu.myuchan.mascot.TOGGLE"
-        const val ACTION_STOP = "jp.hiromu.myuchan.mascot.STOP"
+        private const val ACTION_STOP = "jp.hiromu.myuchan.mascot.STOP"
+        private const val ACTION_CONFIRM_STOP = "jp.hiromu.myuchan.mascot.CONFIRM_STOP"
+        private const val ACTION_CANCEL_STOP = "jp.hiromu.myuchan.mascot.CANCEL_STOP"
+        private const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
         const val ACTION_RESET_POSITION = "jp.hiromu.myuchan.mascot.RESET_POSITION"
         private const val EXTRA_TITLE = "extra_title"
         private const val EXTRA_BODY = "extra_body"
@@ -14022,7 +14132,8 @@ class MascotService : Service() {
         private const val CHANNEL_RECALL = "mascot_recall"
         private const val RC_SHOW = 10
         private const val RC_HIDE = 11
-        private const val RC_STOP = 12
+        private const val NOTIF_STOPPED_ID = 1003
+        private const val STOP_CONFIRMATION_MS = 5_000L
         private const val RC_OPEN_SETTINGS = 13
 
         /**
