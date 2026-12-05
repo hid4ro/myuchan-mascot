@@ -34,6 +34,8 @@
 
 ### M-05　設定画面の見出しの版番号が古い　優先度：高
 
+実装版：v3.9.51（versionCode 108）
+
 - 現状：`MainActivity.onCreate` の見出しが文字列で「みゅーちゃん常駐 設定 (v3.9.37)」になっている。今の版は v3.9.50。版を上げるたびにずれる。
 - 直し方：見出しは「みゅーちゃん常駐 設定」だけにする。版は画面の一番下に小さく「v{BuildConfig.VERSION_NAME}（{versionCode}）」と出す（`buildFeatures { buildConfig = true }` を確認）。
 

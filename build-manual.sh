@@ -805,16 +805,24 @@ mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/rclasses"
   --java "$OUT/gen" --min-sdk-version 26 --target-sdk-version 34 \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
 
-# 2. Kotlinコンパイル（R.javaはシンボル解決用に渡すだけ）
+# 2. Gradle と同じ版情報を Kotlin のコンパイルへ渡す
+GEN_SOURCES="$OUT/gen/jp/hiromu/myuchan/mascot"
+cat > "$GEN_SOURCES/BuildConfig.java" <<EOF
+package jp.hiromu.myuchan.mascot;
+
+public final class BuildConfig {
+    public static final String VERSION_NAME = "$VERSION_NAME";
+    public static final int VERSION_CODE = $VERSION_CODE;
+}
+EOF
+
 "$TC/kotlinc/bin/kotlinc" "$SRC/java/jp/hiromu/myuchan/mascot/"*.kt \
-  "$OUT/gen/jp/hiromu/myuchan/mascot/R.java" \
+  "$GEN_SOURCES/R.java" "$GEN_SOURCES/BuildConfig.java" \
   -cp "$ANDROID_JAR" -include-runtime -d "$OUT/app-classes.jar"
 
-# 3. R.javaのバイトコードをマージ
-# v2.4: -encoding UTF-8 を明示する。文字列リソース（日本語の説明文）を追加したことで
-# R.java に日本語コメントが含まれるようになり、環境のデフォルト文字コード
-# （US-ASCII 等）では javac が unmappable character で失敗するため。
-javac -encoding UTF-8 -cp "$ANDROID_JAR" -d "$OUT/rclasses" "$OUT/gen/jp/hiromu/myuchan/mascot/R.java"
+# 3. 生成された Java クラスをマージ
+javac -encoding UTF-8 -cp "$ANDROID_JAR" -d "$OUT/rclasses" \
+  "$GEN_SOURCES/R.java" "$GEN_SOURCES/BuildConfig.java"
 (cd "$OUT/rclasses" && jar uf "$OUT/app-classes.jar" .)
 
 # 4. dex化

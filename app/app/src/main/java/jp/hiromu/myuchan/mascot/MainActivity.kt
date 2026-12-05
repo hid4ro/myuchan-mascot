@@ -76,7 +76,7 @@ class MainActivity : Activity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "みゅーちゃん常駐 設定 (v3.9.37)"
+            text = "みゅーちゃん常駐 設定"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setTextColor(0xFF1F2430.toInt())
@@ -387,6 +387,14 @@ class MainActivity : Activity() {
             "※v3.0: 本体はアニメーション表示です（Android 9以降。古い場合は静止画＋ゆらぎ表示）。待機・作業中・通常メッセージでは複数のアニメーションがランダムに切り替わり、文頭タグ付きの通知（#乗り換え等）では吹き出しが出ている間だけ専用アニメーションになります。ブラウザ操作中は専用アニメーション＋キャラの下にアクション文が出ます。タップ等の判定はキャラの体の範囲だけに絞ってあり、周りの透明な余白部分はタップしても反応しません。"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(0xFF5A6070.toInt())
+        })
+
+        root.addView(TextView(this).apply {
+            text = "v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(0xFF5A6070.toInt())
+            gravity = Gravity.END
+            setPadding(dp(4), dp(12), dp(4), 0)
         })
 
         // （v2.6: 診断セクションは削除した。幽霊化の原因が確定し、単一窓化で解消済み）
