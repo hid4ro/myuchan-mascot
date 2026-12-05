@@ -148,6 +148,8 @@
 
 ### M-21　`QUERY_ALL_PACKAGES` が要らなくなる　優先度：中
 
+実装版：v3.9.57（versionCode 114）
+
 - 現状：使っているのは通知元アプリの選択だけ（M-08）。
 - 直し方：M-08 の `<queries>` に置き換えて、この権限を外す。`appLabel()`（選んだアプリの名前を出す）は、パッケージ名を指定した `getApplicationInfo` なので、`<queries>` に `<package android:name="…"/>` が要る。そこで、選んだ時点の名前を Prefs に保存して表示に使う形にする。
 

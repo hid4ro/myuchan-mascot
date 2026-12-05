@@ -525,7 +525,7 @@ class MainActivity : Activity() {
         targetText.text = if (pkg == null) {
             "未選択"
         } else {
-            "${appLabel(pkg)}（$pkg）"
+            "${Prefs.targetAppLabel(this) ?: appLabel(pkg)}（$pkg）"
         }
 
         sizeText.text = "${Prefs.mascotSizeDp(this)}dp"
@@ -644,11 +644,13 @@ class MainActivity : Activity() {
 
     private fun showAppPicker() {
         val pm = packageManager
-        val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
-        .filter { it.packageName!= packageName}
-        .filter { pm.getLaunchIntentForPackage(it.packageName)!= null}
-        .map { it.packageName to pm.getApplicationLabel(it).toString()}
-        .sortedBy { it.second.lowercase()}
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = pm.queryIntentActivities(launcher, 0)
+            .map { it.activityInfo.applicationInfo }
+            .filter { it.packageName != packageName }
+            .distinctBy { it.packageName }
+            .map { it.packageName to pm.getApplicationLabel(it).toString() }
+            .sortedBy { it.second.lowercase() }
 
         if (apps.isEmpty()) {
             Toast.makeText(this, "選択できるアプリが見つかりませんでした", Toast.LENGTH_LONG).show()
@@ -658,8 +660,8 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
         .setTitle("通知元アプリを選択")
         .setItems(labels) { dialog, which ->
-            val pkg = apps[which].first
-            Prefs.setTargetPackage(this, pkg)
+            val (pkg, label) = apps[which]
+            Prefs.setTargetPackage(this, pkg, label)
             refreshStatus()
             dialog.dismiss()
         }
@@ -672,7 +674,7 @@ class MainActivity : Activity() {
         val info = packageManager.getApplicationInfo(pkg, 0)
         packageManager.getApplicationLabel(info).toString()
     } catch (e: Exception) {
-        pkg
+        "アプリ名不明"
     }
 
     private fun requestNotificationPermissionIfNeeded() {

@@ -29,6 +29,7 @@ import android.content.Context
 object Prefs {
     private const val FILE = "settings"
     private const val KEY_TARGET_PACKAGE = "target_package"
+    private const val KEY_TARGET_APP_LABEL = "target_app_label"
     private const val KEY_MASCOT_SIZE_DP = "mascot_size_dp"
     private const val KEY_POS_X = "pos_x_px"
     private const val KEY_POS_Y = "pos_y_px"
@@ -71,8 +72,14 @@ object Prefs {
     fun targetPackage(context: Context): String? =
         prefs(context).getString(KEY_TARGET_PACKAGE, null)?.takeIf { it.isNotBlank() }
 
-    fun setTargetPackage(context: Context, pkg: String?) {
-        prefs(context).edit().putString(KEY_TARGET_PACKAGE, pkg).apply()
+    fun targetAppLabel(context: Context): String? =
+        prefs(context).getString(KEY_TARGET_APP_LABEL, null)?.takeIf { it.isNotBlank() }
+
+    fun setTargetPackage(context: Context, pkg: String, label: String) {
+        prefs(context).edit()
+            .putString(KEY_TARGET_PACKAGE, pkg)
+            .putString(KEY_TARGET_APP_LABEL, label)
+            .apply()
     }
 
     fun isOperationToastEnabled(context: Context): Boolean =
