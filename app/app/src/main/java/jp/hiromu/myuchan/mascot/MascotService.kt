@@ -64,7 +64,6 @@ import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.roundToInt
 import java.net.HttpURLConnection
-import java.net.URL
 import java.util.UUID
 import org.json.JSONObject
 
@@ -2182,13 +2181,14 @@ class MascotService : Service() {
      *  中継の応答をそのまま正として置き換える。 */
     private val relayApprovalIds = LinkedHashSet<String>()
     private val relayWaitingIds = LinkedHashSet<String>()
+    @Volatile private var glowRelayConfig: RelayCredentials.Config? = null
     /** 読み取りの実行中フラグ（ポーリングの重なり防止）。 */
     private var relayFetchRunning = false
     /** 10秒ポーリング＋起動時照合。取得自体は別スレッドで行い、
      *  結果だけメインスレッドへ戻す（NetworkOnMainThread 回避）。 */
     private val glowRelayPollRunnable = object : Runnable {
         override fun run() {
-            if (!screenInteractive) return
+            if (!screenInteractive || glowRelayConfig == null) return
             fetchGlowRelayState()
             handler.postDelayed(this, GLOW_RELAY_POLL_INTERVAL_MS)
         }
@@ -2376,13 +2376,17 @@ class MascotService : Service() {
     private fun resumeScreenPolling() {
         screenInteractive = true
         handler.removeCallbacks(fgPollRunnable)
-        handler.removeCallbacks(glowRelayPollRunnable)
         handler.post(fgPollRunnable)
-        handler.post(glowRelayPollRunnable)
+        scheduleGlowRelayPolling()
         if (isOverlayShown) {
             startPlacementInsetsPolling()
             startGestureInsetsRedispatchPolling()
         }
+    }
+
+    private fun scheduleGlowRelayPolling() {
+        handler.removeCallbacks(glowRelayPollRunnable)
+        if (screenInteractive && glowRelayConfig != null) handler.post(glowRelayPollRunnable)
     }
 
     override fun onCreate() {
@@ -2452,6 +2456,7 @@ class MascotService : Service() {
         }
         lastPollEventTs = System.currentTimeMillis()
         firstPoll = true
+        glowRelayConfig = RelayCredentials.read(this, RelayCredentials.Purpose.GLOW)
         if (getSystemService(PowerManager::class.java)?.isInteractive == true) {
             resumeScreenPolling()
         }
@@ -2759,6 +2764,17 @@ class MascotService : Service() {
                 updateBrowserStatus(intent.getStringExtra(EXTRA_BROWSER_TEXT).orEmpty())
             }
             ACTION_UPDATE_SIZE -> applyMascotSize()
+            ACTION_REFRESH_GLOW_RELAY -> {
+                val previous = glowRelayConfig
+                val saved = RelayCredentials.read(this, RelayCredentials.Purpose.GLOW)
+                if (saved?.url?.toExternalForm() != previous?.url?.toExternalForm() ||
+                    saved?.key != previous?.key
+                ) {
+                    glowRelayConfig = saved
+                    applyGlowRelayState(emptySet<String>() to emptySet())
+                    scheduleGlowRelayPolling()
+                }
+            }
             ACTION_REFRESH_TOP_FADE -> updateTopFade()
             ACTION_REFRESH_AVOIDANCE -> {
                 // v3.7.0: 設定画面で「画面のボタン等を避ける」トグルが
@@ -3717,13 +3733,17 @@ class MascotService : Service() {
      *  反映する。取得に失敗した回は何も変えない（直前の状態を維持し、
      *  中継の一時的な到達不能で赤・黄が落ちるのを防ぐ）。 */
     private fun fetchGlowRelayState() {
+        val config = glowRelayConfig ?: return
         if (relayFetchRunning) return
         relayFetchRunning = true
         Thread {
-            val fetched = fetchGlowRelayStateOnce()
+            val fetched = fetchGlowRelayStateOnce(config)
             handler.post {
                 relayFetchRunning = false
-                if (screenInteractive && fetched != null) applyGlowRelayState(fetched)
+                if (screenInteractive) {
+                    if (config !== glowRelayConfig) fetchGlowRelayState()
+                    else if (fetched != null) applyGlowRelayState(fetched)
+                }
             }
         }.apply {
             name = "glow-relay-fetch"
@@ -3734,20 +3754,18 @@ class MascotService : Service() {
 
     /** GET /state を最大 GLOW_RELAY_MAX_ATTEMPTS 回試す。成功時は
      *  kind 別の ID 集合、失敗時は null を返す。 */
-    private fun fetchGlowRelayStateOnce():
+    private fun fetchGlowRelayStateOnce(config: RelayCredentials.Config):
         Pair<Set<String>, Set<String>>? {
         var attempt = 0
         var lastError: Exception? = null
-        while (screenInteractive && attempt < GLOW_RELAY_MAX_ATTEMPTS) {
+        while (screenInteractive && config === glowRelayConfig && attempt < GLOW_RELAY_MAX_ATTEMPTS) {
             attempt++
             try {
-                val connection = URL(GLOW_RELAY_URL)
-                    .openConnection() as HttpURLConnection
+                val connection = config.url.openConnection() as HttpURLConnection
                 try {
                     connection.requestMethod = "GET"
-                    connection.setRequestProperty(
-                        "X-Relay-Read-Key", GLOW_RELAY_READ_KEY
-                    )
+                    connection.instanceFollowRedirects = false
+                    connection.setRequestProperty("X-Relay-Read-Key", config.key)
                     // subtask 1961 第3工程の実測: 既定の UA だと
                     // Cloudflare のエッジに弾かれることがあるため、
                     // 明示の UA を付ける。
@@ -3779,7 +3797,9 @@ class MascotService : Service() {
                 }
             }
         }
-        Log.w("MascotService", "glow relay fetch failed", lastError)
+        if (lastError != null) {
+            Log.w("MascotService", "Glow relay fetch failed: ${lastError.javaClass.simpleName}")
+        }
         return null
     }
 
@@ -13958,6 +13978,7 @@ class MascotService : Service() {
         private const val ACTION_BROWSER_ACTION_KEY_REMOVED = "jp.hiromu.myuchan.mascot.BROWSER_ACTION_KEY_REMOVED"
         const val ACTION_WORKING_ALIVE = "jp.hiromu.myuchan.mascot.WORKING_ALIVE"
         const val ACTION_BROWSER_ALIVE = "jp.hiromu.myuchan.mascot.BROWSER_ALIVE"
+        private const val ACTION_REFRESH_GLOW_RELAY = "jp.hiromu.myuchan.mascot.REFRESH_GLOW_RELAY"
         const val ACTION_UPDATE_SIZE = "jp.hiromu.myuchan.mascot.UPDATE_SIZE"
         const val ACTION_REFRESH_TOP_FADE = "jp.hiromu.myuchan.mascot.REFRESH_TOP_FADE"
         const val ACTION_REFRESH_AVOIDANCE = "jp.hiromu.myuchan.mascot.REFRESH_AVOIDANCE"
@@ -14193,8 +14214,6 @@ class MascotService : Service() {
          *  一時的な到達不能で赤が落ちるのを防ぐ）。
          *  Cloudflare のエッジは既定の UA だと弾くことがあるため
          *  （sub 1961 第3工程の実測）、明示の UA を付ける。 */
-        private const val GLOW_RELAY_URL =
-            "https://glow-relay.hid4ro.workers.dev/state"
         private const val GLOW_RELAY_POLL_INTERVAL_MS = 10_000L
         private const val GLOW_RELAY_CONNECT_TIMEOUT_MS = 5_000
         private const val GLOW_RELAY_READ_TIMEOUT_MS = 5_000
@@ -14202,7 +14221,6 @@ class MascotService : Service() {
         private const val GLOW_RELAY_MAX_ATTEMPTS = 2
         private const val GLOW_RELAY_RETRY_DELAY_MS = 500L
         private const val GLOW_RELAY_USER_AGENT = "MyuchanMascot (Android)"
-        private const val GLOW_RELAY_READ_KEY = "49006e7995b19979ae21b3f6297402eca6d25ee8192005305de5a4b8c03fcb69"
         private const val GLOW_RELAY_KIND_APPROVAL = "approval"
         private const val GLOW_RELAY_KIND_WAITING = "waiting"
 
@@ -16309,6 +16327,16 @@ class MascotService : Service() {
             try {
                 context.startService(intent)
             } catch (_: Exception) {
+            }
+        }
+
+        fun notifyGlowRelaySettingsChanged(context: Context) {
+            if (!isRunning) return
+            val intent = Intent(context, MascotService::class.java).setAction(ACTION_REFRESH_GLOW_RELAY)
+            try {
+                context.startService(intent)
+            } catch (e: RuntimeException) {
+                Log.w("MascotService", "Unable to refresh glow relay settings", e)
             }
         }
 

@@ -1026,8 +1026,8 @@ def main():
         "android.permission.INTERNET" in manifest_src,
     )
     check(
-        "中継読み取り: URL は glow-relay の /state",
-        '"https://glow-relay.hid4ro.workers.dev/state"' in code,
+        "中継読み取り: 設定した HTTPS の宛先から状態を取る",
+        "config.url.openConnection()" in code,
     )
     check(
         "中継読み取り: ポーリング間隔は 10秒",
@@ -1055,12 +1055,9 @@ def main():
         and '"X-Relay-Key"' not in code_ns,
         "書き込み用ヘッダ・キー名がコードに無いこと",
     )
-    relay_key = re.search(
-        r'GLOW_RELAY_READ_KEY = "([0-9a-f]+)"', code
-    )
     check(
-        "中継読み取り: 読み取りキーは 64桁の16進（値そのものは表示しない）",
-        relay_key is not None and len(relay_key.group(1)) == 64,
+        "中継読み取り: 読み取り鍵は設定から読み込む",
+        "RelayCredentials.read" in code and "GLOW_RELAY_READ_KEY" not in code_ns,
     )
     check(
         "中継読み取り: kind 語彙は approval（赤）・waiting（黄）",
@@ -1068,13 +1065,14 @@ def main():
         and 'GLOW_RELAY_KIND_WAITING = "waiting"' in code,
     )
     check(
-        "中継読み取り: onCreate でポーリングを開始する",
-        "handler.post(glowRelayPollRunnable)" in function(code, "onCreate"),
+        "中継読み取り: 画面点灯中に設定があればポーリングを開始する",
+        "resumeScreenPolling()" in function(code, "onCreate")
+        and "handler.post(glowRelayPollRunnable)" in function(code, "scheduleGlowRelayPolling"),
     )
     check(
         "中継読み取り: onDestroy でポーリングを止める",
-        "handler.removeCallbacks(glowRelayPollRunnable)"
-        in function(code, "onDestroy"),
+        "pauseScreenPolling()" in function(code, "onDestroy")
+        and "handler.removeCallbacks(glowRelayPollRunnable)" in function(code, "pauseScreenPolling"),
     )
     check(
         "中継読み取り: 取得は別スレッドで、結果だけ handler へ戻す",

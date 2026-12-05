@@ -13,9 +13,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.provider.Settings
+import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -365,6 +367,12 @@ class MainActivity : Activity() {
             Prefs.setOperationToastEnabled(this, checked)
         }
 
+        val relayCard = settingsCard("中継")
+        root.addView(relayCard)
+        relayCard.addView(actionRow("送り先", "グロー中継の宛先と読み取り鍵を設定します", null) {
+            showGlowRelaySettings()
+        }.root)
+
         val workingCard = settingsCard("作業中と承認待ち")
         root.addView(workingCard)
         workingCard.addView(
@@ -420,6 +428,78 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (::statusText.isInitialized) refreshStatus()
+    }
+
+    private fun showGlowRelaySettings() {
+        val purpose = RelayCredentials.Purpose.GLOW
+        val saved = RelayCredentials.read(this, purpose)
+        val address = EditText(this).apply {
+            hint = "宛先（https://…/state）"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine()
+            setText(saved?.url?.toExternalForm().orEmpty())
+        }
+        val key = EditText(this).apply {
+            hint = if (saved == null) "読み取り鍵" else "読み取り鍵（保存済み）"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            setSingleLine()
+        }
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(address)
+            addView(key)
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle("グロー中継の送り先")
+            .setView(fields)
+            .setNegativeButton("キャンセル", null)
+            .setPositiveButton("保存", null)
+        if (saved != null) {
+            builder.setNeutralButton("消す") { _, _ ->
+                AlertDialog.Builder(this)
+                    .setMessage("グロー中継の宛先と読み取り鍵を消しますか？")
+                    .setNegativeButton("やめる", null)
+                    .setPositiveButton("消す") { _, _ ->
+                        if (RelayCredentials.clear(this, purpose)) {
+                            MascotService.notifyGlowRelaySettingsChanged(this)
+                        } else {
+                            Toast.makeText(this, "中継の設定を消せませんでした", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    .show()
+            }
+        }
+        val dialog = builder.show()
+        dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val enteredUrl = RelayCredentials.httpsUrl(address.text.toString())
+            if (enteredUrl == null) {
+                address.error = "HTTPS の宛先を入力してください"
+                return@setOnClickListener
+            }
+            val url = if (enteredUrl.path.isNullOrEmpty() || enteredUrl.path == "/") {
+                java.net.URL(enteredUrl, "/state")
+            } else {
+                enteredUrl
+            }
+            val enteredKey = key.text.toString().trim()
+            val readKey = enteredKey.ifEmpty {
+                saved?.takeIf { it.url.toExternalForm() == url.toExternalForm() }?.key.orEmpty()
+            }
+            if (!RelayCredentials.validKey(readKey)) {
+                key.error = "読み取り鍵を入力してください"
+                return@setOnClickListener
+            }
+            if (RelayCredentials.save(this, purpose, RelayCredentials.Config(url, readKey))) {
+                MascotService.notifyGlowRelaySettingsChanged(this)
+                dialog.dismiss()
+            } else {
+                key.error = "中継の設定を保存できませんでした"
+            }
+        }
     }
 
     private fun chooseApprovalToClear() {
