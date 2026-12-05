@@ -41,6 +41,7 @@ object Prefs {
     private const val KEY_CORNER_FLICK_ENABLED = "corner_flick_enabled"
     private const val KEY_TOP_FADE_ENABLED = "top_fade_enabled"
     private const val KEY_SCREEN_AVOIDANCE_ENABLED = "screen_avoidance_enabled"
+    private const val KEY_OPERATION_TOAST_ENABLED = "operation_toast_enabled"
     private const val KEY_VERBOSE_DIAG_LOG_ENABLED = "verbose_diag_log_enabled"
     /** v3.9.6: 既読化したブラウザ完了タスクのキー（subtask 666）。 */
     private const val KEY_READ_BROWSER_TASKS = "read_browser_task_ids"
@@ -72,6 +73,13 @@ object Prefs {
 
     fun setTargetPackage(context: Context, pkg: String?) {
         prefs(context).edit().putString(KEY_TARGET_PACKAGE, pkg).apply()
+    }
+
+    fun isOperationToastEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_OPERATION_TOAST_ENABLED, true)
+
+    fun setOperationToastEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_OPERATION_TOAST_ENABLED, enabled).apply()
     }
 
     fun mascotSizeDp(context: Context): Int =

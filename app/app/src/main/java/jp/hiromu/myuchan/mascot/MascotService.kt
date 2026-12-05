@@ -9586,7 +9586,7 @@ class MascotService : Service() {
             onTap = { openTargetApp() }
             onDoubleTap = { onMascotDoubleTap() }
             onLongPress = {
-                Toast.makeText(this@MascotService, "通知に引っ込んだよ。いつでも呼び戻してね", Toast.LENGTH_SHORT).show()
+                showOperationToast("通知に引っ込んだよ。いつでも呼び戻してね")
                 hideOverlayInternal()
             }
             onDragStart = { onDragStarted() }
@@ -9897,7 +9897,7 @@ class MascotService : Service() {
     private fun finishGestureResize() {
         val gesture = touchView ?: return
         Prefs.setMascotSizeDp(this, gesture.currentSizeDp)
-        Toast.makeText(this, "サイズ: ${gesture.currentSizeDp}dp", Toast.LENGTH_SHORT).show()
+        showOperationToast("サイズ: ${gesture.currentSizeDp}dp")
     }
 
     // ---------- v2.1: プログラムアニメーション ----------
@@ -13283,6 +13283,12 @@ class MascotService : Service() {
         )
     }
 
+    private fun showOperationToast(text: String) {
+        if (Prefs.isOperationToastEnabled(this)) {
+            Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     /**
      * v3.5.2: 本体のダブルタップ = サイズの最小化/復帰トグル。
      * 1回目のダブルタップで最小サイズ（MIN_SIZE_DP）へ、もう一度で元の
@@ -13299,11 +13305,7 @@ class MascotService : Service() {
         val minimized = !Prefs.isSizeMinimized(this)
         Prefs.setSizeMinimized(this, minimized)
         applyMascotSize()
-        Toast.makeText(
-            this,
-            if (minimized) "小さくしたよ" else "元のサイズに戻したよ",
-            Toast.LENGTH_SHORT
-        ).show()
+        showOperationToast(if (minimized) "小さくしたよ" else "元のサイズに戻したよ")
     }
 
     private fun dp(value: Int): Int =

@@ -355,6 +355,16 @@ class MainActivity : Activity() {
             Prefs.setVerboseDiagLogEnabled(this, checked)
         }
 
+        featureCard.addView(divider())
+        addSwitchRow(
+            featureCard,
+            "操作のたびに知らせる",
+            "ピンチでのサイズ変更、ダブルタップ、長押しでメッセージを表示します",
+            Prefs.isOperationToastEnabled(this)
+        ) { checked ->
+            Prefs.setOperationToastEnabled(this, checked)
+        }
+
         val workingCard = settingsCard("作業中と承認待ち")
         root.addView(workingCard)
         workingCard.addView(
