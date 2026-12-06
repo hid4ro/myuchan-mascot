@@ -6975,14 +6975,28 @@ class MascotService : Service() {
     }
 
     /**
-     * v3.6.3（仕様書 §47）のプール和集合を通常枠に写す。
-     * リリース素材とフェード中のレイヤーは小窓のアンカー／排除矩形を動かさない。
-     * リリースの絵が通常枠から張り出す場合は小窓の定位置を優先する。
+     * 通常プールと、デコード待ちやフェード中に描画されている通常素材を含める。
+     * リリース素材が通常枠から張り出す場合は小窓の定位置を優先する。
      */
+    private inline fun forEachAuxVisualAsset(include: (Int) -> Unit) {
+        for (resId in auxAnimPool) include(resId)
+        if (currentAssetRes != 0 && currentAssetRes !in DRAG_RELEASE_POOL &&
+            currentAssetRes !in auxAnimPool
+        ) {
+            include(currentAssetRes)
+        }
+        if (stateFadeInProgress && fadingOutAssetRes != 0 &&
+            fadingOutAssetRes !in DRAG_RELEASE_POOL && fadingOutAssetRes !in auxAnimPool
+        ) {
+            include(fadingOutAssetRes)
+        }
+    }
+
+    /** v3.6.3（仕様書 §47）の素材和集合を通常枠に写す。 */
     private fun auxVisualBoundsOnScreen(frame: Rect = auxLayoutFrameOnScreen()): RectF {
         val bounds = RectF()
-        for (resId in auxAnimPool) {
-            val visual = VISUAL_BOUNDS[resId] ?: continue
+        forEachAuxVisualAsset { resId ->
+            val visual = VISUAL_BOUNDS[resId] ?: return@forEachAuxVisualAsset
             bounds.union(artworkBoundsInFrame(visual))
         }
         if (bounds.isEmpty) bounds.set(artworkBoundsInFrame(CANVAS_FULL_BOUNDS))
@@ -7384,7 +7398,7 @@ class MascotService : Service() {
                 missingVisualBounds.add(resId)
             }
         }
-        for (resId in auxAnimPool) noteMissingVisualBounds(resId)
+        forEachAuxVisualAsset { resId -> noteMissingVisualBounds(resId) }
 
         // 最終検証で使う述語（v3.6.2〜v3.7.0 の定義を v3.9.0 でも維持）
         fun Rect.withinSafe(): Boolean =
@@ -9217,8 +9231,7 @@ class MascotService : Service() {
         stateFadeFallback?.let { handler.removeCallbacks(it) }
         stateFadeFallback = null
         pinSettledLayer(target)
-        // v3.5.7: フェードが畳まれたので、小窓のアンカー（描画矩形）は
-        // 新素材だけの矩形へ戻す
+        // フェードが畳まれたので、小窓の排除矩形から旧レイヤーを外す。
         fadingOutAssetRes = 0
         // subtask 1746 (1744 指摘): 旧レイヤーを隠したので、判定枠も
         // 現在の素材だけで再計算する（フェード中は fadingOutAssetRes
@@ -9342,8 +9355,7 @@ class MascotService : Service() {
         // （行列は Drawable と対で決まるため、設定と適用の間に描画が
         // 入ると1フレームだけ FIT_CENTER で表示されてしまう）。
         applyLayerMatrix(incoming, resId)
-        // v3.5.7: フェードの間、小窓のアンカーは新旧素材の描画矩形の
-        // 和集合を使うため、旧素材を退避する（畳むときに 0 へ戻る）
+        // フェード完了まで、旧素材の描画・判定用に素材IDを保持する。
         fadingOutAssetRes = currentAssetRes
         currentAssetRes = resId
         currentLayerIdx = incomingIdx
