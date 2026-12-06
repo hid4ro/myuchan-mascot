@@ -540,6 +540,8 @@ class MascotService : Service() {
     private var animPoolKey: String = ""
     /** 現在のプールの素材リスト（drawable リソースID）。 */
     private var animPool: List<Int> = emptyList()
+    /** 小窓の配置に使う直近の通常プール。リリース再生の抽選では更新しない。 */
+    private var auxAnimPool: List<Int> = emptyList()
     /** v3.3: 保留中の目標プール（保留方式）。状態フラグから解決した行き先が
      *  現在のプールと違う場合、refreshAnimState は即時に切り替えずここへ
      *  記録するだけにし、実際の切替は表示中素材の再生終了時点
@@ -709,6 +711,7 @@ class MascotService : Service() {
      */
     private var logicalX = -1
     private var logicalY = -1
+    /** 実測枠は小窓を出せる状態かの判定と診断に使う。 */
     private var bodyWindowBounds: Rect? = null
     private val bodyScreenLocation = IntArray(2)
     private val bodyWindowLocation = IntArray(2)
@@ -5290,10 +5293,8 @@ class MascotService : Service() {
                 view.getLocationOnScreen(bodyScreenLocation)
                 view.getLocationInWindow(bodyWindowLocation)
                 containUpperBounce()
-                // bodyWindowBounds は「表示枠」の画面矩形として使う
-                // （小窓配置のアンカー・非交差判定は表示枠基準が前提）。
-                // 窓実測からグロー余白を差し引いて表示枠へ戻す（拡大中は
-                // 余白 0 のため従来と一致する）。
+                // 窓実測からグロー余白を差し引き、描画側の表示枠を記録する。
+                // 小窓のアンカーはリリース中も通常枠から計算する。
                 val x = bodyScreenLocation[0] - bodyWindowLocation[0] + extraLeftPx()
                 val y = bodyScreenLocation[1] - bodyWindowLocation[1] + extraTopPx()
                 val frameW = view.width - extraLeftPx() - extraRightPx()
@@ -5487,6 +5488,7 @@ class MascotService : Service() {
         val (initKey, initPool) = resolveAnimPool()
         animPoolKey = initKey
         animPool = initPool
+        auxAnimPool = initPool
         // v3.3: 表示の作り直しでは保留とドラッグ状態も初期状態に戻す
         pendingPoolKey = null
         pendingPool = emptyList()
@@ -5783,16 +5785,16 @@ class MascotService : Service() {
      *   その後でスタックを同じ拡大枠の寸法にし、行列を描き直す。
      * - 通常時: スタックを通常枠の寸法に戻してから窓を反映する。
      */
-    private fun syncReleaseExpandedLayout() {
+    private fun syncReleaseExpandedLayout(keepAuxFrameReady: Boolean = false) {
         if (releaseExpandedActive) {
-            applyWindowGeometry()
+            applyWindowGeometry(keepAuxFrameReady)
             mascotStack?.layoutParams =
                 FrameLayout.LayoutParams(releaseExpandedFrameW, releaseExpandedFrameH)
             refreshReleaseMatrices()
         } else {
             mascotStack?.layoutParams =
                 FrameLayout.LayoutParams(overlayWidthPx(), overlayHeightPx())
-            applyWindowGeometry()
+            applyWindowGeometry(keepAuxFrameReady)
         }
     }
 
@@ -6289,7 +6291,7 @@ class MascotService : Service() {
         // 旧レイヤー（確定表示中）の行列も拡大写像へ切り替える
         // （sync 内の refreshReleaseMatrices 経由）。入ってくる側は
         // crossfadeToDrawable が Drawable と同時に適用する。
-        syncReleaseExpandedLayout()
+        syncReleaseExpandedLayout(keepAuxFrameReady = true)
     }
 
     /**
@@ -6321,7 +6323,7 @@ class MascotService : Service() {
         // subtask 1581 工程3修正1 (P1-2): スタックの寸法も通常枠へ戻す
         // （sync 経由。窓だけ戻してスタックを拡大時のままにすると、待機
         // 素材の FIT_CENTER が別の寸法を基準にしてしまう）。
-        syncReleaseExpandedLayout()
+        syncReleaseExpandedLayout(keepAuxFrameReady = true)
         // 進入マスクのリスナーを片付け、解除の更新に失敗した場合は既存の再試行を使う。
         if (entryMaskGen != null) restoreResizeAlphaMask(entryMaskGen)
         // subtask 1581 工程3修正1 (P2): 拡大中に保留したホップがあれば、
@@ -6397,8 +6399,10 @@ class MascotService : Service() {
      * 組まれているため、通常窓の余白は混ぜず 0 を返す。
      */
     private fun glowMarginPx(): Int =
-        if (releaseExpandedActive) 0
-        else kotlin.math.ceil(overlayWidthPx() * 12.0 / 180.0).toInt().coerceAtLeast(0)
+        if (releaseExpandedActive) 0 else normalGlowMarginPx()
+
+    private fun normalGlowMarginPx(): Int =
+        kotlin.math.ceil(overlayWidthPx() * 12.0 / 180.0).toInt().coerceAtLeast(0)
 
     /**
      * 窓内でのマスコット表示枠の左オフセット。v2.6〜v2.6.1 では吹き出し用
@@ -6435,7 +6439,7 @@ class MascotService : Service() {
      * あった）。本体窓の反映に失敗した場合は、小窓だけ先行して動かさ
      * ないよう、その時点で打ち切る。
      */
-    private fun applyWindowGeometry() {
+    private fun applyWindowGeometry(keepAuxFrameReady: Boolean = false) {
         val params = overlayParams ?: return
         // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、拡大枠の
         // 原点・寸法をその時点で最新の logicalX/Y から算出し直す。
@@ -6471,10 +6475,11 @@ class MascotService : Service() {
         val y = if (positionInitialized) {
             if (releaseExpandedActive) releaseExpandedOriginY - extraTop else logicalY - extraTop
         } else params.y
-        if (params.width != windowW || params.height != windowH ||
-            params.x != x || params.y != y
+        if (!keepAuxFrameReady && (params.width != windowW || params.height != windowH ||
+            params.x != x || params.y != y)
         ) {
-            // 座標反映前の実測枠を使って小窓を出さない。
+            // 本体の移動・通常サイズの変更後は実測を待つ。リリースの
+            // 進入・退出だけなら小窓の通常枠は同じなので、表示を保つ。
             bodyWindowBounds = null
         }
         // subtask 1771 (Codex完成品レビュー指摘1): 変化の有無は実測の
@@ -6916,18 +6921,6 @@ class MascotService : Service() {
         )
     }
 
-    /** キャンバス全体の拡大枠内矩形（尾アンカー用。CANVAS_FULL_BOUNDS 相当）。 */
-    private fun canvasRectInFrame(): RectF {
-        if (!releaseExpandedActive) return artworkBoundsInFrame(CANVAS_FULL_BOUNDS)
-        val s = fitCenterScale()
-        return RectF(
-            releaseCanvasOriginX,
-            releaseCanvasOriginY,
-            releaseCanvasOriginX + 780f * s,
-            releaseCanvasOriginY + 779f * s
-        )
-    }
-
     /** 共通キャンバスの余白を、指定した隅に合わせて詰める量。 */
     private fun artworkOffsetForCorner(corner: Int): Pair<Float, Float> {
         val bounds = artworkBoundsInFrame(ARTWORK_MOTION_BOUNDS)
@@ -6953,43 +6946,51 @@ class MascotService : Service() {
 
     /** 現在描画している素材の矩形。クロスフェード中は新旧2素材の和集合。 */
     private fun mascotVisualBoundsOnScreen(): RectF {
-        return visualBoundsOnScreen(includePool = false) ?: RectF(
+        return visualBoundsOnScreen() ?: RectF(
             mascotScreenX().toFloat(), mascotScreenY().toFloat(),
             (mascotScreenX() + currentFrameWidthPx()).toFloat(),
             (mascotScreenY() + currentFrameHeightPx()).toFloat()
         )
     }
 
-    /**
-    * v3.6.3: 小窓レイアウト（layoutAuxiliaryWindows）専用のアンカー／
-    * 排除矩形（画面座標）。現在のプール（animPool）の全素材と表示中の
-    * 素材（currentAssetRes。プール切替直後のデコード待ちや離し素材の
-    * ワンショット中はプール外の素材が表示されるため）、クロスフェード
-    * 中は旧素材（fadingOutAssetRes）の、不透明外接矩形の和集合を返す。
-    *
-    * 【契機】v3.6.2 で全候補に描画矩形との非交差検証を入れたが、本人の
-    * 実機（v3.6.2 インストール済み）でステータス小窓の右端が本体に
-    * 約30〜40px 被る事象が再発した。切り分けの結果、VISUAL_BOUNDS の
-    * 実測値は同梱素材と完全一致し（alpha>10 の全フレーム和集合を再計算
-    * して照合済み）、配置候補・最終検証・座標変換にも交差を許す経路は
-    * 無かった。残る構造的な弱点は、排除矩形が「その瞬間に表示中の
-    * 1素材」の外接矩形に依存する点だった。プール内では素材ごとに
-    * 外接矩形が大きく異なり（ブラウザプールでは左端 0.082〜0.224、
-    * 下端 0.899〜0.981）、報告された被り量（30〜40px）はこの素材間の
-    * spread と一致する。ローテーションのたびの再アンカー（フェード
-    * 開始・終了時の再レイアウト）に保証が依存する作りをやめ、排除
-    * 矩形をプール全体で不変にすることで、どの素材が表示されても・
-    * 再レイアウトのタイミングによらず、小窓が本体へ被らないことを
-    * 構造として保証する。候補の作り方・優先順位は従来どおりで、
-    * アンカー矩形の定義だけを差し替える。
-    * プールが空／表に無い場合は mascotVisualBoundsOnScreen へ
-    * フォールバックする。
-    */
-    private fun auxVisualBoundsOnScreen(): RectF {
-        return visualBoundsOnScreen(includePool = true) ?: mascotVisualBoundsOnScreen()
+    /** 通常窓を置いた場合の表示枠。グロー余白込みで画面に収めてから余白を戻す。 */
+    private fun auxLayoutFrameOnScreen(): Rect {
+        val margin = normalGlowMarginPx()
+        val frame = Rect(
+            logicalX - margin, logicalY - margin,
+            logicalX + overlayWidthPx() + margin, logicalY + overlayHeightPx() + margin
+        )
+        val screen = realScreenSize()
+        val display = Rect(0, 0, screen.x, screen.y)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            // 旧OSでは FLAG_LAYOUT_IN_SCREEN の窓もナビゲーションバーより内側に置かれる。
+            val safe = safeAreas().body
+            display.left = safe.left
+            display.right = safe.right
+            display.bottom = safe.bottom
+        }
+        Gravity.applyDisplay(Gravity.TOP or Gravity.LEFT, display, frame)
+        frame.inset(margin, margin)
+        return frame
     }
 
-    private fun visualBoundsOnScreen(includePool: Boolean): RectF? {
+    /**
+     * v3.6.3（仕様書 §47）のプール和集合を通常枠に写す。
+     * リリース素材とフェード中のレイヤーは小窓のアンカー／排除矩形を動かさない。
+     * リリースの絵が通常枠から張り出す場合は小窓の定位置を優先する。
+     */
+    private fun auxVisualBoundsOnScreen(frame: Rect = auxLayoutFrameOnScreen()): RectF {
+        val bounds = RectF()
+        for (resId in auxAnimPool) {
+            val visual = VISUAL_BOUNDS[resId] ?: continue
+            bounds.union(artworkBoundsInFrame(visual))
+        }
+        if (bounds.isEmpty) bounds.set(artworkBoundsInFrame(CANVAS_FULL_BOUNDS))
+        bounds.offset(frame.left + artworkOffsetX, frame.top + artworkOffsetY)
+        return bounds
+    }
+
+    private fun visualBoundsOnScreen(): RectF? {
         var result: RectF? = null
         fun include(resId: Int) {
             // subtask 1581 工程3: 拡大モード中は、描画矩形を拡大枠内の
@@ -7008,7 +7009,6 @@ class MascotService : Service() {
                 cur.union(r)
             }
         }
-        if (includePool) for (resId in animPool) include(resId)
         include(currentAssetRes)
         if (stateFadeInProgress) include(fadingOutAssetRes)
         return result?.apply { offset(mascotScreenX() + artworkOffsetX, mascotScreenY() + artworkOffsetY) }
@@ -7328,7 +7328,8 @@ class MascotService : Service() {
         browserTextView?.text?.isNotBlank() == true
         if (!wantBubble && !wantStatus) return
         val moving = isAuxMoving() || pinchOrResizeActive
-        val bodyBounds = bodyWindowBounds
+        val referenceFrame = auxLayoutFrameOnScreen()
+        val bodyBounds = referenceFrame.takeIf { bodyWindowBounds != null }
         val full = !moving && bodyBounds != null
         val gap = dp(BUBBLE_GAP_DP)
         // v3.9.20: 吹き出しの縦間隔は専用の bubbleGap（subtask 954）。
@@ -7338,20 +7339,9 @@ class MascotService : Service() {
         // 縦の空きが小さい場面では段階的に詰める）ため、ここでは
         // 固定しない
         val safe = safeAreas().auxiliary
-        // v3.6.3: アンカー／排除矩形は、表示中1素材の外接矩形ではなく
-        // 現プール全素材＋表示中素材の和集合（auxVisualBoundsOnScreen）
-        // を使う。プール内ローテーションで素材が替わっても矩形が
-        // 縮まないため、再アンカーのタイミングに依存せず非重複を
-        // 保証できる（§47）。
-        val visual = auxVisualBoundsOnScreen()
-        if (bodyBounds != null) {
-            visual.offset(
-                (bodyBounds.left - mascotScreenX()).toFloat(),
-                (bodyBounds.top - mascotScreenY()).toFloat()
-            )
-        }
-        // v3.6.2: 描画矩形を外側へ丸めた整数矩形。小窓候補の「本体と
-        // 絶対に重ならない」検証は、すべてこの矩形に対して行う。従来は
+        val visual = auxVisualBoundsOnScreen(referenceFrame)
+        // v3.6.2: 通常プールの描画矩形を外側へ丸めた整数矩形。
+        // 小窓候補の通常描画との非交差は、この矩形に対して検証する。従来は
         // 候補の作り方（上下・左右に gap を空けて置く）から間接的に
         // 保証していたが、天井滞在時にステータス小窓が本体へ被る実害が
         // 報告されたため、明示的な検証＋救済配置へ格上げした（§46）。
@@ -7394,9 +7384,7 @@ class MascotService : Service() {
                 missingVisualBounds.add(resId)
             }
         }
-        for (resId in animPool) noteMissingVisualBounds(resId)
-        noteMissingVisualBounds(currentAssetRes)
-        if (stateFadeInProgress) noteMissingVisualBounds(fadingOutAssetRes)
+        for (resId in auxAnimPool) noteMissingVisualBounds(resId)
 
         // 最終検証で使う述語（v3.6.2〜v3.7.0 の定義を v3.9.0 でも維持）
         fun Rect.withinSafe(): Boolean =
@@ -7418,7 +7406,7 @@ class MascotService : Service() {
         left >= bubbleLeftLimit && top >= safe.top &&
         right <= bubbleRightLimit && bottom <= safe.bottom
 
-        /** v3.6.2: 本体の描画矩形（visualRect）と交差しないこと。 */
+        /** v3.6.2: 通常プールの描画矩形（visualRect）と交差しないこと。 */
         fun Rect.avoidsVisual(): Boolean = !Rect.intersects(this, visualRect)
 
         /** v3.7.0: 他アプリの操作要素（障害物）と交差しないこと（§53）。 */
@@ -7458,17 +7446,11 @@ class MascotService : Service() {
         // 尾がこの中心の真上／真下に来るよう、吹き出し自体を中心へ
         // 合わせる方式へ変更した（subtask 954、本人のやり直し指示。
         // 候補生成側のコメントと qc_bubble_reposition_954.md）。
-        val canvasRect = canvasRectInFrame()
+        val canvasRect = artworkBoundsInFrame(CANVAS_FULL_BOUNDS)
         canvasRect.offset(
-            mascotScreenX() + artworkOffsetX,
-            mascotScreenY() + artworkOffsetY
+            referenceFrame.left + artworkOffsetX,
+            referenceFrame.top + artworkOffsetY
         )
-        if (bodyBounds != null) {
-            canvasRect.offset(
-                (bodyBounds.left - mascotScreenX()).toFloat(),
-                (bodyBounds.top - mascotScreenY()).toFloat()
-            )
-        }
         val tailAnchorCenterX = canvasRect.centerX()
         // ログ・出現アニメーション互換: 吹き出しが右寄せか
         val bubbleOnRight = !cornerLeft
@@ -7957,7 +7939,7 @@ class MascotService : Service() {
         // 撤去し、ログのみ残置した（§52）。
         if (full) {
             logAuxLayoutCalc(
-                reason, visualRect, chosenStatus, chosenBubble,
+                reason, referenceFrame, visualRect, chosenStatus, chosenBubble,
                 missingVisualBounds, bubbleDiag + statusDiag + expandedDiag,
                 visual, safe, bubbleOnRight, layoutId
             )
@@ -8027,6 +8009,7 @@ class MascotService : Service() {
      */
     private fun logAuxLayoutCalc(
         reason: String,
+        referenceFrame: Rect,
         visualRect: Rect,
         chosenStatus: Rect?,
         chosenBubble: Rect?,
@@ -8050,6 +8033,7 @@ class MascotService : Service() {
             "layout id=$layoutId reason=$reason logical=($logicalX,$logicalY)" +
                 " overlayParams=${fmtParams(overlayParams)}" +
                 " bodyWindowBounds=$bodyWindowBounds" +
+                " auxFrame=$referenceFrame" +
                 " visualRect=$visualRect" +
                 " chosenStatus=$chosenStatus calcOverlapStatus=$overlapStatus" +
                 " chosenBubble=$chosenBubble calcOverlapBubble=$overlapBubble" +
@@ -8278,6 +8262,7 @@ class MascotService : Service() {
         animGen++
         animPoolKey = key
         animPool = pool
+        auxAnimPool = pool
         // v3.3: 保留中の行き先へ実際に切り替えたら、保留は消費済みとして消す
         if (pendingPoolKey == key) {
             pendingPoolKey = null
