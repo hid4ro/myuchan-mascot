@@ -6,8 +6,11 @@ import android.app.AlertDialog
 import android.app.AppOpsManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -17,6 +20,7 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -26,419 +30,325 @@ import android.widget.TextView
 import android.widget.Toast
 
 class MainActivity : Activity() {
-
     private lateinit var settingsScroll: ScrollView
     private lateinit var intercomSettings: IntercomSettings
+    private lateinit var setAdvancedOpen: (Boolean) -> Unit
+
     private lateinit var statusText: TextView
-    private lateinit var targetText: TextView
+    private lateinit var statusDot: View
+    private lateinit var permissionCardView: LinearLayout
+    private lateinit var statusSize: TextView
+    private lateinit var visibilityButton: Button
+    private lateinit var serviceButton: Button
+    private lateinit var permissionSummary: TextView
+    private val permissionRows = mutableListOf<PermissionRow>()
     private lateinit var sizeText: TextView
     private lateinit var sizeSeek: SeekBar
-
-    // v3.5.2: 動的ラベルの行（タイトル TextView を refreshStatus が書き換える）
-    private lateinit var visibilityRow: View
-    private lateinit var visibilityTitle: TextView
-    private lateinit var resetPosTitle: TextView
+    private val presets = mutableListOf<Pair<Int, Button>>()
+    private lateinit var targetText: TextView
+    private lateinit var targetInitial: TextView
     private lateinit var cornerTitle: TextView
-    private lateinit var toggleRow: View
-    private lateinit var toggleTitle: TextView
-    // v3.5.2: 権限行の現在値表示
-    private lateinit var notifPermValue: TextView
-    private lateinit var overlayPermValue: TextView
-    private lateinit var usagePermValue: TextView
-
-    // --- v2.4: 新機能のトグルとユーザー補助の状態表示 ---
-    private lateinit var autoDismissSwitch: Switch
-
-    // --- v3.5.9: 隅フリック（v3.6.0: 移動式へ作り直し、マスタースイッチのみ） ---
-    private lateinit var cornerFlickSwitch: Switch
-
-    // --- v3.6.1: 上部滞在時の半透明化 ---
-    private lateinit var topFadeSwitch: Switch
-
-    // --- v3.7.0: 画面コンテンツ自動回避（仕様書 §53） ---
-    private lateinit var avoidanceSwitch: Switch
     private lateinit var avoidancePermValue: TextView
-
-    // --- v3.7.2: 詳細診断ログ（仕様書 §55。既定 OFF） ---
-    private lateinit var verboseDiagSwitch: Switch
-
-    /** refreshStatus からのプログラム的な Switch 同期中にリスナーを無効化するガード。 */
+    private val switchReaders = mutableListOf<Pair<Switch, () -> Boolean>>()
+    private val diagrams = mutableListOf<GestureDiagram>()
     private var syncingSwitches = false
+    private var resumed = false
+    private var gesturesOpen = true
+    private val updateStatus = object : Runnable {
+        override fun run() {
+            refreshMascotStatus()
+            settingsScroll.postDelayed(this, 500)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // v3.5.2: 設定画面を「構成」から再設計した。セクション見出し付きの
-        // カードにグループ化し、各項目は「タイトル＋補足説明＋右側に現在値/
-        // スイッチ」という行構成で、行全体がタップ領域。項目・機能・文言の
-        // 意味は v3.5.1 から変更していない（長い説明文は末尾の「使い方」
-        // カードへ移した）。
-        val pad = dp(16)
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, dp(20), pad, dp(28))
-        }
-
-        root.addView(TextView(this).apply {
-            text = "みゅーちゃん常駐 設定"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setTextColor(0xFF1F2430.toInt())
-            setPadding(dp(4), 0, dp(4), dp(2))
-        })
-        root.addView(TextView(this).apply {
-            text = "マスコットを画面に常駐（オーバーレイ）させ、選んだアプリの通知を吹き出しで表示します。"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(0xFF5A6070.toInt())
-            setPadding(dp(4), 0, dp(4), dp(2))
-        })
-
-        // --- 権限と状態 ---
-        val permissionCard = settingsCard("権限と状態")
-        root.addView(permissionCard)
-        statusText = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(0xFF5A6070.toInt())
-            setPadding(0, 0, 0, dp(6))
-        }
-        permissionCard.addView(statusText)
-
-        val notifRow = actionRow(
-        "① 通知アクセス",
-        "通知を受け取るために必要です",
-        "未許可"
-    ) {
-            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-        }
-        notifPermValue = notifRow.value!!
-        permissionCard.addView(notifRow.root)
-        permissionCard.addView(divider())
-
-        val overlayRow = actionRow(
-        "② オーバーレイ許可",
-        "マスコットを他のアプリの上に表示するために必要です",
-        "未許可"
-    ) {
-            val intent = Intent(
-            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:$packageName")
-        )
-            startActivity(intent)
-        }
-        overlayPermValue = overlayRow.value!!
-        permissionCard.addView(overlayRow.root)
-        permissionCard.addView(divider())
-
-        val usageRow = actionRow(
-        "③ 使用状況へのアクセス",
-        "対象アプリ表示中は自動で隠れるために使います",
-        "未許可"
-    ) {
-            try {
-                startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-            } catch (e: Exception) {
-                Toast.makeText(this, "設定画面を開けませんでした", Toast.LENGTH_SHORT).show()
-            }
-            Toast.makeText(
-            this,
-            "一覧から「みゅーちゃん常駐」を選んで許可してください",
-            Toast.LENGTH_LONG
-        ).show()
-        }
-        usagePermValue = usageRow.value!!
-        permissionCard.addView(usageRow.root)
-
-        // --- 対象アプリ ---
-        val targetCard = settingsCard("対象アプリ")
-        root.addView(targetCard)
-        val targetRow = actionRow(
-        "④ 通知元アプリを選択",
-        "このアプリの通知を吹き出しで表示します",
-        "未選択"
-    ) { showAppPicker() }
-        targetText = targetRow.value!!
-        targetCard.addView(targetRow.root)
-
-        // --- 表示 ---
-        val displayCard = settingsCard("表示")
-        root.addView(displayCard)
-        val sizeRow = actionRow(
-        "⑤ マスコット表示サイズ",
-        "本体のピンチでも変更可",
-        ""
-    ) { }
-        sizeRow.root.isClickable = false
-        sizeRow.chevron.visibility = View.GONE
-        sizeText = sizeRow.value!!
-        displayCard.addView(sizeRow.root)
-        sizeSeek = SeekBar(this).apply {
-            max = Prefs.MAX_SIZE_DP - Prefs.MIN_SIZE_DP
-            progress = Prefs.mascotSizeDp(this@MainActivity) - Prefs.MIN_SIZE_DP
-            setPadding(dp(4), 0, dp(4), dp(6))
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    val dpVal = Prefs.MIN_SIZE_DP + progress
-                    sizeText.text = "${dpVal}dp"
-                    if (fromUser) {
-                        Prefs.setMascotSizeDp(this@MainActivity, dpVal)
-                        MascotService.notifySizeChanged(this@MainActivity)
-                    }
-                }
-
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        }
-        displayCard.addView(sizeSeek)
-        displayCard.addView(divider())
-
-        val testRow = actionRow(
-        "⑥ テスト表示（吹き出しサンプル）",
-        "吹き出しが正しく出るか確認します",
-        null
-    ) {
-            if (!Settings.canDrawOverlays(this)) {
-                Toast.makeText(this, "先に②でオーバーレイ許可をください", Toast.LENGTH_LONG).show()
-                return@actionRow
-            }
-            // v2.1: 停止中は通知経路では起動しないため、テスト表示は明示的に開始・再表示してから出す
-            if (!MascotService.isRunning) {
-                MascotService.start(this)
-            } else if (Prefs.isHidden(this)) {
-                MascotService.show(this)
-            }
-            MascotService.showSpeech(this, "みゅーちゃん", "テスト表示だよ！ 吹き出しがちゃんと出てるかな？")
-        }
-        displayCard.addView(testRow.root)
-        displayCard.addView(divider())
-
-        val visRow = actionRow("", null, null) { toggleVisibility() }
-        visibilityRow = visRow.root
-        visibilityTitle = visRow.title
-        displayCard.addView(visRow.root)
-        displayCard.addView(divider())
-
-        val resetRow = actionRow("", null, null) {
-            val cornerLabel = Prefs.homeCornerLabel(Prefs.homeCorner(this))
-            MascotService.resetPosition(this)
-            Toast.makeText(this, "位置を${cornerLabel}に戻しました", Toast.LENGTH_SHORT).show()
-        }
-        resetPosTitle = resetRow.title
-        displayCard.addView(resetRow.root)
-        displayCard.addView(divider())
-
-        // v3.5: 表示コーナー（ホームコーナー）の選択。初回配置と⑧の行き先になる。
-        val cornerRow = actionRow("", null, null) { showCornerPicker() }
-        cornerTitle = cornerRow.title
-        displayCard.addView(cornerRow.root)
-        displayCard.addView(divider())
-
-        val togRow = actionRow("", null, null) { toggleService() }
-        toggleRow = togRow.root
-        toggleTitle = togRow.title
-        displayCard.addView(togRow.root)
-
-        // v3.6.0: 隅フリック。ドラッグ中に画面の隅へ素早くフリックすると、
-        // その隅へマスコットが移動する。v3.5.9 の「隅ごとに割り当てた動作」
-        // 方式は本人の意図と違ったため廃止し、隅ごとの設定行も無くした。
-        // ゆっくり置いただけでは発動しない。
-        val flickCard = settingsCard("隅フリック")
-        root.addView(flickCard)
-        cornerFlickSwitch = addSwitchRow(
-        flickCard,
-        "隅フリックを使う",
-        "ドラッグ中に画面の隅へ素早くフリックすると、その隅へ移動します",
-        Prefs.isCornerFlickEnabled(this)
-    ) { checked ->
-            Prefs.setCornerFlickEnabled(this, checked)
-        }
-        flickCard.addView(TextView(this).apply {
-            text = "ゆっくりドラッグして隅に置いただけでは発動しません。速さが足りない場合や、隅へ向かっていない場合は通常のドラッグとして扱います。"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(0xFF5A6070.toInt())
-            setPadding(0, dp(8), 0, dp(4))
-        })
-
-        // v3.6.1: 上部滞在時の半透明化。画面上部（天井）に居座るとホーム
-        // 画面のウィジェットや文字に被って読みにくい、という本人の実機
-        // 指摘への対策。触っている間・吹き出しやステータス表示中は
-        // 不透明に戻る。
-        val topFadeCard = settingsCard("上部の半透明化")
-        root.addView(topFadeCard)
-        topFadeSwitch = addSwitchRow(
-        topFadeCard,
-        "上部では半透明にする",
-        "画面の上部にいるときは本体を半透明にして、下の文字を読めるようにします",
-        Prefs.isTopFadeEnabled(this)
-    ) { checked ->
-            Prefs.setTopFadeEnabled(this, checked)
-            MascotService.notifyTopFadeChanged(this)
-        }
-        topFadeCard.addView(TextView(this).apply {
-            text = "ドラッグ・フリック・ピンチ等の操作中と、吹き出しやブラウザ操作のステータスが出ている間は、不透明に戻ります。"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(0xFF5A6070.toInt())
-            setPadding(0, dp(8), 0, dp(4))
-        })
-
-        // v3.7.0: 画面コンテンツ自動回避（仕様書 §53）。ユーザー補助
-        // サービスが他アプリのボタン・入力欄の位置だけを読み、吹き出しと
-        // ステータス表示がそれらに重ならないよう逃がす（本体は動かない）。
-        // アプリ内トグル（初期値 OFF）と、ユーザー補助設定での有効化の
-        // 両方が必要。有効化の導線として設定画面を開く行を用意する。
-        val avoidanceCard = settingsCard("画面のボタン等を避ける")
-        root.addView(avoidanceCard)
-        avoidanceSwitch = addSwitchRow(
-        avoidanceCard,
-        "ボタンや入力欄に重ならないようにする",
-        "吹き出しとステータス表示が、他のアプリのボタンや入力欄を避けて表示されます",
-        Prefs.isScreenAvoidanceEnabled(this)
-    ) { checked ->
-            Prefs.setScreenAvoidanceEnabled(this, checked)
-            MascotService.notifyAvoidanceChanged(this)
-        }
-        avoidanceCard.addView(divider())
-        val avoidanceRow = actionRow(
-        "ユーザー補助で「みゅーちゃん常駐 画面回避」を有効にする",
-        "上のトグルとは別に、Android の設定で有効化が必要です",
-        "未有効"
-    ) {
-            try {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            } catch (e: Exception) {
-                Toast.makeText(this, "設定画面を開けませんでした", Toast.LENGTH_SHORT).show()
-            }
-            Toast.makeText(
-            this,
-            "「インストール済みアプリ」等の一覧から「みゅーちゃん常駐 画面回避」を選んで ON にしてください",
-            Toast.LENGTH_LONG
-        ).show()
-        }
-        avoidancePermValue = avoidanceRow.value!!
-        avoidanceCard.addView(avoidanceRow.root)
-        avoidanceCard.addView(TextView(this).apply {
-            text = "読み取るのはボタンや入力欄の「位置」だけで、文字の内容やパスワードは読み取りませんし、保存もしません。パスワード入力画面では動作しません。マスコット本体は動かず、避けるのは吹き出しとステータス表示だけです。"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(0xFF5A6070.toInt())
-            setPadding(0, dp(8), 0, dp(4))
-        })
-
-        // v3.5.2: 自動送信（ユーザー補助）は機能ごと削除した（ユーザー補助が
-        // 有効だと PayPay が利用制限されることが判明したため、本人の決定）。
-        // このカードに残るのは通知の自動消去だけ。
-        val featureCard = settingsCard("通知の自動消去")
-        root.addView(featureCard)
-
-        autoDismissSwitch = addSwitchRow(
-        featureCard,
-        "顕現中は通知を自動で消す（通常の通知だけ。投稿された時点で通知欄から消去）",
-        null,
-        Prefs.isAutoDismissEnabled(this)
-    ) { checked ->
-            Prefs.setAutoDismissEnabled(this, checked)
-        }
-        featureCard.addView(TextView(this).apply {
-            // v3.7.2: 説明を実装に合わせた（仕様書 §55）。状態通知・
-            // タスクらしい通知は消去対象外で、通常通知の消去は投稿時点で
-            // 要求する（吹き出し表示の成功を待たない）。
-            text = "退避中・抑制中は消しません。作業中・ブラウザなどの状態通知と、タスクカードらしい通知は、状態の維持に使うため消去の対象外です。通常の通知は、吹き出し表示の成功を待たず、投稿された時点で消去を要求します。通知そのものの発生を防ぐことはできないため、ヘッズアップ表示が一瞬見える場合があります。"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(0xFF5A6070.toInt())
-            setPadding(0, 0, 0, dp(4))
-        })
-        // v3.7.2: 詳細診断ログのトグル（仕様書 §55）。通常時の診断
-        // ログは分類結果などのメタデータだけで、ON の時だけ通知文面の
-        // 冒頭も記録する（分類の切り分け調査用）。
-        featureCard.addView(divider())
-        verboseDiagSwitch = addSwitchRow(
-        featureCard,
-        "詳細診断ログ（通常はOFF）",
-        "ONの時だけ、通知の分類診断ログに通知文面の冒頭も残します",
-        Prefs.isVerboseDiagLogEnabled(this)
-    ) { checked ->
-            Prefs.setVerboseDiagLogEnabled(this, checked)
-        }
-
-        featureCard.addView(divider())
-        addSwitchRow(
-            featureCard,
-            "操作のたびに知らせる",
-            "ピンチでのサイズ変更と、長押しでの最小化・復帰でメッセージを表示します",
-            Prefs.isOperationToastEnabled(this)
-        ) { checked ->
-            Prefs.setOperationToastEnabled(this, checked)
-        }
-
-        // v3.9.63 (sub 2206): 吹き出しの操作方式を実機で切り替える。 // 仮置き(sub 2206)
-        featureCard.addView(divider())
-        featureCard.addView(
-            actionRow("吹き出しのタップ", "従来／透過窓／転送", null) {
-                showBubbleTouchPicker()
-            }.root
-        )
-
-        val relayCard = settingsCard("中継")
-        root.addView(relayCard)
-        relayCard.addView(actionRow("送り先", "グロー中継の宛先と読み取り鍵を設定します", null) {
-            showGlowRelaySettings()
-        }.root)
-
-        val workingCard = settingsCard("作業中と承認待ち")
-        root.addView(workingCard)
-        workingCard.addView(
-            actionRow(
-                "承認待ちの表示を解除",
-                "終了通知が届かなかった要求（承認待ち・ブラウザ対応必須・対応待ちタグ）を選んで、マスコットの表示を解除します",
-                null
-            ) { chooseApprovalToClear() }.root
-        )
-
-        intercomSettings = IntercomSettings(this)
-        root.addView(intercomSettings.card)
-
-        // v3.5.2: 長い説明文は末尾の「使い方」カードへ移した（文言は不変）。
-        val helpCard = settingsCard("使い方")
-        root.addView(helpCard)
-        helpCard.addView(TextView(this).apply {
-            // v3.9.63 (sub 2206): 本体・吹き出しの新しい操作を案内する。
-            text = "本体の操作：単タップは押し込み表示のみ。ダブルタップで通知元アプリを開きます。長押しして離すと最小化・復帰します。\n" +
-            "ドラッグで移動し、離すと最寄りの隅へ移ります。隅フリックでも移動できます。左上・右上の隅で外向きに素早く払うと端に隠れ、内向きに払うと戻ります。\n" +
-            "ダブルタップの2回目を押したまま上下に動かすか、ピンチするとサイズを変更できます。端に隠れている間は、内向きのスワイプとダブルタップが使えます。\n" +
-            "上部の半透明化を有効にすると画面上部で透けます。操作中・吹き出し表示中・最小化中・端に隠れている間は不透明になります。\n" +
-            "吹き出しを横にスワイプしても移動できます。透過窓では細い帯を使います。従来方式は省略文のタップ、透過窓と転送は▾ボタンで展開できます。\n" +
-            "設定で隠した後は、通知欄の「みゅーちゃんは待機中」から呼び戻せます。\n" +
-            "③の使用状況アクセスを許可すると、通知元アプリを開いている間だけ自動で隠れ、閉じると戻ってきます。\n" +
-            "※v3.0: 本体はアニメーション表示です（Android 9以降。古い場合は静止画＋ゆらぎ表示）。待機・作業中・通常メッセージでは複数のアニメーションがランダムに切り替わり、文頭タグ付きの通知（#乗り換え等）では吹き出しが出ている間だけ専用アニメーションになります。ブラウザ操作中は専用アニメーション＋キャラの下にアクション文が出ます。タップ等の判定はキャラの体の範囲だけに絞ってあり、周りの透明な余白部分はタップしても反応しません。"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(0xFF5A6070.toInt())
-        })
-
-        helpCard.addView(TextView(this).apply {
-            text = "通知元アプリが作業中（「処理中です」等の通知が出ている間）は、本体のアニメーションが作業中の動き（8種類をランダムに切替）に切り替わります。処理中通知の存在を最後に確認してから約30秒が経つと待機に戻ります。拾えるのは通知に出る状態だけです。"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(0xFF5A6070.toInt())
-            setPadding(0, dp(10), 0, 0)
-        })
-
-        root.addView(TextView(this).apply {
-            text = "v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(0xFF5A6070.toInt())
-            gravity = Gravity.END
-            setPadding(dp(4), dp(12), dp(4), 0)
-        })
-
-        // （v2.6: 診断セクションは削除した。幽霊化の原因が確定し、単一窓化で解消済み）
-
+        val root = column().apply { setPadding(dp(16), dp(20), dp(16), dp(40)) }
+        root.addView(header())
+        root.addView(statusCard())
+        root.addView(permissionCard())
+        root.addView(appearanceCard())
+        root.addView(notificationCard())
+        root.addView(advancedCard())
+        root.addView(gestureCard())
         settingsScroll = ScrollView(this).apply {
-            setBackgroundColor(0xFFF2F3F8.toInt())
+            setBackgroundColor(PAGE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) isForceDarkAllowed = false
             addView(root)
         }
         setContentView(settingsScroll)
         openIntercomIfRequested(intent)
-
         requestNotificationPermissionIfNeeded()
         refreshStatus()
+    }
+
+    private fun header() = row().apply {
+        setPadding(dp(4), dp(4), dp(4), dp(6))
+        addView(SettingsIcon(this@MainActivity, SettingsIcon.Kind.MASCOT, ACCENT).apply {
+            background = rounded(0xFFE2D6F7.toInt(), 24, Color.WHITE, 4)
+            // The icon and adjacent title name the same app.
+            contentDescription = "みゅーちゃんのアイコン"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(12) })
+        addView(column().apply {
+            addView(heading("みゅーちゃん常駐", 22f))
+            addView(label("設定　v${BuildConfig.VERSION_NAME}", 13f, MUTED).apply {
+                contentDescription = "設定　v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）"
+            })
+        }, weighted())
+    }
+
+    private fun statusCard() = settingsCard().apply {
+        val status = row()
+        statusDot = View(this@MainActivity)
+        status.addView(statusDot, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) })
+        statusText = heading("", 18f)
+        status.addView(statusText, weighted())
+        statusSize = label("", 13f, MUTED)
+        status.addView(statusSize)
+        addView(status)
+
+        val actions = row()
+        visibilityButton = actionButton("隠す", height = 64, action = ::toggleVisibility)
+        val resetButton = actionButton("隅に戻す", height = 64) {
+            val cornerLabel = Prefs.homeCornerLabel(Prefs.homeCorner(this@MainActivity))
+            MascotService.resetPosition(this@MainActivity)
+            Toast.makeText(this@MainActivity, "位置を${cornerLabel}に戻しました", Toast.LENGTH_SHORT).show()
+        }
+        setButtonIcon(resetButton, SettingsIcon.Kind.CORNER)
+        serviceButton = actionButton("止める", height = 64, action = ::toggleService)
+        addButtonGroup(actions, listOf(visibilityButton, resetButton, serviceButton))
+        addView(actions, fullWidth(14))
+    }
+
+    private data class PermissionRow(val icon: SettingsIcon, val button: Button, val granted: () -> Boolean)
+
+    private fun permissionCard() = settingsCard(color = 0xFFFFF7E8.toInt()).apply {
+        permissionCardView = this
+        addView(row().apply {
+            addView(heading("許可"))
+            permissionSummary = label("", 13f, AMBER).apply { setPaddingRelative(dp(8), 0, 0, 0) }
+            addView(permissionSummary)
+        })
+        addView(permissionRow("通知を読む", null, ::hasNotificationAccess) {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }, fullWidth(12))
+        addView(permissionRow("ほかのアプリの上に出る", null, { Settings.canDrawOverlays(this@MainActivity) }) {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        }, fullWidth(2))
+        addView(permissionRow("開いているアプリを知る", "通知元アプリを開いている間だけ隠れる", ::hasUsageAccess) {
+            try {
+                startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                Toast.makeText(this@MainActivity, "一覧から「みゅーちゃん常駐」を選んで許可してください", Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                Toast.makeText(this@MainActivity, "設定画面を開けませんでした", Toast.LENGTH_SHORT).show()
+            }
+        }, fullWidth(2))
+    }
+
+    private fun permissionRow(title: String, desc: String?, granted: () -> Boolean, action: () -> Unit) =
+        row().apply {
+            minimumHeight = dp(48)
+            val icon = SettingsIcon(this@MainActivity, SettingsIcon.Kind.MISSING, AMBER)
+            addView(icon, LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(10) })
+            addView(rowLabels(title, desc, descColor = AMBER), weighted())
+            val button = actionButton("許可する", INK, Color.WHITE, radius = 24, action = action)
+            button.contentDescription = "${title}、許可する"
+            addView(button, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+            permissionRows += PermissionRow(icon, button, granted)
+        }
+
+    private fun appearanceCard() = settingsCard("見た目").apply {
+        val sizeRow = row()
+        val sizeLabel = label("大きさ", bold = true)
+        sizeRow.addView(sizeLabel, weighted())
+        sizeText = label("", color = ACCENT, bold = true)
+        sizeRow.addView(sizeText)
+        addView(sizeRow, fullWidth(16))
+
+        sizeSeek = SeekBar(this@MainActivity).apply {
+            id = View.generateViewId()
+            sizeLabel.labelFor = id
+            max = SETTINGS_MAX_SIZE - Prefs.MIN_SIZE_DP
+            minimumHeight = dp(48)
+            progressTintList = ColorStateList.valueOf(ACCENT)
+            thumbTintList = ColorStateList.valueOf(ACCENT)
+            progressBackgroundTintList = ColorStateList.valueOf(BORDER)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) changeSize(Prefs.MIN_SIZE_DP + progress)
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    // A legacy size above the slider range initially puts the thumb at the maximum.
+                    if (progress == max && Prefs.mascotSizeDp(this@MainActivity) > SETTINGS_MAX_SIZE) {
+                        changeSize(SETTINGS_MAX_SIZE)
+                    }
+                }
+            })
+        }
+        addView(sizeSeek)
+        val presetRow = row()
+        listOf(Prefs.MIN_SIZE_DP to "豆粒", 96 to "小さめ", 128 to "ふつう").forEach { (size, name) ->
+            presets += size to actionButton(name) { changeSize(size) }
+        }
+        addButtonGroup(presetRow, presets.map { it.second })
+        addView(presetRow, fullWidth(10))
+        addPreferenceSwitch(
+            this, "上のほうでは透ける", "触っている間と吹き出しの間は戻る",
+            { Prefs.isTopFadeEnabled(this@MainActivity) }, topMargin = 16
+        ) {
+            Prefs.setTopFadeEnabled(this@MainActivity, it)
+            MascotService.notifyTopFadeChanged(this@MainActivity)
+        }
+    }
+
+    private fun changeSize(size: Int) {
+        Prefs.setMascotSizeDp(this, size)
+        MascotService.notifySizeChanged(this)
+        refreshMascotStatus()
+    }
+
+    private fun notificationCard() = settingsCard("通知").apply {
+        // Tapping the row opens the same picker as 詳しい設定 > 吹き出しにするアプリを変える.
+        val target = row().apply {
+            background = buttonBackground(SOFT, 16)
+            minimumHeight = dp(56)
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            setOnClickListener { showAppPicker() }
+        }
+        targetInitial = label("", 15f, ACCENT, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(Color.WHITE, 10)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        target.addView(targetInitial, LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(12) })
+        val texts = column()
+        texts.addView(label("吹き出しにするアプリ", 13f, MUTED))
+        targetText = label("", 15f, bold = true)
+        texts.addView(targetText)
+        target.addView(texts, weighted())
+        target.addView(SettingsIcon(this@MainActivity, SettingsIcon.Kind.RIGHT, ACCENT), LinearLayout.LayoutParams(dp(18), dp(18)))
+        addView(target, fullWidth(12))
+        addPreferenceSwitch(
+            this, "出たら通知欄から消す", "作業中などの状態の通知は残す",
+            { Prefs.isAutoDismissEnabled(this@MainActivity) }, topMargin = 12
+        ) { Prefs.setAutoDismissEnabled(this@MainActivity, it) }
+    }
+
+    private fun advancedCard() = settingsCard(inset = 0).apply {
+        val advanced = column().apply { setPadding(dp(18), 0, dp(18), dp(18)) }
+        setAdvancedOpen = addDisclosure(this, "詳しい設定", advanced, false)
+        with(advanced) {
+            addPreferenceSwitch(
+                this, "画面のボタンを避ける", "ボタンの位置だけを読む。文字は読まない",
+                { Prefs.isScreenAvoidanceEnabled(this@MainActivity) }
+            ) {
+                Prefs.setScreenAvoidanceEnabled(this@MainActivity, it)
+                MascotService.notifyAvoidanceChanged(this@MainActivity)
+            }
+            val avoidance = actionRow(
+                "ユーザー補助で画面回避を有効にする",
+                "吹き出しとステータス表示の回避には Android 側の設定も必要です", "未有効"
+            ) {
+                try {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    Toast.makeText(this@MainActivity, "一覧から「みゅーちゃん常駐 画面回避」を選んで ON にしてください", Toast.LENGTH_LONG).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "設定画面を開けませんでした", Toast.LENGTH_SHORT).show()
+                }
+            }
+            avoidancePermValue = requireNotNull(avoidance.value)
+            addView(avoidance.root)
+            addView(actionButton("残った「承認待ち」を消す", fill = Color.WHITE, action = ::chooseApprovalToClear).apply {
+                background = buttonBackground(Color.WHITE, 14, BORDER)
+            }, fullWidth(12))
+            addPreferenceSwitch(
+                this, "隅フリック", "ドラッグ中に画面の隅へ素早くフリックすると、その隅へ移動します",
+                { Prefs.isCornerFlickEnabled(this@MainActivity) }
+            ) { Prefs.setCornerFlickEnabled(this@MainActivity, it) }
+            addPreferenceSwitch(
+                this, "操作のたびに知らせる", "サイズ変更と長押しでの最小化・復帰を知らせます",
+                { Prefs.isOperationToastEnabled(this@MainActivity) }
+            ) { Prefs.setOperationToastEnabled(this@MainActivity, it) }
+            addView(actionRow("中継", "グロー中継の送り先と読み取り鍵", null, ::showGlowRelaySettings).root)
+            intercomSettings = IntercomSettings(this@MainActivity)
+            addView(intercomSettings.card.apply {
+                background = rounded(Color.WHITE, 18, BORDER)
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+            }, fullWidth(8))
+            addPreferenceSwitch(
+                this, "詳しい記録", "オンの間は通知の分類診断ログに通知文面の冒頭も残します",
+                { Prefs.isVerboseDiagLogEnabled(this@MainActivity) }
+            ) { Prefs.setVerboseDiagLogEnabled(this@MainActivity, it) }
+            val corner = actionRow("表示コーナー", null, null, ::showCornerPicker)
+            cornerTitle = corner.title
+            addView(corner.root)
+            addView(actionRow("吹き出しにするアプリを変える", null, null, ::showAppPicker).root)
+            // 仮置き(sub 2206)
+            addView(actionRow("吹き出しのタップ", "従来／透過窓／転送", null, ::showBubbleTouchPicker).root)
+            addView(actionRow("テスト表示", "吹き出しのサンプルを表示します", null, ::showTestBubble).root)
+            addView(label("最小化中・端に隠れている間・ステータス表示中も不透明になります。", 13f, MUTED))
+        }
+    }
+
+    private fun showTestBubble() {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "先に「ほかのアプリの上に出る」を許可してください", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!MascotService.isRunning) {
+            MascotService.start(this)
+        } else if (Prefs.isHidden(this)) {
+            MascotService.show(this)
+        }
+        MascotService.showSpeech(this, "みゅーちゃん", "テスト表示だよ！ 吹き出しがちゃんと出てるかな？")
+    }
+
+    private data class Gesture(val kind: GestureDiagram.Kind, val title: String, val description: String)
+
+    private fun gestureCard() = settingsCard(inset = 0).apply {
+        val content = column().apply { setPadding(dp(18), 0, dp(18), dp(18)) }
+        addDisclosure(this, "さわり方", content, true) { open ->
+            gesturesOpen = open
+            updateGesturePlayback()
+        }
+        listOf(
+            Gesture(GestureDiagram.Kind.TAP, "1回タップ", "押した感じが出るだけ"),
+            Gesture(GestureDiagram.Kind.DOUBLE_TAP, "ダブルタップ", "Muse を開く"),
+            Gesture(GestureDiagram.Kind.DRAG, "ドラッグ", "動かすと隅へ吸いつく"),
+            Gesture(GestureDiagram.Kind.PINCH, "ピンチ・ダブルタップ後に上下", "大きさを変える"),
+            Gesture(GestureDiagram.Kind.HOLD, "長押し", "小さくする ⇄ 元の大きさ"),
+            Gesture(GestureDiagram.Kind.EDGE, "上の隅で外へ払う", "端に隠れる。内へ払うと戻る"),
+            Gesture(GestureDiagram.Kind.BUBBLE, "吹き出しを横に払う", "いっしょに動く")
+        ).chunked(2).forEach { pair ->
+            val gridRow = row().apply { gravity = Gravity.TOP }
+            pair.forEachIndexed { index, gesture ->
+                gridRow.addView(gestureTile(gesture), weighted(if (index == 0) 0 else 8))
+            }
+            if (pair.size == 1) gridRow.addView(View(this@MainActivity), weighted(8))
+            content.addView(gridRow, fullWidth(8))
+        }
+        listOf(
+            "設定で隠した後は、通知欄の「みゅーちゃんは待機中」から呼び戻せます。",
+            "使用状況アクセスを許可すると、通知元アプリを閉じたときに自動で戻ります。",
+            "透過窓で払うときは細い帯を使います。省略文は従来方式ではタップ、透過窓と転送では▾で展開できます。",
+            "キャラの透明な余白は反応しません。端に隠れている間もダブルタップが使えます。",
+            "Android 9以降は本体がアニメーションし、それより前は静止画がゆらぎます。",
+            "待機・作業中・通常メッセージの動きはランダムです。作業中は8種類あり、処理中通知を最後に確認してから約30秒で待機に戻ります。状態は通知から読み取ります。",
+            "文頭タグ（#乗り換えなど）の専用の動きは吹き出しが出ている間だけです。ブラウザ操作中は専用の動きと操作文が出ます。"
+        ).forEach { content.addView(label(it, 13f, MUTED), fullWidth(8)) }
+    }
+
+    private fun gestureTile(gesture: Gesture) = column().apply {
+        setPadding(dp(10), dp(10), dp(10), dp(10))
+        background = rounded(SOFT, 16)
+        val diagram = GestureDiagram(this@MainActivity, gesture.kind).apply { background = rounded(Color.WHITE, 12) }
+        diagrams += diagram
+        addView(diagram, LinearLayout.LayoutParams(-1, dp(64)))
+        addView(label(gesture.title, 13f, MUTED), fullWidth(8))
+        addView(label(gesture.description, bold = true), fullWidth(2))
     }
 
     override fun onStart() {
@@ -448,8 +358,22 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (::statusText.isInitialized) refreshStatus()
+        refreshStatus()
         intercomSettings.resume()
+        resumed = true
+        updateGesturePlayback()
+        settingsScroll.postDelayed(updateStatus, 500)
+    }
+
+    override fun onPause() {
+        resumed = false
+        updateGesturePlayback()
+        settingsScroll.removeCallbacks(updateStatus)
+        super.onPause()
+    }
+
+    private fun updateGesturePlayback() {
+        diagrams.forEach { it.setPlaying(resumed && gesturesOpen) }
     }
 
     override fun onStop() {
@@ -475,7 +399,13 @@ class MainActivity : Activity() {
     private fun openIntercomIfRequested(intent: Intent) {
         if (!intent.getBooleanExtra(MascotService.EXTRA_OPEN_INTERCOM, false)) return
         intent.removeExtra(MascotService.EXTRA_OPEN_INTERCOM)
-        settingsScroll.post { settingsScroll.smoothScrollTo(0, intercomSettings.card.top) }
+        setAdvancedOpen(true)
+        settingsScroll.post {
+            val bounds = android.graphics.Rect()
+            intercomSettings.card.getDrawingRect(bounds)
+            settingsScroll.offsetDescendantRectToMyCoords(intercomSettings.card, bounds)
+            settingsScroll.smoothScrollTo(0, bounds.top)
+        }
     }
 
     private fun showGlowRelaySettings() {
@@ -596,13 +526,6 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun currentStateLabel(): String {
-        if (!MascotService.isRunning) return "停止中"
-        if (Prefs.isHidden(this)) return "退避中（通知に引っ込み中）"
-        if (MascotService.isSuppressed) return "抑制中（対象アプリ表示中のため一時的に非表示）"
-        return "表示中"
-    }
-
     private fun hasUsageAccess(): Boolean {
         return try {
             val appOps = getSystemService(AppOpsManager::class.java)?: return false
@@ -631,82 +554,6 @@ class MainActivity : Activity() {
             flat.contains(packageName)
         } catch (e: Exception) {
             false
-        }
-    }
-
-    private fun refreshStatus() {
-        val running = MascotService.isRunning
-        val overlay = Settings.canDrawOverlays(this)
-        val usage = hasUsageAccess()
-        statusText.text = "常駐状態: ${currentStateLabel()} / オーバーレイ許可: ${if (overlay) "あり" else "なし"}" +
-        " / 使用状況アクセス: ${if (usage) "あり（前面アプリで自動ON/OFF）" else "なし（自動で隠れる機能はOFF）"}"
-
-        // v3.5.2: 権限行の現在値
-        if (::notifPermValue.isInitialized) {
-            notifPermValue.text = if (hasNotificationAccess()) "許可済み" else "未許可"
-            overlayPermValue.text = if (overlay) "許可済み" else "未許可"
-            usagePermValue.text = if (usage) "許可済み" else "未許可"
-        }
-
-        // v3.5.2: 対象アプリ行の現在値（タイトル側は固定文言）
-        val pkg = Prefs.targetPackage(this)
-        targetText.text = if (pkg == null) {
-            "未選択"
-        } else {
-            "${Prefs.targetAppLabel(this) ?: appLabel(pkg)}（$pkg）"
-        }
-
-        sizeText.text = "${Prefs.mascotSizeDp(this)}dp"
-        if (::sizeSeek.isInitialized) {
-            sizeSeek.progress = Prefs.mascotSizeDp(this) - Prefs.MIN_SIZE_DP
-        }
-
-        // v2.4: ユーザー補助の状態と各トグルの同期
-        if (::autoDismissSwitch.isInitialized) {
-            syncingSwitches = true
-            autoDismissSwitch.isChecked = Prefs.isAutoDismissEnabled(this)
-            syncingSwitches = false
-        }
-        // v3.6.0: 隅フリックの同期（マスタースイッチのみ。隅ごとの割り当ては廃止）
-        if (::cornerFlickSwitch.isInitialized) {
-            syncingSwitches = true
-            cornerFlickSwitch.isChecked = Prefs.isCornerFlickEnabled(this)
-            syncingSwitches = false
-        }
-        // v3.6.1: 上部の半透明化の同期
-        if (::topFadeSwitch.isInitialized) {
-            syncingSwitches = true
-            topFadeSwitch.isChecked = Prefs.isTopFadeEnabled(this)
-            syncingSwitches = false
-        }
-        // v3.7.0: 画面コンテンツ自動回避の同期（トグル＋ユーザー補助の状態）
-        if (::avoidanceSwitch.isInitialized) {
-            syncingSwitches = true
-            avoidanceSwitch.isChecked = Prefs.isScreenAvoidanceEnabled(this)
-            syncingSwitches = false
-        }
-        // v3.7.2: 詳細診断ログの同期
-        if (::verboseDiagSwitch.isInitialized) {
-            syncingSwitches = true
-            verboseDiagSwitch.isChecked = Prefs.isVerboseDiagLogEnabled(this)
-            syncingSwitches = false
-        }
-        if (::avoidancePermValue.isInitialized) {
-            avoidancePermValue.text =
-            if (MascotService.isAvoidanceServiceEnabled(this)) "有効" else "未有効"
-        }
-        if (::visibilityTitle.isInitialized) {
-            visibilityTitle.text = when {
-                !running -> "⑦ マスコットを表示（常駐開始）"
-                Prefs.isHidden(this) -> "⑦ マスコットを再表示"
-                else -> "⑦ マスコットを隠す（通知に引っ込む）"
-            }
-            toggleTitle.text = if (running) "⑨ 常駐を完全停止" else "⑨ 常駐を開始"
-
-            // v3.5: ホームコーナー連動のラベル
-            val cornerLabel = Prefs.homeCornerLabel(Prefs.homeCorner(this))
-            resetPosTitle.text = "⑧ 位置を${cornerLabel}に戻す"
-            cornerTitle.text = "表示コーナー: ${cornerLabel}（タップで変更）"
         }
     }
 
@@ -766,7 +613,7 @@ class MainActivity : Activity() {
             MascotService.hide(this)
             Toast.makeText(this, "通知に引っ込みました", Toast.LENGTH_SHORT).show()
         }
-        visibilityRow.postDelayed({ refreshStatus()}, 400)
+        refreshMascotStatus()
     }
 
     private fun toggleService() {
@@ -775,14 +622,13 @@ class MainActivity : Activity() {
             Toast.makeText(this, "常駐を止めました", Toast.LENGTH_SHORT).show()
         } else {
             if (!Settings.canDrawOverlays(this)) {
-                Toast.makeText(this, "先に②でオーバーレイ許可をください", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "先に「ほかのアプリの上に出る」を許可してください", Toast.LENGTH_LONG).show()
                 return
             }
             MascotService.start(this)
             Toast.makeText(this, "常駐を開始しました", Toast.LENGTH_SHORT).show()
         }
-        // 状態反映は少し待ってから
-        toggleRow.postDelayed({ refreshStatus()}, 400)
+        refreshMascotStatus()
     }
 
     private fun showAppPicker() {
@@ -830,160 +676,280 @@ class MainActivity : Activity() {
         }
     }
 
-    /** v3.5.1: 設定画面のカード（白背景・角丸・細い枠線＋見出し）。 */
-    internal fun settingsCard(title: String): LinearLayout {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(16))
-            background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = dp(18).toFloat()
-                setStroke(dp(1), 0xFFE1E4F0.toInt())
+    private fun refreshStatus() {
+        refreshMascotStatus()
+        var missing = 0
+        permissionRows.forEach { permission ->
+            val granted = permission.granted()
+            if (!granted) missing++
+            permission.icon.setIcon(
+                if (granted) SettingsIcon.Kind.CHECK else SettingsIcon.Kind.MISSING,
+                if (granted) 0xFF3FB27F.toInt() else AMBER
+            )
+            permission.icon.contentDescription = if (granted) "許可済み" else "未許可"
+            permission.button.visibility = if (granted) View.GONE else View.VISIBLE
+        }
+        permissionSummary.text = if (missing == 0) "そろっています" else "あと ${missing} つ"
+        permissionCardView.background = rounded(if (missing == 0) Color.WHITE else 0xFFFFF7E8.toInt(), 24)
+
+        val pkg = Prefs.targetPackage(this)
+        // With no app chosen, no notification becomes a bubble, so say so instead of naming Muse.
+        val app = when (pkg) {
+            null -> "まだ選んでいません"
+            "com.facebook.aura" -> Prefs.targetAppLabel(this) ?: "Muse"
+            else -> Prefs.targetAppLabel(this) ?: appLabel(pkg)
+        }
+        targetText.text = app
+        targetText.setTextColor(if (pkg == null) AMBER else INK)
+        targetText.contentDescription = if (pkg == null) "$app。タップして選ぶ" else "$app（$pkg）。タップして変える"
+        targetInitial.text = if (pkg == null) "?" else app.take(1).uppercase()
+        avoidancePermValue.text = if (MascotService.isAvoidanceServiceEnabled(this)) "有効" else "未有効"
+        cornerTitle.text = "表示コーナー　${Prefs.homeCornerLabel(Prefs.homeCorner(this))}"
+
+        syncingSwitches = true
+        switchReaders.forEach { (switch, read) -> switch.isChecked = read() }
+        syncingSwitches = false
+    }
+
+    private fun refreshMascotStatus() {
+        val running = MascotService.isRunning
+        val manuallyHidden = Prefs.isHidden(this)
+        val shown = running && MascotService.isOverlayShown && !manuallyHidden && !MascotService.isSuppressed
+        val state = when {
+            !running -> "止まっているよ"
+            !shown -> "隠れているよ"
+            else -> "画面にいるよ"
+        }
+        if (statusText.text != state) {
+            statusText.text = state
+            val (dot, halo) = when {
+                !running -> 0xFFB3A9C2.toInt() to 0xFFECE7F3.toInt()
+                !shown -> 0xFFE0A33A.toInt() to 0xFFFBEFD9.toInt()
+                else -> 0xFF3FB27F.toInt() to 0xFFD6F2E4.toInt()
             }
-            layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(14)}
+            statusDot.background = rounded(dot, 9, halo, 4)
         }
-        card.addView(TextView(this).apply {
-            text = title
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setTextColor(0xFF5B4BC4.toInt())
-            setPadding(0, 0, 0, dp(6))
-        })
-        return card
-    }
 
-    /** v3.5.2: カード内の行の区切り線。 */
-    internal fun divider(): View =
-    View(this).apply {
-        setBackgroundColor(0xFFE9EBF2.toInt())
-        layoutParams = LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
-    )
-    }
+        // Automatic suppression lifts when the foreground app closes. The button
+        // still controls the manual hide preference through toggleVisibility().
+        val canShow = !running || manuallyHidden
+        val visibilityLabel = if (canShow) "出す" else "隠す"
+        if (visibilityButton.text != visibilityLabel || visibilityButton.compoundDrawables[1] == null) {
+            visibilityButton.text = visibilityLabel
+            setButtonIcon(visibilityButton, if (canShow) SettingsIcon.Kind.SHOW else SettingsIcon.Kind.HIDE)
+        }
+        val serviceLabel = if (running) "止める" else "動かす"
+        if (serviceButton.text != serviceLabel || serviceButton.compoundDrawables[1] == null) {
+            serviceButton.text = serviceLabel
+            serviceButton.setTextColor(if (running) STOP_INK else INK)
+            serviceButton.background = buttonBackground(if (running) STOP_FILL else SOFT, 16)
+            setButtonIcon(serviceButton, if (running) SettingsIcon.Kind.STOP else SettingsIcon.Kind.PLAY,
+                if (running) STOP_ACCENT else ACCENT)
+        }
 
-    /** v3.5.2: 設定行の構成要素（動的ラベルの書き換え用）。 */
-    internal class RowViews(
-    val root: LinearLayout,
-    val title: TextView,
-    val value: TextView?,
-    val chevron: TextView
-)
-
-    /**
-    * v3.5.2: 設定行（タイトル＋補足説明を左に積み、右に現在値とシェブロン）。
-    * 行全体がタップ領域で、最低 56dp の高さを確保する。value=null の行は
-    * 現在値を出さない。タイトルが空文字の行は refreshStatus が後から
-    * ラベルを設定する（⑦⑧⑨と表示コーナー）。
-    */
-    internal fun actionRow(
-    title: String,
-    desc: String?,
-    value: String?,
-    onClick: () -> Unit
-): RowViews {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(56)
-            setPadding(dp(2), dp(10), dp(2), dp(10))
-            isClickable = true
-            setOnClickListener { onClick()}
-        }
-        val texts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        val titleView = TextView(this).apply {
-            text = title
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTextColor(0xFF1F2430.toInt())
-        }
-        texts.addView(titleView)
-        if (desc!= null) {
-            texts.addView(TextView(this).apply {
-                text = desc
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(0xFF5A6070.toInt())
-                setPadding(0, dp(2), 0, 0)
-            })
-        }
-        row.addView(
-        texts,
-        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-    )
-        var valueView: TextView? = null
-        if (value!= null) {
-            valueView = TextView(this).apply {
-                text = value
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setTextColor(0xFF5B4BC4.toInt())
-                setPadding(dp(8), 0, 0, 0)
+        val effectiveSize = "${Prefs.effectiveSizeDp(this)}dp"
+        if (statusSize.text != effectiveSize) statusSize.text = effectiveSize
+        val size = Prefs.mascotSizeDp(this)
+        val sizeLabel = "${size}dp"
+        if (sizeText.text != sizeLabel) {
+            sizeText.text = sizeLabel
+            sizeSeek.progress = size.coerceAtMost(SETTINGS_MAX_SIZE) - Prefs.MIN_SIZE_DP
+            presets.forEach { (preset, button) ->
+                val selected = size == preset
+                button.isSelected = selected
+                button.setTextColor(if (selected) 0xFF4E2A9E.toInt() else INK)
+                button.background = buttonBackground(if (selected) SOFT else Color.WHITE, 14,
+                    if (selected) ACCENT else BORDER)
             }
-            row.addView(valueView)
         }
-        val chevron = TextView(this).apply {
-            text = "›"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            setTextColor(0xFFB9BDD0.toInt())
-            setPadding(dp(6), 0, dp(2), 0)
-        }
-        row.addView(chevron)
-        return RowViews(row, titleView, valueView, chevron)
     }
 
-    /**
-    * v2.4: トグル行。プログラム的な同期中（syncingSwitches）はリスナーを
-    * 無効化する。v3.5.2: タイトル＋補足説明（左）とスイッチ（右）の
-    * 行レイアウトに統一した。
-    */
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+    private fun row() = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+
+    private fun fullWidth(top: Int = 0) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
+
+    private fun weighted(start: Int = 0) = LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(start) }
+
+    private fun rounded(fill: Int, radius: Int, stroke: Int? = null, strokeWidth: Int = 2) =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(radius).toFloat()
+            if (stroke != null) setStroke(dp(strokeWidth), stroke)
+        }
+
+    private fun label(value: String, size: Float = 14f, color: Int = INK, bold: Boolean = false) =
+        TextView(this).apply {
+            text = value
+            textSize = size
+            setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+
+    private fun heading(value: String, size: Float = 16f) = label(value, size, bold = true).apply {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) isAccessibilityHeading = true
+    }
+
+    internal fun settingsCard(title: String) = settingsCard().apply { addView(heading(title)) }
+
+    private fun settingsCard(color: Int = Color.WHITE, inset: Int = 18) = column().apply {
+        background = rounded(color, 24)
+        val padding = dp(inset)
+        setPadding(padding, padding, padding, padding)
+        layoutParams = fullWidth(14)
+    }
+
+    private fun buttonBackground(fill: Int, radius: Int, stroke: Int? = null) =
+        RippleDrawable(ColorStateList.valueOf(0x226A3FC9), rounded(fill, radius, stroke), null)
+
+    private fun actionButton(
+        title: String, fill: Int = SOFT, ink: Int = INK, height: Int = 48, radius: Int = 16,
+        action: () -> Unit
+    ) = Button(this).apply {
+        text = title
+        textSize = 13f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(ink)
+        isAllCaps = false
+        stateListAnimator = null
+        background = buttonBackground(fill, radius)
+        minWidth = dp(48)
+        minimumWidth = dp(48)
+        minHeight = dp(height)
+        minimumHeight = dp(height)
+        setPadding(dp(8), dp(8), dp(8), dp(8))
+        setOnClickListener { action() }
+    }
+
+    private fun setButtonIcon(button: Button, kind: SettingsIcon.Kind, color: Int = ACCENT) {
+        val icon = SettingsIcon.drawable(kind, color)
+        icon.setBounds(0, 0, dp(22), dp(22))
+        button.compoundDrawablePadding = dp(4)
+        button.setCompoundDrawables(null, icon, null, null)
+    }
+
+    private fun addButtonGroup(parent: LinearLayout, buttons: List<Button>) {
+        buttons.forEachIndexed { index, button ->
+            parent.addView(button, weighted(if (index == 0) 0 else 8).apply { height = -1 })
+        }
+    }
+
+    private fun addDisclosure(
+        parent: LinearLayout, title: String, content: View, initiallyOpen: Boolean,
+        onChanged: (Boolean) -> Unit = {}
+    ): (Boolean) -> Unit {
+        var open = initiallyOpen
+        val button = actionButton(title, Color.WHITE, height = 60, radius = 24) { }
+        button.textSize = 16f
+        button.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        button.setPaddingRelative(dp(18), dp(8), dp(18), dp(8))
+        val setOpen: (Boolean) -> Unit = { expanded ->
+            open = expanded
+            content.visibility = if (expanded) View.VISIBLE else View.GONE
+            val chevron = SettingsIcon.drawable(
+                if (expanded) SettingsIcon.Kind.UP else SettingsIcon.Kind.DOWN, ACCENT
+            )
+            chevron.setBounds(0, 0, dp(18), dp(18))
+            button.setCompoundDrawablesRelative(null, null, chevron, null)
+            button.contentDescription = if (expanded) "${title}、展開中" else "${title}、閉じています"
+            onChanged(expanded)
+        }
+        button.setOnClickListener { setOpen(!open) }
+        parent.addView(button, fullWidth())
+        parent.addView(content, fullWidth())
+        setOpen(initiallyOpen)
+        return setOpen
+    }
+
+    internal fun divider() = View(this).apply {
+        setBackgroundColor(BORDER)
+        layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+    }
+
+    private fun rowLabels(title: String, desc: String?, descColor: Int = MUTED) = column().apply {
+        addView(label(title, bold = true))
+        if (desc != null) addView(label(desc, 13f, descColor), fullWidth(2))
+    }
+
+    internal class RowViews(val root: LinearLayout, val title: TextView, val value: TextView?)
+
+    internal fun actionRow(title: String, desc: String?, value: String?, onClick: () -> Unit): RowViews {
+        val root = row().apply {
+            minimumHeight = dp(48)
+            setPadding(dp(2), dp(6), dp(2), dp(6))
+            background = buttonBackground(Color.WHITE, 12)
+            setOnClickListener { onClick() }
+        }
+        val labels = rowLabels(title, desc)
+        root.addView(labels, weighted())
+        val valueView = value?.let {
+            label(it, 13f, ACCENT).apply {
+                maxWidth = dp(100)
+                setPaddingRelative(dp(8), 0, 0, 0)
+                root.addView(this)
+            }
+        }
+        root.addView(SettingsIcon(this, SettingsIcon.Kind.RIGHT, ACCENT), LinearLayout.LayoutParams(dp(18), dp(18)))
+        return RowViews(root, labels.getChildAt(0) as TextView, valueView)
+    }
+
+    private fun addPreferenceSwitch(
+        parent: LinearLayout, title: String, desc: String, read: () -> Boolean,
+        topMargin: Int = 0, change: (Boolean) -> Unit
+    ) {
+        val switch = addSwitchRow(parent, title, desc, read(), topMargin, change)
+        switchReaders += switch to read
+    }
+
     internal fun addSwitchRow(
-    parent: LinearLayout,
-    label: String,
-    desc: String?,
-    initial: Boolean,
-    onChange: (Boolean) -> Unit
-): Switch {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(56)
-            setPadding(dp(2), dp(10), 0, dp(10))
+        parent: LinearLayout, title: String, desc: String?, initial: Boolean,
+        topMargin: Int = 0, onChange: (Boolean) -> Unit
+    ): Switch {
+        val row = row().apply {
+            minimumHeight = dp(48)
+            setPadding(0, dp(4), 0, dp(4))
         }
-        val texts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        texts.addView(TextView(this).apply {
-            text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTextColor(0xFF1F2430.toInt())
-        })
-        if (desc!= null) {
-            texts.addView(TextView(this).apply {
-                text = desc
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(0xFF5A6070.toInt())
-                setPadding(0, dp(2), 0, 0)
-            })
-        }
-        row.addView(
-        texts,
-        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-    )
+        row.addView(rowLabels(title, desc).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }, weighted())
         val switch = Switch(this).apply {
+            contentDescription = listOfNotNull(title, desc).joinToString("。")
+            minimumHeight = dp(48)
+            minimumWidth = dp(52)
+            switchMinWidth = dp(52)
+            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+            trackTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(ACCENT, 0xFFD9D0E6.toInt())
+            )
             isChecked = initial
-            setOnCheckedChangeListener { _, checked ->
-                if (!syncingSwitches) onChange(checked)
-            }
+            setOnCheckedChangeListener { _, checked -> if (!syncingSwitches) onChange(checked) }
         }
-        row.addView(switch)
-        parent.addView(row)
+        row.addView(switch, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(12) })
+        row.setOnClickListener { if (switch.isEnabled) switch.performClick() }
+        row.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        parent.addView(row, fullWidth(topMargin))
         return switch
     }
 
     internal fun dp(value: Int): Int =
-    TypedValue.applyDimension(
-    TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics
-).toInt()
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+
+    private companion object {
+        const val PAGE = 0xFFEFE9F7.toInt()
+        const val ACCENT = 0xFF6A3FC9.toInt()
+        const val SOFT = 0xFFF3EDFC.toInt()
+        const val INK = 0xFF2A2238.toInt()
+        const val MUTED = 0xFF6B6178.toInt()
+        const val AMBER = 0xFF8A5A12.toInt()
+        const val BORDER = 0xFFE6DEF2.toInt()
+        const val STOP_FILL = 0xFFFDECF3.toInt()
+        const val STOP_INK = 0xFF9C2A5C.toInt()
+        const val STOP_ACCENT = 0xFFC2457C.toInt()
+        const val SETTINGS_MAX_SIZE = 180
+    }
 }

@@ -85,7 +85,7 @@ internal class IntercomSettings(private val activity: MainActivity) {
         goodbyeRow = card.getChildAt(card.childCount - 1)
         card.addView(TextView(activity).apply {
             text = "送れていない記録は端末に残り、通信が戻ると自動で送ります。"
-            textSize = 12f
+            textSize = 13f
             setTextColor(TEXT_SECONDARY)
         })
         refresh()
@@ -237,7 +237,7 @@ internal class IntercomSettings(private val activity: MainActivity) {
         })
         statusTitle.textSize = 14f
         statusTitle.typeface = Typeface.DEFAULT_BOLD
-        statusText.textSize = 12f
+        statusText.textSize = 13f
         statusText.setPadding(0, dp(3), 0, 0)
         val labels = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -441,7 +441,7 @@ internal class IntercomSettings(private val activity: MainActivity) {
             })
             content.addView(TextView(activity).apply {
                 text = if (sent) "送信済み" else "未送信"
-                textSize = 12f
+                textSize = 13f
                 setTextColor(if (sent) 0xFF1E7A46.toInt() else 0xFF8A5A00.toInt())
             })
         }
