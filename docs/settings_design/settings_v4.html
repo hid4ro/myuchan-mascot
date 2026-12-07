@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>常駐アプリの設定</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=M+PLUS+Rounded+1c:wght@400;500;700;800&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#EFE9F7}
+a{color:#6A3FC9}a:hover{color:#4E2A9E}
+.sw{appearance:none;-webkit-appearance:none;width:52px;height:32px;border-radius:999px;background:#D9D0E6;position:relative;flex:none;margin:0;cursor:pointer}
+.sw::after{content:"";position:absolute;top:4px;left:4px;width:24px;height:24px;border-radius:50%;background:#FFFFFF;box-shadow:0 1px 3px rgba(42,34,56,.25);transition:transform .18s}
+.sw:checked{background:#6A3FC9}.sw:checked::after{transform:translateX(20px)}
+.sw:focus-visible,button:focus-visible,summary:focus-visible,input[type=range]:focus-visible{outline:3px solid #F0A6C8;outline-offset:2px}
+summary{list-style:none;cursor:pointer}summary::-webkit-details-marker{display:none}
+details[open] .chev{transform:rotate(180deg)}
+input[type=range]{width:100%;accent-color:#6A3FC9;margin:0}
+.dg{position:relative;height:64px;margin-bottom:8px;border-radius:12px;background:#FFFFFF;overflow:hidden}
+.m{position:absolute;left:50%;top:50%;width:24px;height:24px;margin:-12px 0 0 -12px;border-radius:50%;background:#6A3FC9;box-shadow:0 0 8px 2px #C9B3F5}
+.f{position:absolute;left:50%;top:50%;width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;border:2px solid #E0679E;background:rgba(240,166,200,.35)}
+.tap .f{animation:press 1.6s infinite}.tap .m{animation:hop 1.6s infinite}
+.dbl .f{animation:press2 2s infinite}.dbl .m{animation:shrink 2s infinite}
+.drg .m,.drg .f{animation:drag 2.6s infinite}.drg .m{animation-name:dragm}
+.pin .f1{animation:pinl 2.2s infinite}.pin .f2{animation:pinr 2.2s infinite}.pin .m{animation:grow 2.2s infinite}
+.lng .f{animation:hold 2.4s infinite}.lng .m{animation:tuck 2.4s infinite}
+.bub .b{position:absolute;left:50%;top:14px;margin-left:-38px;width:76px;height:26px;border-radius:13px;background:#F3EDFC;border:2px solid #C9B3F5}.bub .f{top:28px;animation:press 1.6s infinite}
+@keyframes press{0%,20%{transform:scale(1.6);opacity:0}35%{transform:scale(1);opacity:1}55%{transform:scale(.8)}75%,100%{opacity:0}}@keyframes hop{0%,50%,100%{transform:none}60%{transform:translateY(-6px)}}
+@keyframes press2{0%,10%,30%{opacity:0;transform:scale(1.4)}18%,38%{opacity:1;transform:scale(.85)}50%,100%{opacity:0}}@keyframes shrink{0%,40%{transform:none}55%,85%{transform:scale(.5)}100%{transform:none}}
+@keyframes drag{0%{transform:translateX(-40px);opacity:0}10%{opacity:1}55%{transform:translateX(20px);opacity:1}62%,100%{transform:translateX(20px);opacity:0}}@keyframes dragm{0%,10%{transform:translateX(-40px)}55%{transform:translateX(20px)}70%,100%{transform:translate(48px,16px)}}
+@keyframes pinl{0%,15%{transform:translateX(-8px)}60%,100%{transform:translateX(-30px)}}@keyframes pinr{0%,15%{transform:translateX(8px)}60%,100%{transform:translateX(30px)}}@keyframes grow{0%,15%{transform:scale(.7)}60%,100%{transform:scale(1.35)}}
+@keyframes hold{0%{opacity:0;transform:scale(1.4)}15%{opacity:1;transform:scale(1)}50%{transform:scale(1.5);opacity:.6}60%,100%{opacity:0}}@keyframes tuck{0%,50%{transform:none;opacity:1}75%{transform:translateY(34px) scale(.6);opacity:0}100%{transform:none;opacity:0}}
+@media (prefers-reduced-motion:reduce){.dg *{animation:none!important}}
+</style>
+</helmet>
+<div style="width: 390px; min-height: 1700px; box-sizing: border-box; padding: 20px 16px 40px; display: flex; flex-direction: column; gap: 14px; background: #EFE9F7; color: #2A2238; font-family: 'M PLUS Rounded 1c', system-ui, sans-serif;">
+
+<header style="display: flex; align-items: center; gap: 12px; padding: 4px 4px 6px;">
+<div aria-hidden="true" style="width: 48px; height: 48px; border-radius: 50%; background: #FFFFFF; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 0 4px #E2D6F7, 0 0 18px 4px {{glow}};">
+<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#6A3FC9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 9 4 3l5 3h6l5-3-1 6"/><path d="M5 9a7 7 0 0 0 14 0"/><circle cx="9.5" cy="11.5" r=".6" fill="#6A3FC9"/><circle cx="14.5" cy="11.5" r=".6" fill="#6A3FC9"/></svg>
+</div>
+<div style="display: flex; flex-direction: column; gap: 2px; flex-grow: 1; min-width: 0;">
+<h1 style="margin: 0; font-size: 22px; font-weight: 800; line-height: 1.2;">みゅーちゃん常駐</h1>
+<span style="font-size: 13px; color: #6B6178;">設定　v{{version}}</span>
+</div>
+</header>
+
+<section aria-labelledby="now" style="background: #FFFFFF; border-radius: 24px; padding: 18px; display: flex; flex-direction: column; gap: 14px;">
+<div style="display: flex; align-items: center; gap: 10px;">
+<span aria-hidden="true" style="width: 10px; height: 10px; border-radius: 50%; background: #3FB27F; box-shadow: 0 0 0 4px #D6F2E4;"></span>
+<h2 id="now" style="margin: 0; font-size: 18px; font-weight: 800;">画面にいるよ</h2>
+<span style="margin-left: auto; font-size: 13px; color: #6B6178;">72dp</span>
+</div>
+<div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;">
+<button style="min-height: 64px; border: 0; border-radius: 16px; background: #F3EDFC; color: #2A2238; font: inherit; font-size: 13px; font-weight: 700; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; cursor: pointer;"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#6A3FC9" stroke-width="1.8" stroke-linecap="round"><path d="M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6Z"/><path d="m4 4 16 16"/></svg>隠す</button>
+<button style="min-height: 64px; border: 0; border-radius: 16px; background: #F3EDFC; color: #2A2238; font: inherit; font-size: 13px; font-weight: 700; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; cursor: pointer;"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#6A3FC9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20h-6"/><path d="M20 20v-6"/><path d="M20 20 6 6"/><circle cx="5" cy="5" r="1.5"/></svg>隅に戻す</button>
+<button style="min-height: 64px; border: 0; border-radius: 16px; background: #FDECF3; color: #9C2A5C; font: inherit; font-size: 13px; font-weight: 700; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; cursor: pointer;"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#C2457C" stroke-width="1.8" stroke-linecap="round"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>止める</button>
+</div>
+</section>
+
+<section aria-labelledby="perm" style="background: #FFF7E8; border-radius: 24px; padding: 18px; display: flex; flex-direction: column; gap: 12px;">
+<div style="display: flex; align-items: baseline; gap: 8px;">
+<h2 id="perm" style="margin: 0; font-size: 16px; font-weight: 800;">許可</h2>
+<span style="font-size: 13px; color: #8A5A12;">あと1つ</span>
+</div>
+<div style="display: flex; flex-direction: column; gap: 2px;">
+<div style="display: flex; align-items: center; gap: 10px; min-height: 40px;"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#3FB27F" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4.5 4.5L19 7"/></svg><span style="font-size: 14px;">通知を読む</span></div>
+<div style="display: flex; align-items: center; gap: 10px; min-height: 40px;"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#3FB27F" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4.5 4.5L19 7"/></svg><span style="font-size: 14px;">ほかのアプリの上に出る</span></div>
+<div style="display: flex; align-items: center; gap: 10px; min-height: 48px;"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#C98A1E" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4.5"/><path d="M12 16h.01"/></svg><span style="font-size: 14px; flex-grow: 1;">開いているアプリを知る<br><span style="font-size: 12px; color: #8A5A12;">通知元アプリを開いている間だけ隠れる</span></span><button style="min-height: 40px; padding: 0 16px; border: 0; border-radius: 999px; background: #2A2238; color: #FFFFFF; font: inherit; font-size: 13px; font-weight: 700; cursor: pointer;">許可する</button></div>
+</div>
+</section>
+
+<section aria-labelledby="look" style="background: #FFFFFF; border-radius: 24px; padding: 18px; display: flex; flex-direction: column; gap: 16px;">
+<h2 id="look" style="margin: 0; font-size: 16px; font-weight: 800;">見た目</h2>
+<div style="display: flex; flex-direction: column; gap: 10px;">
+<div style="display: flex; align-items: baseline;"><label for="size" style="font-size: 14px; font-weight: 700;">大きさ</label><span style="margin-left: auto; font-size: 14px; font-weight: 700; color: #6A3FC9;">72dp</span></div>
+<input id="size" type="range" min="64" max="180" value="72">
+<div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;">
+<button aria-pressed="true" style="min-height: 44px; border: 2px solid #6A3FC9; border-radius: 14px; background: #F3EDFC; color: #4E2A9E; font: inherit; font-size: 13px; font-weight: 700; cursor: pointer;">豆粒</button>
+<button aria-pressed="false" style="min-height: 44px; border: 2px solid #E6DEF2; border-radius: 14px; background: #FFFFFF; color: #2A2238; font: inherit; font-size: 13px; font-weight: 700; cursor: pointer;">小さめ</button>
+<button aria-pressed="false" style="min-height: 44px; border: 2px solid #E6DEF2; border-radius: 14px; background: #FFFFFF; color: #2A2238; font: inherit; font-size: 13px; font-weight: 700; cursor: pointer;">ふつう</button>
+</div>
+</div>
+<label style="display: flex; align-items: center; gap: 12px; min-height: 48px;"><span style="flex-grow: 1; display: flex; flex-direction: column; gap: 2px;"><span style="font-size: 14px; font-weight: 700;">上のほうでは透ける</span><span style="font-size: 12px; color: #6B6178;">触っている間と吹き出しの間は戻る</span></span><input class="sw" type="checkbox" checked></label>
+</section>
+
+<section aria-labelledby="notice" style="background: #FFFFFF; border-radius: 24px; padding: 18px; display: flex; flex-direction: column; gap: 12px;">
+<h2 id="notice" style="margin: 0; font-size: 16px; font-weight: 800;">通知</h2>
+<div style="display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 0 14px; border-radius: 16px; background: #F3EDFC;"><span aria-hidden="true" style="width: 32px; height: 32px; border-radius: 10px; background: #FFFFFF; display: flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 800; color: #6A3FC9;">M</span><span style="flex-grow: 1; display: flex; flex-direction: column; gap: 2px;"><span style="font-size: 12px; color: #6B6178;">吹き出しにするアプリ</span><span style="font-size: 15px; font-weight: 700;">Muse</span></span></div>
+<label style="display: flex; align-items: center; gap: 12px; min-height: 48px;"><span style="flex-grow: 1; display: flex; flex-direction: column; gap: 2px;"><span style="font-size: 14px; font-weight: 700;">出たら通知欄から消す</span><span style="font-size: 12px; color: #6B6178;">作業中などの状態の通知は残す</span></span><input class="sw" type="checkbox" checked></label>
+</section>
+
+<details style="background: #FFFFFF; border-radius: 24px; padding: 0 18px;">
+<summary style="display: flex; align-items: center; min-height: 60px; font-size: 16px; font-weight: 800;">詳しい設定<svg class="chev" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#6A3FC9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-left: auto; transition: transform .18s;"><path d="m6 9 6 6 6-6"/></svg></summary>
+<div style="display: flex; flex-direction: column; gap: 12px; padding-bottom: 18px;">
+<label style="display: flex; align-items: center; gap: 12px; min-height: 48px;"><span style="flex-grow: 1; display: flex; flex-direction: column; gap: 2px;"><span style="font-size: 14px; font-weight: 700;">画面のボタンを避ける</span><span style="font-size: 12px; color: #6B6178;">ボタンの位置だけを読む。文字は読まない</span></span><input class="sw" type="checkbox"></label>
+<button style="min-height: 48px; border: 2px solid #E6DEF2; border-radius: 14px; background: #FFFFFF; color: #2A2238; font: inherit; font-size: 14px; font-weight: 700; cursor: pointer;">残った「承認待ち」を消す</button>
+</div>
+</details>
+
+<details open style="background: #FFFFFF; border-radius: 24px; padding: 0 18px;">
+<summary style="display: flex; align-items: center; min-height: 60px; font-size: 16px; font-weight: 800;">さわり方<svg class="chev" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#6A3FC9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-left: auto; transition: transform .18s;"><path d="m6 9 6 6 6-6"/></svg></summary>
+<dl style="margin: 0 0 18px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;">
+<div style="padding: 10px; border-radius: 16px; background: #F3EDFC;"><div class="dg tap" aria-hidden="true"><span class="m"></span><span class="f"></span></div><dt style="font-size: 12px; color: #6B6178;">タップ</dt><dd style="margin: 2px 0 0; font-size: 14px; font-weight: 700;">アプリを開く</dd></div>
+<div style="padding: 10px; border-radius: 16px; background: #F3EDFC;"><div class="dg dbl" aria-hidden="true"><span class="m"></span><span class="f"></span></div><dt style="font-size: 12px; color: #6B6178;">ダブルタップ</dt><dd style="margin: 2px 0 0; font-size: 14px; font-weight: 700;">最小 ⇄ 元の大きさ</dd></div>
+<div style="padding: 10px; border-radius: 16px; background: #F3EDFC;"><div class="dg drg" aria-hidden="true"><span class="m"></span><span class="f"></span></div><dt style="font-size: 12px; color: #6B6178;">ドラッグ</dt><dd style="margin: 2px 0 0; font-size: 14px; font-weight: 700;">動かすと隅へ吸いつく</dd></div>
+<div style="padding: 10px; border-radius: 16px; background: #F3EDFC;"><div class="dg pin" aria-hidden="true"><span class="m"></span><span class="f f1"></span><span class="f f2"></span></div><dt style="font-size: 12px; color: #6B6178;">ピンチ</dt><dd style="margin: 2px 0 0; font-size: 14px; font-weight: 700;">大きさを変える</dd></div>
+<div style="padding: 10px; border-radius: 16px; background: #F3EDFC;"><div class="dg lng" aria-hidden="true"><span class="m"></span><span class="f"></span></div><dt style="font-size: 12px; color: #6B6178;">長押し</dt><dd style="margin: 2px 0 0; font-size: 14px; font-weight: 700;">通知に引っ込む</dd></div>
+<div style="padding: 10px; border-radius: 16px; background: #F3EDFC;"><div class="dg bub" aria-hidden="true"><span class="b"></span><span class="f"></span></div><dt style="font-size: 12px; color: #6B6178;">吹き出しをタップ</dt><dd style="margin: 2px 0 0; font-size: 14px; font-weight: 700;">アプリを開く</dd></div>
+</dl>
+</details>
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"version":{"editor":"text","default":"3.9.50"},"glow":{"editor":"color","default":"#C9B3F5","options":["#C9B3F5","#F5B3D3","#B3E5D0"]},"$preview":{"width":390,"height":1700}}'>
+class Component extends DCLogic {
+renderVals() {
+return { version: this.props.version ?? '3.9.50', glow: this.props.glow ?? '#C9B3F5' };
+}
+}
+</script>
+</body>
+</html>
