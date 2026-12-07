@@ -46,6 +46,8 @@ import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.VelocityTracker
+import android.view.ViewConfiguration
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
@@ -709,6 +711,11 @@ class MascotService : Service() {
      * gesture_review_20261115.md と Codex 読解の合意事項）。座標の代入は
      * 必ずクランプ済みの値だけに限る。
      */
+    // v3.9.63 (sub 2206): 論理座標は元の隅に保持し、窓だけを画面外へずらす。
+    private var edgePeekCorner = -1
+    private var dragStartedAtTopCorner = -1
+    private val isEdgePeeking: Boolean get() = edgePeekCorner >= 0
+
     private var logicalX = -1
     private var logicalY = -1
     /** 実測枠は小窓を出せる状態かの判定と診断に使う。 */
@@ -745,6 +752,13 @@ class MascotService : Service() {
     private var bubbleText: TextView? = null
     /** v2.6.2: 吹き出し専用ウィンドウの LayoutParams（吹き出し表示中のみ存在する）。 */
     private var bubbleParams: WindowManager.LayoutParams? = null
+    // v3.9.63 (sub 2206): A の操作帯は別窓。B の転送中だけ本文窓も一時透過にする。
+    private var bubbleStrip: BubbleTouchLayout? = null
+    private var bubbleExpandButton: TextView? = null
+    private var bubbleSwipeActive = false
+    private var bubbleForwardingTap: Any? = null
+    private var bubbleForwardTimeout: Runnable? = null
+    private var bubbleFallbackToastShown = false
     /** v2.6.2: 吹き出しビューが吹き出し窓として WindowManager に追加済みかどうか。 */
     private var bubbleAttached = false
     /** v3.5.7: 直近の layoutAuxiliaryWindows で、吹き出しの配置先が確保
@@ -836,8 +850,8 @@ class MascotService : Service() {
 
     // --- v3.5.9: 隅フリック ---
     /** 直近のドラッグ終了（ACTION_UP）時のリリース速度（px/s、画面座標で
-     *  右・下が正）。判定ビューの onDragReleaseVelocity が onDragEnd の直前に
-     *  セットし、onDragFinished が消費してクリアする。他の経路（キャンセル・
+     *  右・下が正）。v3.9.63 (sub 2206): finishMascotSwipe がセットし、
+     *  onDragFinished が消費してクリアする。他の経路（キャンセル・
      *  ピンチ移行等）ではセットされないため、通常のドラッグ終了と混ざらない。 */
     private var lastDragVelocityX = 0f
     private var lastDragVelocityY = 0f
@@ -2822,6 +2836,11 @@ class MascotService : Service() {
                 }
             }
             ACTION_REFRESH_TOP_FADE -> updateTopFade()
+            // v3.9.63 (sub 2206): 表示中の吹き出しにも選択を反映する。
+            ACTION_REFRESH_BUBBLE_TOUCH -> {
+                updateBubbleTouchMode()
+                syncBubbleStrip()
+            }
             ACTION_REFRESH_AVOIDANCE -> {
                 // v3.7.0: 設定画面で「画面のボタン等を避ける」トグルが
                 // 変わった（仕様書 §53）。OFF なら障害物を即座に捨て、
@@ -2850,6 +2869,9 @@ class MascotService : Service() {
             }
             ACTION_RESET_POSITION -> {
                 val home = Prefs.homeCorner(this)
+                // v3.9.63 (sub 2206): 設定からの位置リセットでも端から出す。
+                edgePeekCorner = -1
+                Prefs.setEdgePeekCorner(this, -1)
                 if (rootView != null && positionInitialized) {
                     slideToCorner(home)
                 } else {
@@ -5333,6 +5355,10 @@ class MascotService : Service() {
         lastInsetSafeAreas = null
         readPlacementInsets()
         cornerId = Prefs.cornerId(this)
+        // v3.9.63 (sub 2206): 保存された上隅でひょっこり表示を復元する。
+        val savedPeek = Prefs.edgePeekCorner(this)
+        edgePeekCorner = if (isTopPeekCorner(savedPeek)) savedPeek else -1
+        if (isEdgePeeking) cornerId = edgePeekCorner
         if (cornerId < 0) {
             val oldX = Prefs.posX(this)
             val oldY = Prefs.posY(this)
@@ -5554,7 +5580,7 @@ class MascotService : Service() {
      * 拡大枠の原点は releaseExpandedOriginX/Y に保持する。 */
     private fun mascotScreenX(): Int =
         if (releaseExpandedActive) releaseExpandedOriginX
-        else if (positionInitialized) logicalX else (overlayParams?.x ?: 0)
+        else if (positionInitialized) edgePeekBodyX() else (overlayParams?.x ?: 0)
 
     private fun mascotScreenY(): Int =
         if (releaseExpandedActive) releaseExpandedOriginY
@@ -6469,8 +6495,11 @@ class MascotService : Service() {
         // extra* が全て 0 のため、拡大枠の寸法は従来と一致する）。
         val windowW = frameW + extraLeft + extraRightPx()
         val windowH = frameH + extraTop + extraBottomPx()
+        // v3.9.63 (sub 2206): 端に隠れている間だけ窓の画面外配置を許可する。
+        val noLimits = WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        params.flags = if (isEdgePeeking) params.flags or noLimits else params.flags and noLimits.inv()
         val x = if (positionInitialized) {
-            if (releaseExpandedActive) releaseExpandedOriginX - extraLeft else logicalX - extraLeft
+            if (releaseExpandedActive) releaseExpandedOriginX - extraLeft else edgePeekBodyX() - extraLeft
         } else params.x
         val y = if (positionInitialized) {
             if (releaseExpandedActive) releaseExpandedOriginY - extraTop else logicalY - extraTop
@@ -6492,6 +6521,9 @@ class MascotService : Service() {
         params.height = windowH
         params.x = x
         params.y = y
+        // v3.9.63 (sub 2206): 素材を本体の幅で切り、親レイアウトのグローには余白を残す。
+        val artClip = if (isEdgePeeking) Rect(0, 0, frameW, frameH) else null
+        animWrap?.let { if (it.clipBounds != artClip) it.clipBounds = artClip }
         // マスコット（wrap）を窓内の正しい位置へ置く（オフセット＝グロー余白）
         animWrap?.let { wrap ->
             val current = wrap.layoutParams as? FrameLayout.LayoutParams
@@ -6601,7 +6633,15 @@ class MascotService : Service() {
         if (screen.x <= 0 || screen.y <= 0) return
         val hit = touchHitRectInWindow(winW, winH)
         val rects = ArrayList<Rect>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        // v3.9.63 (sub 2206): ひょっこり中は画面上に残る窓を戻るガードに使う。
+        if (isEdgePeeking) {
+            val visibleWindow = Rect(0, 0, winW, winH)
+            if (visibleWindow.intersect(-params.x, -params.y, screen.x - params.x, screen.y - params.y)) {
+                visibleWindow.top = maxOf(visibleWindow.top, hit.top)
+                visibleWindow.bottom = minOf(visibleWindow.bottom, hit.bottom)
+                if (!visibleWindow.isEmpty) rects.add(visibleWindow)
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             // 画面座標のジェスチャー帯（measureSafeAreas と同じ取得元で
             // 窓位置に依存しない）を窓座標へ写してから当たり範囲と交差させる
             val bands = systemGestureBands(screen) ?: return
@@ -6926,9 +6966,14 @@ class MascotService : Service() {
         val bounds = artworkBoundsInFrame(ARTWORK_MOTION_BOUNDS)
         val w = overlayWidthPx()
         val h = overlayHeightPx()
-        return artworkEdgeOffset(
-            bounds.left, bounds.right, w, cornerIsLeft(corner), 1f + w * 0.035f
-        ) to artworkEdgeOffset(
+        // v3.9.63 (sub 2206): 見えている帯の中央に顔が来るよう、素材の横位置を寄せる。
+        val x = if (isEdgePeeking) {
+            val offset = (w - edgePeekVisibleWidth()) / 2f
+            if (cornerIsLeft(corner)) offset else -offset
+        } else {
+            artworkEdgeOffset(bounds.left, bounds.right, w, cornerIsLeft(corner), 1f + w * 0.035f)
+        }
+        return x to artworkEdgeOffset(
             bounds.top, bounds.bottom, h, cornerIsTop(corner), 1f + h * 0.015f
         )
     }
@@ -7759,12 +7804,41 @@ class MascotService : Service() {
         // visualRect の余白（4dp）へ入り込むのは設計どおりの
         // 不変条件のため、visualRect と安全領域の判定はカード
         // 矩形のまま変えない（帯は本体側＝内向きにしか伸びない）。
+        // v3.9.63 (sub 2206): ドラッグ入力中は吹き出し窓を維持する。
+        // ひょっこり中は、回避候補が無くても画面内に吹き出しを収める。
+        val needsPeekBubbleFallback = wantBubble && isEdgePeeking && chosenBubble == null
+        if (needsPeekBubbleFallback &&
+            safe.width() > 0 && safe.height() > dp(BUBBLE_TAIL_LENGTH_DP)
+        ) {
+            chosenBubbleCapW = safe.width()
+            chosenBubbleLines = if (bubbleExpanded) Int.MAX_VALUE else BUBBLE_MAX_LINES
+            val (w, h) = measureBubbleWithLines(chosenBubbleCapW, chosenBubbleLines)
+            chosenBubbleTailLenPx = dp(BUBBLE_TAIL_LENGTH_DP)
+            val maxHeight = safe.height() - chosenBubbleTailLenPx
+            val stripHeight = if (Prefs.bubbleTouchMode(this) == Prefs.BubbleTouchMode.A) {
+                dp(BUBBLE_STRIP_HEIGHT_DP)
+            } else 0
+            val height = h.coerceIn(1, (maxHeight - stripHeight).coerceAtLeast(1))
+            val width = w.coerceIn(1, safe.width())
+            val x = if (cornerIsLeft(edgePeekCorner)) safe.left else safe.right - width
+            val y = (visualRect.bottom + chosenBubbleTailLenPx)
+                .coerceIn(safe.top + chosenBubbleTailLenPx,
+                    maxOf(safe.top + chosenBubbleTailLenPx, safe.bottom - stripHeight - height))
+            val fitted = Rect(x, y, x + width, y + height)
+            chosenBubble = fitted
+            val windowRect = Rect(fitted).apply { top -= chosenBubbleTailLenPx }
+            if (chosenStatus?.let { Rect.intersects(it, windowRect) } == true) {
+                chosenStatus = null
+            }
+        }
         if (wantBubble) {
             val b = chosenBubble
             if (b != null) {
                 bubbleHeldByLayout = false
                 bubbleLines = chosenBubbleLines
-                bubblePlacement = if (b.centerY().toFloat() <= visual.centerY()) {
+                bubblePlacement = if (!needsPeekBubbleFallback &&
+                    b.centerY().toFloat() <= visual.centerY()
+                ) {
                     BubblePlacement.ABOVE
                 } else {
                     BubblePlacement.BELOW
@@ -7786,7 +7860,14 @@ class MascotService : Service() {
                 // 伸ばさない）。
                 // 窓の寸法（bubbleWidthPx / bubbleHeightPx）は伸ばした
                 // 後の窓全体の寸法にする。
-                val tailLen = chosenBubbleTailLenPx
+                val tailLen = if (isEdgePeeking && chosenBubbleTailLenPx == 0) {
+                    val room = if (bubblePlacement == BubblePlacement.ABOVE) {
+                        safe.bottom - b.bottom
+                    } else {
+                        b.top - safe.top
+                    }
+                    minOf(room.coerceAtLeast(0), dp(BUBBLE_TAIL_LENGTH_DP))
+                } else chosenBubbleTailLenPx
                 if (bubblePlacement == BubblePlacement.ABOVE) {
                     b.bottom += tailLen
                 } else {
@@ -7799,7 +7880,7 @@ class MascotService : Service() {
                     // がずれないように、確定した幅キャップ・行数で測り直す）
                     measureBubbleWithLines(chosenBubbleCapW, chosenBubbleLines)
                 }
-                if (full) {
+                if (full || isEdgePeeking) {
                     // subtask 1907: 尾の狙い点の縦位置（キャラの
                     // 不透明外接矩形の上端から高さの30%＝頭〜
                     // おでこ付近）。不透明外接矩形は visualRect
@@ -7809,7 +7890,9 @@ class MascotService : Service() {
                         (visualRect.height() - 2 * marginPx) *
                         BUBBLE_TAIL_AIM_TOP_FRACTION
                     positionBubbleTail(
-                        b, tailAnchorCenterX, aimScreenY,
+                        b, if (isEdgePeeking) {
+                            if (cornerIsLeft(edgePeekCorner)) 0f else screenWidthPx().toFloat()
+                        } else tailAnchorCenterX, aimScreenY,
                         tailLen, chosenBubbleGapPx
                     )
                 }
@@ -7879,7 +7962,7 @@ class MascotService : Service() {
                     // 走らない）。旧本文の一時表示も防げる。
                     bubbleHeldByLayout = true
                 }
-            } else {
+            } else if (!bubbleSwipeActive) {
                 bubbleHeldByLayout = true
                 // v3.9.15: 配置保留のデタッチは「消滅」ではないためフェード
                 // しない（subtask 842）。ドラッグ・移動中に毎フレーム呼ばれる
@@ -7899,6 +7982,8 @@ class MascotService : Service() {
                 disarmBubbleTimer(capture = true)
             }
         }
+        // v3.9.63 (sub 2206): 帯を本体と吹き出しの配置に追従させる。
+        syncBubbleStrip()
         if (wantStatus) {
             val s = chosenStatus
             if (s != null) {
@@ -9556,13 +9641,7 @@ class MascotService : Service() {
                 setColor(0xD9262626.toInt())
                 cornerRadius = dp(12).toFloat()
             }
-            // v3.9.10: ステータス小窓のタップでも対象アプリを開く
-            // （吹き出しタップと同じ導線。承認待ちも解除する
-            // ＝確認しに行く操作。v3.9.14 維持）
-            setOnClickListener {
-                clearAllApprovalRequests("status-tap-open-chat")
-                openTargetApp()
-            }
+            // v3.9.63 (sub 2206): 対象アプリを開く操作は本体のダブルタップに集約する。
         }
     }
 
@@ -9666,26 +9745,18 @@ class MascotService : Service() {
     /** 判定ビューを生成してコンテナの最前面に置く（ジェスチャ判定は従来どおりこのビューが担う）。 */
     private fun setupGestureView(container: FrameLayout) {
         val gesture = MascotTouchView(this).apply {
-            contentDescription = "みゅーちゃん。タップで通知元アプリを開く、ダブルタップでサイズの最小化と復帰、ダブルタップ後に上下へスライドでサイズ変更、ドラッグで移動、ピンチでサイズ変更、長押しで隠す。ドラッグ中に画面の隅へ素早くフリックすると、隅に割り当てた動作をします。"
+            // v3.9.63 (sub 2206): 単タップは押し込みだけ。長押しの確定は指を離した時。
+            contentDescription = "みゅーちゃん。ダブルタップで通知元アプリを開く。長押しして離すと最小化・復帰。ドラッグで移動、隅フリックで隣の隅へ。ダブルタップ後に上下へスライド、またはピンチでサイズ変更。上の隅で外向きに払うと端に隠れ、内向きに払うと戻ります。"
             currentSizeDp = Prefs.effectiveSizeDp(this@MascotService)
-            // 役割（単タップ=対象アプリ、ダブルタップ=サイズの最小化/復帰トグル）。
-            // v2.4.1: onTap は View 側でダブルタップ判定窓ぶん遅延して発火する
-            // （ダブルタップ成立時はキャンセルされ、アプリは起動しない）。
-            onTap = { openTargetApp() }
-            onDoubleTap = { onMascotDoubleTap() }
-            onLongPress = {
-                showOperationToast("通知に引っ込んだよ。いつでも呼び戻してね")
-                hideOverlayInternal()
+            onDoubleTap = {
+                clearAllApprovalRequests("body-double-tap-open-chat")
+                openTargetApp()
             }
-            onDragStart = { onDragStarted() }
-            onDrag = { dx, dy -> dragOverlayBy(dx, dy) }
-            // v3.5.9: リリース速度は onDragEnd（onDragFinished）の直前に届く
-            onDragReleaseVelocity = { vx, vy ->
-                lastDragVelocityX = vx
-                lastDragVelocityY = vy
-                lastDragVelocityValid = true
-            }
-            onDragEnd = { onDragFinished() }
+            onLongPress = { toggleMascotMinimized() }
+            onDragStart = { if (!isEdgePeeking) onDragStarted() }
+            onDrag = { dx, dy -> if (!isEdgePeeking) dragOverlayBy(dx, dy) }
+            onDragRelease = { dx, dy, velocity -> finishMascotSwipe(dx, dy, velocity) }
+            onDragEnd = { if (!isEdgePeeking) onDragFinished() }
             onPressDown = { onPressedDown() }
             onPressUp = { onPressedUp() }
             onPinchSize = { newDp, _, _ ->
@@ -9795,16 +9866,26 @@ class MascotService : Service() {
         // 広げたときだけ右端を基礎枠に固定して幅を引き直し、
         // 広げていないときは基礎枠の幅そのものを使う（親コミットと
         // 完全一致）。
-        val newWidth = if (tailgazeWidened) {
+        // v3.9.63 (sub 2206): 画面に残った幅全体を触れる。高さは戻る除外の上限内。
+        val peekVisibleWidth = edgePeekVisibleWidth()
+        val newWidth = if (isEdgePeeking) {
+            peekVisibleWidth + if (cornerIsLeft(edgePeekCorner)) extraRightPx() else extraLeftPx()
+        } else if (tailgazeWidened) {
             (baseRightPx - frameLeftPx).coerceAtLeast(1)
         } else {
             baseWidth
         }
-        val newHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
+        val normalHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
+        val newHeight = if (isEdgePeeking) minOf(normalHeight, dp(EDGE_PEEK_EXCLUSION_HEIGHT_DP))
+            else normalHeight
         // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、通常枠で従来
         // どおりクランプした矩形を、拡大窓の座標へ平行移動する。
         // 描画行列と同じ窓原点を使い、画面端の配置補正にも追従する。
-        val (newLeft, newTop) = if (releaseExpandedActive) {
+        val (newLeft, newTop) = if (isEdgePeeking) {
+            val left = if (cornerIsLeft(edgePeekCorner)) extraLeftPx() + w - peekVisibleWidth else 0
+            val centerY = extraTopPx() + ((rect[1] + rect[3]) * h / 2 + artworkOffsetY).toInt()
+            left to (centerY - newHeight / 2).coerceIn(0, extraTopPx() + h - newHeight)
+        } else if (releaseExpandedActive) {
             val frameW = releaseExpandedFrameW
             val frameH = releaseExpandedFrameH
             // 通常枠での判定矩形（従来どおりのクランプ）
@@ -10261,6 +10342,13 @@ class MascotService : Service() {
      */
     private fun onDragStarted() {
         val view = mascotStack ?: return
+        // v3.9.63 (sub 2206): 画面上隅から始まったドラッグだけを端隠しの候補にする。
+        val corner = currentCorner()
+        val (cornerX, cornerY) = cornerPoint(corner)
+        dragStartedAtTopCorner = if (isTopPeekCorner(corner) && cornerSlideAnimator == null &&
+            kotlin.math.abs(logicalX - cornerX) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
+            kotlin.math.abs(logicalY - cornerY) <= ARRIVAL_SETTLE_TOLERANCE_PX
+        ) corner else -1
         view.animate().cancel()
         view.animate().scaleX(1.06f).scaleY(1.06f).setDuration(150L).start()
         dragPhase = DragPhase.DRAGGING
@@ -10391,6 +10479,50 @@ class MascotService : Service() {
      * 静止画フォールバック（API 26〜27）では再生終了イベントが来ないため
      * 即時に復帰する。揺れのバネ復帰と位置保存は即時に行う。
      */
+    // v3.9.63 (sub 2206): 本体と吹き出しで端隠し・復帰の判定を共用する。
+    private fun isTopPeekCorner(corner: Int): Boolean =
+        corner == Prefs.CORNER_TOP_LEFT || corner == Prefs.CORNER_TOP_RIGHT
+
+    private fun edgePeekVisibleWidth(): Int = (overlayWidthPx() * EDGE_PEEK_VISIBLE_RATIO)
+        .toInt().coerceAtLeast(1)
+
+    private fun edgePeekBodyX(): Int {
+        if (!isEdgePeeking) return logicalX
+        val visible = edgePeekVisibleWidth()
+        return if (cornerIsLeft(edgePeekCorner)) visible - overlayWidthPx() else screenWidthPx() - visible
+    }
+
+    private fun finishMascotSwipe(dx: Float, dy: Float, velocity: Pair<Float, Float>?) {
+        val (vx, vy) = velocity ?: (0f to 0f)
+        if (isEdgePeeking) {
+            val inward = if (cornerIsLeft(edgePeekCorner)) 1 else -1
+            val farEnough = dx * inward >= dp(EDGE_PEEK_RESTORE_DISTANCE_DP) &&
+                kotlin.math.abs(dx) > kotlin.math.abs(dy)
+            val fastEnough = vx * inward >= dp(EDGE_PEEK_SPEED_DP_PER_SEC) &&
+                kotlin.math.abs(vx) > kotlin.math.abs(vy)
+            if (farEnough || fastEnough) setEdgePeek(-1)
+            return
+        }
+        lastDragVelocityValid = velocity != null
+        lastDragVelocityX = vx
+        lastDragVelocityY = vy
+        onDragFinished()
+    }
+
+    private fun setEdgePeek(corner: Int) {
+        val anchor = if (isTopPeekCorner(corner)) corner else edgePeekCorner
+        if (!isTopPeekCorner(anchor)) return
+        cancelCornerSlide()
+        edgePeekCorner = corner
+        cornerId = anchor
+        Prefs.setCornerId(this, anchor)
+        Prefs.setEdgePeekCorner(this, corner)
+        val (x, y) = cornerPoint(anchor)
+        val (offsetX, offsetY) = artworkOffsetForCorner(anchor)
+        moveOverlayTo(x, y, offsetX, offsetY)
+        updateTopFade()
+    }
+
     private fun onDragFinished() {
         val wasDragging = dragPhase == DragPhase.DRAGGING
         // v3.5.9: リリース速度はここで消費する（残すと次の通常終了へ混ざる）
@@ -10401,6 +10533,28 @@ class MascotService : Service() {
         }
         lastDragVelocityValid = false
         onPressedUp()
+        // v3.9.63 (sub 2206): 外向きフリックを既存の隅フリックより先に判定する。
+        val peekCandidate = dragStartedAtTopCorner
+        dragStartedAtTopCorner = -1
+        if (wasDragging && isTopPeekCorner(peekCandidate) && releaseVelocity != null) {
+            val (vx, vy) = releaseVelocity
+            val outward = if (cornerIsLeft(peekCandidate)) -vx else vx
+            if (nearestTravelCorner() == peekCandidate &&
+                outward >= dp(EDGE_PEEK_SPEED_DP_PER_SEC) &&
+                outward >= kotlin.math.abs(vy) * EDGE_PEEK_HIDE_AXIS_RATIO
+            ) {
+                dragPhase = DragPhase.NONE
+                dragAxis = null
+                pendingPoolKey = null
+                pendingPool = emptyList()
+                stopDragTiltLoop()
+                exitReleaseExpanded()
+                setEdgePeek(peekCandidate)
+                refreshAnimState()
+                updateImeFade()
+                return
+            }
+        }
         pendingPoolKey = null
         pendingPool = emptyList()
         val playRelease =
@@ -10583,6 +10737,8 @@ class MascotService : Service() {
         directDiagonal: Boolean = false,
         temporary: Boolean = false
     ) {
+        // v3.9.63 (sub 2206): 回転やインセット変更では隠れた側の隅を維持する。
+        if (isEdgePeeking && targetCorner != edgePeekCorner) return
         // v3.9.20 (subtask 942): ここは移動先だけが変わる文脈なので、
         // 現行世代のリリースの遅延素材・遅延終了は次の到着へ引き継ぐ
         cancelCornerSlide(preserveRelease = true)
@@ -11284,6 +11440,8 @@ class MascotService : Service() {
 
     /** 半透明化の目標アルファを現在の状態から決める（1f = 不透明）。 */
     private fun topFadeTargetAlpha(): Float {
+        // v3.9.63 (sub 2206): 最小化中とひょっこり表示中は上部でも不透明。
+        if (isEdgePeeking || Prefs.isSizeMinimized(this)) return 1f
         if (!Prefs.isTopFadeEnabled(this)) return 1f
         if (rootView == null || !isOverlayShown || overlayFadingOut) return 1f
         if (!positionInitialized) return 1f
@@ -11436,7 +11594,9 @@ class MascotService : Service() {
         }
         // 小窓：吹き出し窓・ブラウザ文小窓も同じく透過させる。小窓に
         // ジェスチャーは無いので即時切り替える。
-        setWindowTouchBlocked(bubbleParams, bubbleView?.takeIf { bubbleAttached }, blocked)
+        // v3.9.63 (sub 2206): IME と A/B のタッチ透過を同じ窓フラグへ合成する。
+        updateBubbleTouchMode(imeBlocked = blocked)
+        syncBubbleStrip()
         setWindowTouchBlocked(
             browserTextParams, browserTextView?.takeIf { browserTextAttached }, blocked
         )
@@ -12058,6 +12218,339 @@ class MascotService : Service() {
     // （マスコット左端から右へ伸ばす）も検討し、利用可能幅の広い方を採用する
     // ようになった（layoutBubbleForShow が bubbleHAlign を決定。仕様書 §31）。
 
+    // v3.9.63 (sub 2206): A/B/C の本文と操作帯で横スワイプを共通処理する。
+    private inner class BubbleTouchLayout(private val strip: Boolean) : FrameLayout(this@MascotService) {
+        val controls = mutableListOf<View>()
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private var tracker: VelocityTracker? = null
+        private var downX = 0f
+        private var downY = 0f
+        private var lastX = 0f
+        private var lastY = 0f
+        private var axis: SlideAxis? = null
+        private var singlePointer = true
+        private var downOnControl = false
+
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            val x = event.rawX
+            val y = event.rawY
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    tracker?.recycle()
+                    tracker = VelocityTracker.obtain()
+                    axis = null
+                    singlePointer = true
+                    downX = x
+                    downY = y
+                    lastX = x
+                    lastY = y
+                    downOnControl = controls.any { control ->
+                        if (!control.isShown) return@any false
+                        val location = IntArray(2)
+                        control.getLocationOnScreen(location)
+                        x >= location[0] && x < location[0] + control.width &&
+                            y >= location[1] && y < location[1] + control.height
+                    }
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> singlePointer = false
+            }
+            // 窓自体がドラッグで動くので速度計測には画面座標を使う。
+            tracker?.let {
+                val sample = MotionEvent.obtain(event)
+                sample.offsetLocation(x - event.x, y - event.y)
+                it.addMovement(sample)
+                sample.recycle()
+            }
+            val dx = x - downX
+            val dy = y - downY
+            if (event.actionMasked == MotionEvent.ACTION_MOVE && axis == null &&
+                singlePointer && maxOf(kotlin.math.abs(dx), kotlin.math.abs(dy)) > slop
+            ) {
+                axis = if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                    SlideAxis.HORIZONTAL
+                } else SlideAxis.VERTICAL
+                if (axis == SlideAxis.HORIZONTAL) {
+                    cancelBubbleChildren(event)
+                    bubbleSwipeActive = true
+                    disarmBubbleTimer(capture = true)
+                    if (!isEdgePeeking) {
+                        onDragStarted()
+                        dragOverlayBy(dx.toInt(), dy.toInt())
+                    }
+                    lastX = x
+                    lastY = y
+                    return true
+                }
+            }
+            if (axis == SlideAxis.HORIZONTAL) {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+                        if (!isEdgePeeking) {
+                            dragOverlayBy(x.toInt() - lastX.toInt(), y.toInt() - lastY.toInt())
+                        }
+                        lastX = x
+                        lastY = y
+                        if (event.actionMasked == MotionEvent.ACTION_UP) {
+                            tracker?.computeCurrentVelocity(1000)
+                            val velocity = tracker?.let { it.xVelocity to it.yVelocity }
+                            endBubbleSwipe()
+                            if (singlePointer) {
+                                finishMascotSwipe(dx, dy, velocity)
+                            } else if (!isEdgePeeking) {
+                                onDragFinished()
+                            }
+                            layoutAuxiliaryWindows("bubble-swipe")
+                        }
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        endBubbleSwipe()
+                        if (!isEdgePeeking && dragPhase == DragPhase.DRAGGING) onDragFinished()
+                    }
+                }
+                return true
+            }
+            if (strip && bubbleExpanded && axis == SlideAxis.VERTICAL &&
+                event.actionMasked == MotionEvent.ACTION_MOVE
+            ) {
+                bubbleScrollView?.scrollBy(0, lastY.toInt() - y.toInt())
+            }
+            lastY = y
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                tracker?.recycle()
+                tracker = null
+            }
+            if (!strip && !downOnControl && axis == null && singlePointer &&
+                event.actionMasked == MotionEvent.ACTION_UP &&
+                maxOf(kotlin.math.abs(dx), kotlin.math.abs(dy)) <= slop
+            ) {
+                cancelBubbleChildren(event)
+                if (event.eventTime - event.downTime < BUBBLE_TAP_MAX_MS) {
+                    if (effectiveBubbleTouchMode() == Prefs.BubbleTouchMode.B) {
+                        bubbleFallbackToastShown = false
+                        forwardBubbleTap(x, y)
+                    } else {
+                        noteBubbleFallbackOnTap()
+                        onBubbleBodyTap()
+                    }
+                }
+                return true
+            }
+            super.dispatchTouchEvent(event)
+            return true
+        }
+
+        private fun cancelBubbleChildren(event: MotionEvent) {
+            val cancel = MotionEvent.obtain(event)
+            cancel.action = MotionEvent.ACTION_CANCEL
+            super.dispatchTouchEvent(cancel)
+            cancel.recycle()
+        }
+
+        private fun endBubbleSwipe() {
+            tracker?.recycle()
+            tracker = null
+            axis = null
+            bubbleSwipeActive = false
+            armBubbleTimer()
+        }
+
+        override fun onDetachedFromWindow() {
+            if (axis == SlideAxis.HORIZONTAL) {
+                endBubbleSwipe()
+                // 窓の破棄中に再配置へ戻らないよう、ドラッグ終了は次の処理で行う。
+                this@MascotService.handler.post { if (!bubbleSwipeActive && dragPhase == DragPhase.DRAGGING) onDragFinished() }
+            } else {
+                tracker?.recycle()
+                tracker = null
+            }
+            super.onDetachedFromWindow()
+        }
+    }
+
+    // v3.9.63 (sub 2206): B が使えない時は C の展開操作に戻す。
+    // 副作用なし（レイアウトのたびに呼ばれる）。案内は吹き出しをタップした時だけ出す。
+    private fun effectiveBubbleTouchMode(): Prefs.BubbleTouchMode {
+        val mode = Prefs.bubbleTouchMode(this)
+        if (mode != Prefs.BubbleTouchMode.B || ScreenAvoidanceService.canForwardTap) return mode
+        return Prefs.BubbleTouchMode.C
+    }
+
+    /** B を選んでいるのに転送できない時、吹き出しのタップで一度だけ案内する。使える状態に戻れば次回また案内する。 */
+    private fun noteBubbleFallbackOnTap() {
+        if (Prefs.bubbleTouchMode(this) != Prefs.BubbleTouchMode.B) return
+        if (ScreenAvoidanceService.canForwardTap) {
+            bubbleFallbackToastShown = false
+            return
+        }
+        if (bubbleFallbackToastShown) return
+        bubbleFallbackToastShown = true
+        Toast.makeText(this, "画面回避のユーザー補助が無効です。吹き出しは従来の操作になります。",
+            Toast.LENGTH_SHORT).show()
+    }
+
+    private fun updateBubbleTouchMode(
+        mode: Prefs.BubbleTouchMode = effectiveBubbleTouchMode(),
+        imeBlocked: Boolean = imeFadeTargetAlpha() == 0f
+    ) {
+        val params = bubbleParams ?: return
+        val passThrough = mode == Prefs.BubbleTouchMode.A || bubbleForwardingTap != null
+        val targetAlpha = if (passThrough) BUBBLE_PASS_THROUGH_ALPHA else 1f
+        val blocked = passThrough || imeBlocked
+        val mask = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        val flags = if (blocked) params.flags or mask else params.flags and mask.inv()
+        val expand = bubbleExpandButton
+        expand?.visibility = if (mode == Prefs.BubbleTouchMode.B) View.VISIBLE else View.GONE
+        expand?.text = if (bubbleExpanded) "▴" else "▾"
+        bubbleNavRow?.let { row ->
+            val layout = row.layoutParams as FrameLayout.LayoutParams
+            val margin = if (mode == Prefs.BubbleTouchMode.B) dp(BUBBLE_CONTROL_DP) else 0
+            if (layout.rightMargin != margin) {
+                layout.rightMargin = margin
+                row.layoutParams = layout
+            }
+        }
+        if (params.flags == flags && params.alpha == targetAlpha) return
+        params.flags = flags
+        params.alpha = targetAlpha
+        if (bubbleAttached) {
+            try {
+                windowManager?.updateViewLayout(bubbleView, params)
+            } catch (e: Exception) {
+                Log.w("MascotService", "failed to update bubble touch mode", e)
+            }
+        }
+    }
+
+    private fun forwardBubbleTap(x: Float, y: Float) {
+        val frame = bubbleView ?: return
+        if (bubbleForwardingTap != null || !bubbleAttached || bubbleFadingOut) return
+        val request = Any()
+        bubbleForwardingTap = request
+        updateBubbleTouchMode()
+        // 窓の入力属性が反映されてから同じ位置へタップを打ち直す。
+        handler.postDelayed({
+            if (bubbleView === frame && bubbleAttached && bubbleForwardingTap === request) {
+                val restore = {
+                    if (bubbleForwardingTap === request) {
+                        bubbleForwardTimeout?.let { handler.removeCallbacks(it) }
+                        bubbleForwardTimeout = null
+                        bubbleForwardingTap = null
+                        updateBubbleTouchMode()
+                    }
+                }
+                if (imeFadeTargetAlpha() == 0f || bubbleFadingOut ||
+                    effectiveBubbleTouchMode() != Prefs.BubbleTouchMode.B ||
+                    !ScreenAvoidanceService.forwardTap(x, y, restore)
+                ) {
+                    restore()
+                } else {
+                    val timeout = Runnable { restore() }
+                    bubbleForwardTimeout = timeout
+                    handler.postDelayed(timeout, BUBBLE_FORWARD_TIMEOUT_MS)
+                }
+            } else if (bubbleForwardingTap === request) {
+                bubbleForwardingTap = null
+                updateBubbleTouchMode()
+            }
+        }, BUBBLE_FORWARD_DELAY_MS)
+    }
+
+    private fun makeBubbleExpandButton() = TextView(this).apply {
+        gravity = Gravity.CENTER
+        text = "▾"
+        setTextColor(0xFF555555.toInt())
+        contentDescription = "吹き出しを展開・折りたたむ"
+        setOnClickListener { toggleBubbleExpanded() }
+    }
+
+    private fun syncBubbleStrip() {
+        val params = bubbleParams
+        if (params == null || !bubbleAttached || bubbleFadingOut || overlayFadingOut ||
+            bubbleHeldForIme || imeFadeTargetAlpha() == 0f ||
+            Prefs.bubbleTouchMode(this) != Prefs.BubbleTouchMode.A
+        ) {
+            removeBubbleStrip()
+            return
+        }
+        val existing = bubbleStrip
+        val strip = existing ?: BubbleTouchLayout(strip = true).apply {
+            setBackgroundColor(0xFFE9EDF3.toInt())
+            val button = makeBubbleExpandButton()
+            controls.add(button)
+            addView(button, FrameLayout.LayoutParams(
+                dp(BUBBLE_CONTROL_DP), FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END
+            ))
+            // A では吹き出し本体に触れないので、閉じる・前後の操作も帯に置く。
+            fun stripButton(label: String, description: String, action: () -> Unit) = TextView(this@MascotService).apply {
+                text = label
+                gravity = Gravity.CENTER
+                setTextColor(0xFF555555.toInt())
+                contentDescription = description
+                setOnClickListener { action() }
+            }
+            val row = LinearLayout(this@MascotService).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val closeButton = stripButton("×", "吹き出しを閉じる") { dismissCurrentBubble() }
+            val prevButton = stripButton("◀", "前のメッセージ") { navigateBubble(-1) }
+            val nextButton = stripButton("▶", "次のメッセージ") { navigateBubble(1) }
+            for (view in listOf(closeButton, prevButton, nextButton)) {
+                controls.add(view)
+                row.addView(view, LinearLayout.LayoutParams(dp(BUBBLE_CONTROL_DP), LinearLayout.LayoutParams.MATCH_PARENT))
+            }
+            addView(row, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.START
+            ))
+        }
+        (strip.controls[0] as TextView).text = if (bubbleExpanded) "▴" else "▾"
+        val navVisibility = bubbleNavRow?.visibility ?: View.GONE
+        strip.controls[2].visibility = navVisibility
+        strip.controls[3].visibility = navVisibility
+        val height = dp(BUBBLE_STRIP_HEIGHT_DP)
+        val safe = safeAreas().auxiliary
+        // 帯は本体の反対側に置く（本体の上に吹き出しがある時は吹き出しの上）。顔や本体の操作に重ねない。
+        val below = params.y + params.height
+        val above = params.y - height
+        val body = overlayParams
+        val bubbleAboveBody = body != null && params.y + params.height / 2 < body.y + body.height / 2
+        val y = if (bubbleAboveBody) {
+            if (above >= safe.top) above else below.coerceAtMost(safe.bottom - height)
+        } else {
+            if (below + height <= safe.bottom) below else above.coerceAtLeast(safe.top)
+        }
+        val layout = (strip.layoutParams as? WindowManager.LayoutParams)
+            ?: WindowManager.LayoutParams(params.width, height,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply { useScreenCoordinates(); windowAnimations = 0 }
+        if (existing != null && layout.width == params.width && layout.x == params.x && layout.y == y) return
+        layout.width = params.width
+        layout.x = params.x
+        layout.y = y
+        try {
+            val wm = windowManager ?: return
+            if (existing == null) {
+                wm.addView(strip, layout)
+                bubbleStrip = strip
+            } else wm.updateViewLayout(strip, layout)
+        } catch (e: Exception) {
+            Log.w("MascotService", "failed to place bubble swipe strip", e)
+        }
+    }
+
+    private fun removeBubbleStrip() {
+        val strip = bubbleStrip ?: return
+        bubbleStrip = null
+        try {
+            windowManager?.removeView(strip)
+        } catch (e: Exception) {
+            Log.w("MascotService", "failed to remove bubble swipe strip", e)
+        }
+    }
+
     /** 吹き出しビューを生成する（吹き出し窓への追加は表示時に行う）。 */
     private fun ensureBubbleView() {
         if (bubbleView != null) return
@@ -12067,7 +12560,8 @@ class MascotService : Service() {
         // Drawable が描く（subtask 928。frame 生成部を参照）
         // v3.8.6: 作りたてのビューには本文が無い（§63）
         bubbleViewTextMessageId = -1L
-        val frame = FrameLayout(this)
+        // v3.9.63 (sub 2206): 横スワイプは本文窓で受け、縦は ScrollView へ渡す。
+        val frame = BubbleTouchLayout(strip = false)
         // v3.9.19: 輪郭（角丸四角＋尾）は frame の背景 Drawable が
         // 一筆で描く（subtask 928）。旧実装は45°回した四角（ダイヤ）
         // をカードの背後に半分出す方式で、カードの枠線とダイヤの
@@ -12084,20 +12578,7 @@ class MascotService : Service() {
         )
         frame.background = outline
         bubbleOutlineDrawable = outline
-        val card = FrameLayout(this).apply {
-            // v3.9.10: カードの余白部分（本文・ボタン以外）のタップでも
-            // チャットを開く。本文タップは本文側が消費するため競合しない
-            setOnClickListener {
-                if (currentBubbleMessage() != null) {
-                    clearAllApprovalRequests("bubble-tap-open-chat")
-                    openTargetApp()
-                }
-            }
-        }
-        // v3.9.10: 本文タップの位置判定用（DOWN の座標と時刻を保持する）
-        var bubbleTapDownX = 0f
-        var bubbleTapDownY = 0f
-        var bubbleTapDownAt = 0L
+        val card = FrameLayout(this)
         val bodyText = TextView(this).apply {
             setTextColor(0xFF222222.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, BUBBLE_BODY_TEXT_SP)
@@ -12109,38 +12590,6 @@ class MascotService : Service() {
             // measureBubbleWithLines が配置先に合わせて 3→2→1 と切り替える
             maxLines = BUBBLE_MAX_LINES
             ellipsize = TextUtils.TruncateAt.END
-            // v3.9.10: タップ位置（行）で「展開」か「チャットを開く」かを
-            // 切り分けるため、クリックではなくタッチで座標を取る。
-            // 展開中の全文スクロールと競合しないよう、短時間・微小移動
-            // だけをタップとして扱う（スクロール時は親の ScrollView が
-            // 割り込んで CANCEL が届くため、タップ判定は無効化される）。
-            setOnTouchListener { _, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        bubbleTapDownX = event.x
-                        bubbleTapDownY = event.y
-                        bubbleTapDownAt = SystemClock.uptimeMillis()
-                        true
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        val isTap = bubbleTapDownAt > 0L &&
-                            SystemClock.uptimeMillis() - bubbleTapDownAt < 400L &&
-                            kotlin.math.hypot(
-                                event.x - bubbleTapDownX,
-                                event.y - bubbleTapDownY
-                            ) < dp(12)
-                        val tapY = event.y
-                        bubbleTapDownAt = 0L
-                        if (isTap) onBubbleBodyTap(tapY)
-                        true
-                    }
-                    MotionEvent.ACTION_CANCEL -> {
-                        bubbleTapDownAt = 0L
-                        true
-                    }
-                    else -> true
-                }
-            }
         }
         // v3.8: 本文は ScrollView で包む。折りたたみ時は行数制限で高さが
         // 決まるためスクロールは実質無効で、展開時だけ全文をスクロール
@@ -12178,9 +12627,7 @@ class MascotService : Service() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.CENTER
             setPadding(dp(2), dp(2), dp(2), dp(6))
-            // v3.9.10: 件数行もタップ対象にする。座標なし経路として
-            // onBubbleBodyTap を呼び、省略中は展開、それ以外は
-            // チャットを開く（本文の最終行タップと同じ扱い）
+            // v3.9.63 (sub 2206): 件数行をタップすると省略表示を展開する。
             setOnClickListener { onBubbleBodyTap() }
         }
         val nextBtn = TextView(this).apply {
@@ -12199,7 +12646,16 @@ class MascotService : Service() {
             addView(countText)
             addView(nextBtn)
         }
+        // v3.9.63 (sub 2206): B の本文タップは転送し、展開は専用ボタンで行う。
+        val expand = makeBubbleExpandButton().apply { visibility = View.GONE }
+        bubbleExpandButton = expand
+        frame.controls.addAll(listOf(close, prevBtn, countText, nextBtn, expand))
         card.addView(scroll)
+        card.addView(
+            expand,
+            FrameLayout.LayoutParams(dp(BUBBLE_CONTROL_DP), dp(BUBBLE_CONTROL_DP),
+                Gravity.BOTTOM or Gravity.END)
+        )
         card.addView(
             close,
             FrameLayout.LayoutParams(dp(32), dp(32), Gravity.TOP or Gravity.END)
@@ -12484,6 +12940,12 @@ class MascotService : Service() {
      * （セッション終了の共通処理。仕様書 §57）。
      */
     private fun removeBubbleView() {
+        // v3.9.63 (sub 2206): 吹き出しの寿命に操作帯と転送状態を合わせる。
+        removeBubbleStrip()
+        bubbleForwardTimeout?.let { handler.removeCallbacks(it) }
+        bubbleForwardTimeout = null
+        bubbleForwardingTap = null
+        bubbleExpandButton = null
         clearBubbleSession()
         bubbleView?.let {
             it.animate().cancel()
@@ -12552,6 +13014,8 @@ class MascotService : Service() {
         }
         // v3.8: フェード中の到着は新規セッションとして扱う（enqueue 側）
         bubbleFadingOut = true
+        // v3.9.63 (sub 2206): フェード中の操作帯で背面のタップを遮らない。
+        removeBubbleStrip()
         frame.animate().cancel()
         frame.animate()
             .alpha(0f)
@@ -12772,7 +13236,8 @@ class MascotService : Service() {
         // ここで止めないと、保留中にタイマーが満了して吹き出しが
         // 消えてしまう。解除は releaseBubbleHoldForIme 経由の
         // syncBubbleView が行う）。
-        if (bubbleHeldForIme) return
+        // v3.9.63 (sub 2206): 操作中の吹き出しは指を離すまで保持する。
+        if (bubbleHeldForIme || bubbleSwipeActive) return
         bubbleTimer?.let { handler.removeCallbacks(it) }
         bubbleTimer = null
         bubbleTimerDeadlineMs = 0
@@ -12996,44 +13461,9 @@ class MascotService : Service() {
         }
     }
 
-    /**
-     * 吹き出し本文タップの切り分け。
-     * v3.9.6（subtask 684）: 省略表示中（展開可能）への1回目のタップ =
-     * 展開、展開中と短文のタップ = チャット（対象アプリ）を開く。
-     * v3.9.10（本人の希望「吹き出しタップでも muse に飛べるように」）:
-     * 省略中でも、タップ位置が「…」のある最終行のときだけ展開し、
-     * それ以外の本文タップはチャットを開くようにした。全文を読む
-     * 手段は、最終行タップと件数行タップ（どちらも展開）で残る。
-     * 座標が取れない経路（tapY = null。件数行タップ等）は従来どおり
-     * 展開に倒す。
-     * 展開中はカウント停止＋ステータス小窓を消す現行仕様（303）は
-     * toggleBubbleExpanded と配置計算がそのまま担う。チャットを開く
-     * 操作では承認待ちも解除する（確認しに行く操作。v3.9.14 維持）。
-     */
-    private fun onBubbleBodyTap(tapY: Float? = null) {
-        if (currentBubbleMessage() == null) return
-        if (!bubbleExpanded && isCurrentBubbleTruncated()) {
-            val layout = bubbleText?.layout
-            val tappedExpandZone = if (tapY == null || layout == null) {
-                true
-            } else {
-                val text = bubbleText!!
-                val line = layout.getLineForVertical(
-                    (tapY - text.totalPaddingTop + text.scrollY)
-                        .toInt().coerceAtLeast(0)
-                )
-                line >= layout.lineCount - 1
-            }
-            if (tappedExpandZone) {
-                toggleBubbleExpanded()
-            } else {
-                clearAllApprovalRequests("bubble-tap-open-chat")
-                openTargetApp()
-            }
-        } else {
-            clearAllApprovalRequests("bubble-tap-open-chat")
-            openTargetApp()
-        }
+    // v3.9.63 (sub 2206): C の本文タップは省略表示の展開だけを行う。
+    private fun onBubbleBodyTap() {
+        if (!bubbleExpanded && isCurrentBubbleTruncated()) toggleBubbleExpanded()
     }
 
     /** 現在の表示が省略されていて展開可能かどうか（レイアウトの省略判定）。 */
@@ -13182,6 +13612,8 @@ class MascotService : Service() {
             // 実寸を測って吹き出し窓の位置・寸法を確定する（本体窓には一切触らない）。
             // v3.5.7: 配置先が確保できない場合はレイアウト側で「保留」にし、
             // 窓を付けない（本体が動いて入るようになれば自動で付け直される）
+            // v3.9.63 (sub 2206): 窓の初回追加より前に方式を反映する。
+            updateBubbleTouchMode()
             layoutAuxiliaryWindows("bubbleSync")
             if (!bubbleAttached && !bubbleHeldByLayout) {
                 frame.alpha = 0f
@@ -13194,6 +13626,7 @@ class MascotService : Service() {
                     return@post
                 }
             }
+            syncBubbleStrip()
             if (bubbleAttached) {
                 // v3.8.5: 窓が付いた状態でこの同期が本文を反映した
                 // 時点で「実際に表示された」ことにする（仕様書
@@ -13353,8 +13786,7 @@ class MascotService : Service() {
                 startActivity(intent)
                 // v3.9.15: チャットを開いたので未読を既読化する（subtask 843）。
                 // 起動に失敗した場合は数えたままにする（上の return／例外時は
-                // 呼ばない）。本体・吹き出し・ステータス小窓の全タップ経路が
-                // ここを通るため、タップ側の個別対応は要らない。
+                // 呼ばない）。v3.9.63 (sub 2206): 起動操作は本体のダブルタップ。
                 clearUnreadMessages()
             }
         } catch (_: Exception) {
@@ -13378,8 +13810,8 @@ class MascotService : Service() {
     }
 
     /**
-     * v3.5.2: 本体のダブルタップ = サイズの最小化/復帰トグル。
-     * 1回目のダブルタップで最小サイズ（MIN_SIZE_DP）へ、もう一度で元の
+     * v3.9.63 (sub 2206): 本体の長押しを離した時にサイズを最小化／復帰。
+     * 1回目の長押しで最小サイズ（MIN_SIZE_DP）へ、もう一度で元の
      * サイズ（ユーザーが設定した通常サイズ）へ戻る。通常サイズ自体は
      * 変更せず、Prefs の最小化フラグだけを切り替える（表示サイズは
      * effectiveSizeDp 経由で決まる）。ピンチ確定や設定スライダーで通常
@@ -13389,7 +13821,7 @@ class MascotService : Service() {
      * ものだったためトグル化に伴い廃止した。本体が表示されていない間は
      * タッチ自体が届かない。）
      */
-    private fun onMascotDoubleTap() {
+    private fun toggleMascotMinimized() {
         val minimized = !Prefs.isSizeMinimized(this)
         Prefs.setSizeMinimized(this, minimized)
         applyMascotSize()
@@ -13414,26 +13846,15 @@ class MascotService : Service() {
      * - ドラッグで onDragStart → onDrag（raw座標の差分、端数持ち越しつき）→ onDragEnd
      * - 2本指ピンチで onPinchSize（ライブ、焦点座標付き）→ onPinchEnd（確定）。
      *   ピンチ中はドラッグ・長押し・タップを全て抑止
-     * - 移動なしの短いタップは onTap を即時には呼ばず、ダブルタップ判定窓
-     *   （DOUBLE_TAP_MS = 300ms）だけ遅延させて発火する（v2.4.1。本人の提案で
-     *   v2.4 の即時発火から変更。単タップの起動が約300ms遅れるのがトレードオフ）
-     * - 判定窓内に2回目のタップが来たら、保留中の onTap はキャンセルされる。
-     *   2回目のジェスチャがドラッグ／長押し／ピンチに化けた場合も、保留は
-     *   次の ACTION_DOWN で取り消されるため、1回目のタップが残って誤発する
-     *   ことはない
-     * - 550ms 移動なしで押し続けると長押し到達を記録し、実行は指が離れた
-     *   瞬間（ACTION_UP）に行う（v3.5 で遅延化。ドラッグへ移行した場合は
-     *   ドラッグが優先される）。2本目が触れた時点でキャンセル
-     * - ダブルタップは onDoubleTap が発火する（v3.5.2 でサイズの最小化/
-     *   復帰トグルに割当変更。旧・定型文パネルは v3.5.2 で機能ごと削除した。
-     *   仕様書 §36）
+     * - v3.9.63 (sub 2206): 単タップは起動せず、300ms以内の2回目の押下で
+     *   ダブルタップ／スライドを判定する。550msの長押しは UP で最小化する。
      * - 押下/解放で onPressDown / onPressUp（潰れアニメーション用）
      * - v2.3 のピクセルハロー（小サイズ時に周囲12dpをサンプリングする当たり判定の
      *   緩和）は、判定矩形方式に置き換わったため廃止した。
      *
      * v3.5.5 の変更（gesture_review_20261115.md の設計）:
      * - 状態は単一 enum（GestureState）に集約し、並行ブール群を廃止した。
-     *   遷移と後片付けは transitionTo / resetGesture に一元化する。
+     *   後片付けは resetGesture に一元化する。
      * - ScaleGestureDetector へは ACTION_DOWN を含む全イベントを無条件に
      *   転送する（旧実装は転送条件の都合で DOWN が届かず、ピンチの入口が
      *   壊れていた）。あわせて setQuickScaleEnabled(false) でクイック
@@ -13445,31 +13866,23 @@ class MascotService : Service() {
      *   初めて超えた瞬間に縦優位なら RESIZING、横優位ならドラッグへ
      *   一回だけ決める（ラッチ。取消経路は作らない）。サイズは DOWN 地点
      *   からの累積 dy のみの絶対写像（上＝拡大／下＝縮小、dx は使わない）。
-     *   モード未確定のまま離せば従来の最小化トグル（onDoubleTap）。
+     *   v3.9.63 (sub 2206): 短いダブルタップで通知元アプリを開く。
      *   リサイズで離した場合は確定のみで、離しモーションは再生しない。
      *
      * v3.5.9 の変更:
      * - 隅フリック用に、ドラッグ中の速度サンプル（リングバッファ）を記録し、
-     *   ACTION_UP の DRAGGING 分岐で onDragEnd の直前に onDragReleaseVelocity
-     *   を発火するよう追加した。状態機械の遷移・既存コールバックの順序には
+     *   v3.9.63 (sub 2206): ACTION_UP の DRAGGING 分岐で onDragRelease を呼ぶ。状態機械の遷移・既存コールバックの順序には
      *   一切手を入れていない（速度の受け渡しは追加のみ）。ACTION_CANCEL や
      *   ピンチ移行では速度を発火しない。
      */
     inner class MascotTouchView(context: Context) : View(context) {
-        var onTap: (() -> Unit)? = null
         var onDoubleTap: (() -> Unit)? = null
         var onLongPress: (() -> Unit)? = null
         var onDragStart: (() -> Unit)? = null
         var onDrag: ((dx: Int, dy: Int) -> Unit)? = null
         var onDragEnd: (() -> Unit)? = null
-        /**
-         * v3.5.9: ドラッグを ACTION_UP で離した瞬間のリリース速度（px/s、
-         * 画面座標で右・下が正）。ACTION_UP の DRAGGING 分岐で、onDragEnd の
-         * 直前に呼ばれる（隅フリック判定用）。速度が算出できない場合
-         * （サンプル不足・停止後のリリース等）は呼ばれない。ACTION_CANCEL や
-         * ピンチ移行での終了では呼ばれない。
-         */
-        var onDragReleaseVelocity: ((vxPxPerSec: Float, vyPxPerSec: Float) -> Unit)? = null
+        // v3.9.63 (sub 2206): UP の変位とリリース速度を端操作の判定に渡す。
+        var onDragRelease: ((Float, Float, Pair<Float, Float>?) -> Unit)? = null
         var onPressDown: (() -> Unit)? = null
         var onPressUp: (() -> Unit)? = null
         /** ピンチ中のサイズ変更。focusX/focusY はこのビュー（判定矩形）のローカル座標での焦点（2本指の中点）。 */
@@ -13483,7 +13896,6 @@ class MascotService : Service() {
         /** 現在の表示サイズdp。ピンチの拡縮基準としてサービスが保持する。 */
         var currentSizeDp: Int = Prefs.DEFAULT_SIZE_DP
 
-        private val gestureHandler = Handler(Looper.getMainLooper())
         private var downRawX = 0f
         private var downRawY = 0f
         private var lastRawX = 0f
@@ -13495,8 +13907,8 @@ class MascotService : Service() {
          * 「ピンチ検出器へ DOWN が転送されない」「クイックスケール既定 ON と
          * 競合する」「2回目の DOWN の保留取消がドラッグ開始を阻害する」
          * 「取消フラグの残留でドラッグが固まる」といった組み合わせ不具合が
-         * 成立していた（レビュー §3）。状態は単一 enum に集約し、遷移と
-         * 後片付けは transitionTo / resetGesture に一元化する。
+         * 成立していた（レビュー §3）。状態は単一 enum に集約し、後片付けは
+         * resetGesture に一元化する。
          * - IDLE: ジェスチャなし
          * - TOUCHING: 1本指が触れている（タップ/長押し/ドラッグ未確定）
          * - DRAGGING: ドラッグ中
@@ -13507,11 +13919,9 @@ class MascotService : Service() {
          * （enum 本体は inner class 内に宣言できないため MascotService 側に置く）
          */
         private var state = GestureState.IDLE
-        private var longPressFired = false
+        private var singlePointer = true
+        private var movedBeyondTapSlop = false
         private var lastTapUpTime = 0L
-
-        /** v2.4.1: 遅延発火待ちの単タップ。ダブルタップ等の後続ジェスチャでキャンセルされる。 */
-        private var pendingTapRunnable: Runnable? = null
 
         private var pinchSizeDp = 0f
 
@@ -13593,7 +14003,7 @@ class MascotService : Service() {
             context,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                    if (state == GestureState.IDLE || state == GestureState.SETTLING) {
+                    if (isEdgePeeking || state == GestureState.IDLE || state == GestureState.SETTLING) {
                         return false
                     }
                     // v3.5.5: 開始ゲート。2本目の DOWN 直後の微小なスパン変化で
@@ -13618,7 +14028,7 @@ class MascotService : Service() {
                         else -> Unit
                     }
                     pinchSizeDp = currentSizeDp.toFloat()
-                    transitionTo(GestureState.PINCHING)
+                    state = GestureState.PINCHING
                     return true
                 }
 
@@ -13641,7 +14051,7 @@ class MascotService : Service() {
                 override fun onScaleEnd(detector: ScaleGestureDetector) {
                     if (state != GestureState.PINCHING) return
                     // 指が全部離れるまで SETTLING でタップ/ドラッグ判定を無効化する
-                    transitionTo(GestureState.SETTLING)
+                    state = GestureState.SETTLING
                     onPinchEnd?.invoke()
                 }
             }
@@ -13653,52 +14063,13 @@ class MascotService : Service() {
             setQuickScaleEnabled(false)
         }
 
-        private val longPressRunnable = Runnable {
-            // v3.5: 長押しの実行は ACTION_UP まで遅延する
-            // （drag_issue_investigation.md 修正案2）。ここでは到達を記録
-            // するだけにし、その後にドラッグへ移行したら UP 側の分岐順
-            // （ピンチ→ドラッグ→長押し）でドラッグが優先される。
-            // v3.5.5: 状態機械化に伴い、発火条件は「まだ TOUCHING のまま」。
-            if (state == GestureState.TOUCHING) {
-                longPressFired = true
-            }
-        }
-
-        /** v2.4.1: 保留中の単タップ（遅延発火待ち）を取り消す。 */
-        private fun cancelPendingTap() {
-            pendingTapRunnable?.let { gestureHandler.removeCallbacks(it) }
-            pendingTapRunnable = null
-        }
-
-        /**
-         * v3.5.5: 状態遷移の一元管理。状態を抜ける際の後片付け
-         * （長押しタイマーの解除）はここに集約し、遷移先ごとに解除し忘れる
-         * 事故を防ぐ。終了コールバック（onDragEnd 等）の発行は呼び出し側が
-         * 遷移前に行う（順序の制御を呼び出し側に残す）。
-         */
-        private fun transitionTo(next: GestureState) {
-            if (state == next) return
-            if (state == GestureState.TOUCHING) {
-                gestureHandler.removeCallbacks(longPressRunnable)
-            }
-            state = next
-        }
-
-        /**
-         * v3.5.5: ジェスチャ状態の一元リセット（ACTION_UP / ACTION_CANCEL /
-         * ビュー切り離しで共通）。残留フラグで後続ジェスチャが死ぬ事故を
-         * 防ぐため、リセットは必ずこの関数を通す。保留中の単タップと
-         * ダブルタップ判定の履歴（lastTapUpTime）はジェスチャをまたぐ
-         * 情報のため、ここでは触らない（呼び出し側が個別に管理する）。
-         */
+        // v3.9.63 (sub 2206): 長押しは UP の時刻で確定する。移動確定後は判定しない。
         private fun resetGesture() {
-            gestureHandler.removeCallbacks(longPressRunnable)
             state = GestureState.IDLE
-            longPressFired = false
+            singlePointer = true
+            movedBeyondTapSlop = false
             dragRemX = 0f
             dragRemY = 0f
-            // v3.5.9: 速度サンプルも一緒に捨てる（ACTION_UP ではリセット前に
-            // 速度を確定させるため、ここで消えても判定には影響しない）
             clearVelocitySamples()
         }
 
@@ -13739,9 +14110,8 @@ class MascotService : Service() {
             )
 
         override fun onDetachedFromWindow() {
-            // 判定ビューが切り離されたら保留中の単タップも破棄する
-            // （退避・抑制・停止の後に遅れてアプリが開く事故の防止）
-            cancelPendingTap()
+            // v3.9.63 (sub 2206): 再表示をまたぐダブルタップ履歴を破棄する。
+            lastTapUpTime = 0L
             resetGesture()
             super.onDetachedFromWindow()
         }
@@ -13764,47 +14134,40 @@ class MascotService : Service() {
                         else -> Unit
                     }
                     resetGesture()
-                    // v2.4.1: 新しいジェスチャの開始で、前回タップの起動予約は取り消す。
-                    // このジェスチャがタップで終わればダブルタップ判定へ進み、
-                    // ドラッグ/長押し/ピンチに化ければ「単タップは無かったこと」になる。
-                    cancelPendingTap()
                     downRawX = event.rawX
                     downRawY = event.rawY
                     lastRawX = event.rawX
                     lastRawY = event.rawY
                     // v3.5.9: 速度サンプルの起点（resetGesture で消去済み）
                     addVelocitySample(event.eventTime, event.rawX, event.rawY)
-                    val now = System.currentTimeMillis()
-                    if (now - lastTapUpTime < DOUBLE_TAP_MS) {
-                        // 2回目の DOWN: ダブルタップ確定は UP まで保留し、
-                        // まずスライドリサイズへ武装する（レビュー §5.1）。
-                        // 長押し予約は入れない（武装中に長押しが割り込むと
-                        // モード決定と競合するため）。
-                        lastTapUpTime = 0L
+                    // v3.9.63 (sub 2206): 直前の UP から300ms以内の DOWN で武装する。
+                    if (lastTapUpTime != 0L && event.eventTime - lastTapUpTime <= DOUBLE_TAP_MS) {
                         resizeBaseDp = currentSizeDp
                         resizeDyTotalPx = 0f
-                        transitionTo(GestureState.RESIZE_ARMED)
+                        state = GestureState.RESIZE_ARMED
                     } else {
-                        transitionTo(GestureState.TOUCHING)
-                        gestureHandler.postDelayed(longPressRunnable, LONG_PRESS_MS)
+                        state = GestureState.TOUCHING
                     }
+                    lastTapUpTime = 0L
                     onPressDown?.invoke()
                     return true
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     // 2本目が触れたら長押し判定は取り消す（ピンチへ移行するため）
-                    gestureHandler.removeCallbacks(longPressRunnable)
+                    singlePointer = false
                     // ピンチ開始ゲートの基準スパン（転送済みのため現在値が取れる）
                     spanAtSecondDown = scaleDetector.currentSpan
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     // v3.5.9: リリース速度の算出用サンプル（ドラッグ確定前後で記録）
-                    if (state == GestureState.TOUCHING ||
+                    if (state == GestureState.TOUCHING || state == GestureState.RESIZE_ARMED ||
                         state == GestureState.DRAGGING
                     ) {
                         addVelocitySample(event.eventTime, event.rawX, event.rawY)
                     }
+                    // v3.9.63 (sub 2206): 端では複数指で復帰を発動しない。
+                    if (isEdgePeeking && !singlePointer) return true
                     when (state) {
                         GestureState.IDLE -> return false
                         GestureState.PINCHING, GestureState.SETTLING -> {
@@ -13816,7 +14179,7 @@ class MascotService : Service() {
                             val totalMove = kotlin.math.abs(event.rawX - downRawX) +
                                 kotlin.math.abs(event.rawY - downRawY)
                             if (totalMove > dpTouchSlop()) {
-                                transitionTo(GestureState.DRAGGING)
+                                state = GestureState.DRAGGING
                                 onDragStart?.invoke()
                                 dragRemX = 0f
                                 dragRemY = 0f
@@ -13842,24 +14205,30 @@ class MascotService : Service() {
                         GestureState.RESIZE_ARMED -> {
                             val totalDxPx = event.rawX - downRawX
                             val totalDyPx = event.rawY - downRawY
-                            val decidePx = dpToPx(RESIZE_DECIDE_SLOP_DP)
+                            if (kotlin.math.abs(totalDxPx) + kotlin.math.abs(totalDyPx) > dpTouchSlop()) {
+                                movedBeyondTapSlop = true
+                            }
+                            // v3.9.63 (sub 2206): 隠れている間は2回目の移動も復帰候補にする。
+                            val held = event.eventTime - event.downTime >= LONG_PRESS_MS
+                            val decidePx = if (isEdgePeeking || held) dpTouchSlop().toFloat()
+                                else dpToPx(RESIZE_DECIDE_SLOP_DP)
                             if (maxOf(
                                     kotlin.math.abs(totalDxPx),
                                     kotlin.math.abs(totalDyPx)
-                                ) >= decidePx
+                                ) > decidePx
                             ) {
                                 // モード決定はこの一回限りのラッチ。再評価や
                                 // 取消の経路は作らない（レビュー §5.1）。
-                                if (kotlin.math.abs(totalDyPx) >=
-                                    kotlin.math.abs(totalDxPx)
+                                if (!isEdgePeeking && !held &&
+                                    kotlin.math.abs(totalDyPx) > kotlin.math.abs(totalDxPx)
                                 ) {
-                                    transitionTo(GestureState.RESIZING)
+                                    state = GestureState.RESIZING
                                     resizeDyTotalPx = totalDyPx
                                     onSlideResize?.invoke(sizeDpForDy(totalDyPx))
                                 } else {
                                     // 案A: 横優位はドラッグへフォールバックし、
                                     // 溜まった総移動量を初回デルタとして適用する
-                                    transitionTo(GestureState.DRAGGING)
+                                    state = GestureState.DRAGGING
                                     onDragStart?.invoke()
                                     dragRemX = 0f
                                     dragRemY = 0f
@@ -13882,7 +14251,12 @@ class MascotService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     val finishedState = state
-                    val wasLongPress = longPressFired
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    val singlePointerBeforeUp = singlePointer
+                    val stationary = singlePointerBeforeUp && !movedBeyondTapSlop &&
+                        kotlin.math.abs(dx) + kotlin.math.abs(dy) <= dpTouchSlop()
+                    val held = event.eventTime - event.downTime >= LONG_PRESS_MS
                     // v3.5.9: ドラッグ終了時は、状態リセット（サンプル消去）の
                     // 前に UP 地点を最終サンプルとして速度を確定させる
                     val releaseVelocity = if (finishedState == GestureState.DRAGGING) {
@@ -13898,14 +14272,9 @@ class MascotService : Service() {
                     when (finishedState) {
                         GestureState.PINCHING, GestureState.SETTLING -> return true
                         GestureState.DRAGGING -> {
-                            // v3.5.9: 速度は onDragEnd の直前に渡す（サービス側で
-                            // ドラッグ終了処理の完了後に隅フリックを判定する）
-                            if (releaseVelocity != null) {
-                                onDragReleaseVelocity?.invoke(
-                                    releaseVelocity.first, releaseVelocity.second
-                                )
+                            if (!isEdgePeeking || singlePointerBeforeUp) {
+                                onDragRelease?.invoke(dx, dy, releaseVelocity)
                             }
-                            onDragEnd?.invoke()
                             return true
                         }
                         GestureState.RESIZING -> {
@@ -13916,29 +14285,16 @@ class MascotService : Service() {
                             onSlideResizeEnd?.invoke()
                             return true
                         }
-                        GestureState.RESIZE_ARMED -> {
-                            // モード未確定のまま離した = 従来のダブルタップ
-                            // （最小化/復帰トグル）を維持する
-                            onDoubleTap?.invoke()
-                            return true
-                        }
-                        GestureState.TOUCHING -> {
-                            if (wasLongPress) {
-                                // v3.5: 遅延していた長押しをここで実行する
-                                onLongPress?.invoke()
-                                return true
+                        GestureState.RESIZE_ARMED, GestureState.TOUCHING -> {
+                            if (stationary && held) {
+                                if (!isEdgePeeking) onLongPress?.invoke()
+                            } else if (stationary) {
+                                if (finishedState == GestureState.RESIZE_ARMED) {
+                                    onDoubleTap?.invoke()
+                                } else {
+                                    lastTapUpTime = event.eventTime
+                                }
                             }
-                            lastTapUpTime = System.currentTimeMillis()
-                            // v2.4.1: 単タップは即時発火せず、ダブルタップ判定窓ぶん遅延させる。
-                            // 窓内に2回目のタップが来れば（次の ACTION_DOWN で）キャンセルされ
-                            // ダブルタップになり、来なければ窓の経過後に onTap が発火する。
-                            cancelPendingTap()
-                            val pending = Runnable {
-                                pendingTapRunnable = null
-                                onTap?.invoke()
-                            }
-                            pendingTapRunnable = pending
-                            gestureHandler.postDelayed(pending, DOUBLE_TAP_MS)
                             return true
                         }
                         GestureState.IDLE -> return false // 到達しない（上で処理済み）
@@ -13946,7 +14302,6 @@ class MascotService : Service() {
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     val activeState = state
-                    cancelPendingTap()
                     if (activeState == GestureState.DRAGGING) onDragEnd?.invoke()
                     if (activeState == GestureState.RESIZING) {
                         // キャンセルでもサイズは表示中の値で確定させる
@@ -13966,7 +14321,7 @@ class MascotService : Service() {
                 TypedValue.COMPLEX_UNIT_DIP, ON_TOUCH_SLOP_DP.toFloat(), resources.displayMetrics
             ).toInt()
 
-        /** ダブルタップ判定窓（ms）。v2.4.1 では単タップの遅延時間も兼ねる（調整はここ一箇所）。 */
+        // v3.9.63 (sub 2206): 1回目の UP から2回目の DOWN まで。
         private val DOUBLE_TAP_MS = 300L
         private val LONG_PRESS_MS = 550L
         private val ON_TOUCH_SLOP_DP = 10
@@ -14050,6 +14405,21 @@ class MascotService : Service() {
         internal const val EXTRA_OPEN_INTERCOM = "extra_open_intercom"
         private const val ACTION_REFRESH_GLOW_RELAY = "jp.hiromu.myuchan.mascot.REFRESH_GLOW_RELAY"
         const val ACTION_UPDATE_SIZE = "jp.hiromu.myuchan.mascot.UPDATE_SIZE"
+        // v3.9.63 (sub 2206): 実機で調整する端操作の閾値。
+        private const val BUBBLE_PASS_THROUGH_ALPHA = 0.8f
+        private const val BUBBLE_CONTROL_DP = 24 // 仮置き(sub 2206)
+        private const val BUBBLE_STRIP_HEIGHT_DP = 20 // 仮置き(sub 2206)
+        private const val BUBBLE_TAP_MAX_MS = 400L // 仮置き(sub 2206)
+        private const val BUBBLE_FORWARD_DELAY_MS = 100L // 仮置き(sub 2206)
+        private const val BUBBLE_FORWARD_TIMEOUT_MS = 300L // 仮置き(sub 2206)
+        private const val ACTION_REFRESH_BUBBLE_TOUCH = "jp.hiromu.myuchan.mascot.REFRESH_BUBBLE_TOUCH"
+
+        private const val EDGE_PEEK_VISIBLE_RATIO = 0.28f // 仮置き(sub 2206)
+        private const val EDGE_PEEK_SPEED_DP_PER_SEC = 1200 // 仮置き(sub 2206)
+        private const val EDGE_PEEK_HIDE_AXIS_RATIO = 2f // 仮置き(sub 2206)
+        private const val EDGE_PEEK_RESTORE_DISTANCE_DP = 24 // 仮置き(sub 2206)
+        private const val EDGE_PEEK_EXCLUSION_HEIGHT_DP = 200 // Android の縦上限
+
         const val ACTION_REFRESH_TOP_FADE = "jp.hiromu.myuchan.mascot.REFRESH_TOP_FADE"
         const val ACTION_REFRESH_AVOIDANCE = "jp.hiromu.myuchan.mascot.REFRESH_AVOIDANCE"
         const val ACTION_HIDE = "jp.hiromu.myuchan.mascot.HIDE"
@@ -16425,6 +16795,18 @@ class MascotService : Service() {
             if (!isRunning) return
             val intent = Intent(context, MascotService::class.java).apply {
                 action = ACTION_UPDATE_SIZE
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        // v3.9.63 (sub 2206): 仮置きの吹き出し操作設定を常駐サービスへ通知する。
+        fun notifyBubbleTouchChanged(context: Context) {
+            if (!isRunning) return
+            val intent = Intent(context, MascotService::class.java).apply {
+                action = ACTION_REFRESH_BUBBLE_TOUCH
             }
             try {
                 context.startService(intent)

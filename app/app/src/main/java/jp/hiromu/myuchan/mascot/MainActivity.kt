@@ -363,11 +363,19 @@ class MainActivity : Activity() {
         addSwitchRow(
             featureCard,
             "操作のたびに知らせる",
-            "ピンチでのサイズ変更、ダブルタップ、長押しでメッセージを表示します",
+            "ピンチでのサイズ変更と、長押しでの最小化・復帰でメッセージを表示します",
             Prefs.isOperationToastEnabled(this)
         ) { checked ->
             Prefs.setOperationToastEnabled(this, checked)
         }
+
+        // v3.9.63 (sub 2206): 吹き出しの操作方式を実機で切り替える。 // 仮置き(sub 2206)
+        featureCard.addView(divider())
+        featureCard.addView(
+            actionRow("吹き出しのタップ", "従来／透過窓／転送", null) {
+                showBubbleTouchPicker()
+            }.root
+        )
 
         val relayCard = settingsCard("中継")
         root.addView(relayCard)
@@ -392,12 +400,13 @@ class MainActivity : Activity() {
         val helpCard = settingsCard("使い方")
         root.addView(helpCard)
         helpCard.addView(TextView(this).apply {
-            text = "本体の操作: タップ=通知元アプリを開く / ダブルタップ=サイズの最小化/元のサイズへ復帰 / ドラッグ=移動 / ピンチ=サイズ変更（指の中心を基準に拡縮） / 長押し=通知に引っ込む / 隅フリック=ドラッグ中に画面の隅へ素早くフリックすると、その隅へ移動します。ゆっくり置いただけでは発動しません。\n" +
-            "※画面の上部に置いたままにすると、本体が半透明になって下の文字が読みやすくなります（「上部の半透明化」で切替。操作中や吹き出し表示中は不透明に戻ります）。\n" +
-            "※タップでアプリが開くのは少し（約0.3秒）遅れます。ダブルタップと区別するための待ち時間です。ダブルタップすればアプリは開かず、サイズが最小と通常の間で切り替わります。\n" +
-            "サイズ変更は本体のピンチか下のスライダーでできます。\n" +
-            "吹き出しをタップすると通知元アプリを開きます。\n" +
-            "引っ込んだ後は、通知欄の「みゅーちゃんは待機中」からいつでも呼び戻せます（通知が来ても勝手には出てきません）。\n" +
+            // v3.9.63 (sub 2206): 本体・吹き出しの新しい操作を案内する。
+            text = "本体の操作：単タップは押し込み表示のみ。ダブルタップで通知元アプリを開きます。長押しして離すと最小化・復帰します。\n" +
+            "ドラッグで移動し、離すと最寄りの隅へ移ります。隅フリックでも移動できます。左上・右上の隅で外向きに素早く払うと端に隠れ、内向きに払うと戻ります。\n" +
+            "ダブルタップの2回目を押したまま上下に動かすか、ピンチするとサイズを変更できます。端に隠れている間は、内向きのスワイプとダブルタップが使えます。\n" +
+            "上部の半透明化を有効にすると画面上部で透けます。操作中・吹き出し表示中・最小化中・端に隠れている間は不透明になります。\n" +
+            "吹き出しを横にスワイプしても移動できます。透過窓では細い帯を使います。従来方式は省略文のタップ、透過窓と転送は▾ボタンで展開できます。\n" +
+            "設定で隠した後は、通知欄の「みゅーちゃんは待機中」から呼び戻せます。\n" +
             "③の使用状況アクセスを許可すると、通知元アプリを開いている間だけ自動で隠れ、閉じると戻ってきます。\n" +
             "※v3.0: 本体はアニメーション表示です（Android 9以降。古い場合は静止画＋ゆらぎ表示）。待機・作業中・通常メッセージでは複数のアニメーションがランダムに切り替わり、文頭タグ付きの通知（#乗り換え等）では吹き出しが出ている間だけ専用アニメーションになります。ブラウザ操作中は専用アニメーション＋キャラの下にアクション文が出ます。タップ等の判定はキャラの体の範囲だけに絞ってあり、周りの透明な余白部分はタップしても反応しません。"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -699,6 +708,21 @@ class MainActivity : Activity() {
             resetPosTitle.text = "⑧ 位置を${cornerLabel}に戻す"
             cornerTitle.text = "表示コーナー: ${cornerLabel}（タップで変更）"
         }
+    }
+
+    // v3.9.63 (sub 2206): 操作方式の仮選択。 // 仮置き(sub 2206)
+    private fun showBubbleTouchPicker() {
+        val modes = Prefs.BubbleTouchMode.values()
+        val labels = arrayOf("従来（C）", "下へ通す・透過窓（A）", "下へ通す・転送（B、ユーザー補助が必要）")
+        AlertDialog.Builder(this)
+            .setTitle("吹き出しのタップ")
+            .setSingleChoiceItems(labels, modes.indexOf(Prefs.bubbleTouchMode(this))) { dialog, which ->
+                Prefs.setBubbleTouchMode(this, modes[which])
+                MascotService.notifyBubbleTouchChanged(this)
+                dialog.dismiss()
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
     }
 
     /** v3.5: 表示コーナー（ホームコーナー）の選択ダイアログ。 */

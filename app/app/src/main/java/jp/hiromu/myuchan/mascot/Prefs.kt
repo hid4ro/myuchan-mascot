@@ -27,6 +27,28 @@ import android.content.Context
  * ON のときだけ、通知分類の診断ログに通知文面の冒頭を含める（仕様書 §55）。
  */
 object Prefs {
+    // v3.9.63 (sub 2206): 端に隠れた隅と吹き出しの操作方式を保存する。
+    private const val KEY_EDGE_PEEK_CORNER = "edge_peek_corner"
+    private const val KEY_BUBBLE_TOUCH_MODE = "bubble_touch_mode"
+
+    enum class BubbleTouchMode { C, A, B }
+
+    fun edgePeekCorner(context: Context): Int =
+        prefs(context).getInt(KEY_EDGE_PEEK_CORNER, -1)
+
+    fun setEdgePeekCorner(context: Context, corner: Int) {
+        prefs(context).edit().putInt(KEY_EDGE_PEEK_CORNER, corner).apply()
+    }
+
+    fun bubbleTouchMode(context: Context): BubbleTouchMode {
+        val saved = prefs(context).getString(KEY_BUBBLE_TOUCH_MODE, null)
+        return BubbleTouchMode.values().firstOrNull { it.name == saved } ?: BubbleTouchMode.C
+    }
+
+    fun setBubbleTouchMode(context: Context, mode: BubbleTouchMode) {
+        prefs(context).edit().putString(KEY_BUBBLE_TOUCH_MODE, mode.name).apply()
+    }
+
     private const val FILE = "settings"
     private const val KEY_TARGET_PACKAGE = "target_package"
     private const val KEY_TARGET_APP_LABEL = "target_app_label"

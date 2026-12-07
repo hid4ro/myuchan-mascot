@@ -1,6 +1,9 @@
 package jp.hiromu.myuchan.mascot
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
@@ -42,6 +45,8 @@ private val pendingScan = Runnable { scanActiveWindow()}
 
 override fun onServiceConnected() {
 super.onServiceConnected()
+// v3.9.63 (sub 2206): 接続中のサービスだけで吹き出しのタップを転送する。
+tapDispatcher = this
 ScreenObstacleRepository.onServiceConnected()
 Log.d(TAG, "connected")
 updateImeWindowRect()
@@ -250,6 +255,8 @@ ImeWindowRepository.clear()
 }
 
 override fun onUnbind(intent: android.content.Intent?): Boolean {
+// v3.9.63 (sub 2206): 切断時に転送先を解除する。
+if (tapDispatcher === this) tapDispatcher = null
 handler.removeCallbacks(pendingScan)
 ImeWindowRepository.clear()
 ForegroundPackageRepository.clear()
@@ -259,6 +266,8 @@ return super.onUnbind(intent)
 }
 
 override fun onDestroy() {
+// v3.9.63 (sub 2206): 破棄時にも転送先の参照を解除する。
+if (tapDispatcher === this) tapDispatcher = null
 handler.removeCallbacks(pendingScan)
 ImeWindowRepository.clear()
 ForegroundPackageRepository.clear()
@@ -376,6 +385,29 @@ ScreenObstacleRepository.clear()
 }
 
 companion object {
+// v3.9.63 (sub 2206): 吹き出しから指定された画面座標へ1回だけタップする。
+private var tapDispatcher: ScreenAvoidanceService? = null
+val canForwardTap: Boolean
+    get() {
+        val capabilities = tapDispatcher?.serviceInfo?.capabilities ?: return false
+        return capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES != 0
+    }
+
+fun forwardTap(x: Float, y: Float, completed: () -> Unit): Boolean {
+    val service = tapDispatcher ?: return false
+    if (!canForwardTap) return false
+    val path = Path().apply { moveTo(x, y) }
+    val gesture = GestureDescription.Builder()
+        .addStroke(GestureDescription.StrokeDescription(path, 0L, FORWARDED_TAP_MS))
+        .build()
+    return service.dispatchGesture(gesture, object : GestureResultCallback() {
+        override fun onCompleted(gestureDescription: GestureDescription) = completed()
+        override fun onCancelled(gestureDescription: GestureDescription) = completed()
+    }, null)
+}
+
+private const val FORWARDED_TAP_MS = 40L // 仮置き(sub 2206)
+
 private const val TAG = "ScreenAvoidance"
 
 /** デバウンス間隔ms（先生の処方の 200〜500ms の中央値）。 */
