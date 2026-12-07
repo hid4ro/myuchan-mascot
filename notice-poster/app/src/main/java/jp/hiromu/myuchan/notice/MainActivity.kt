@@ -29,7 +29,7 @@ class MainActivity : Activity() {
         private const val CHANNEL_ID = "notice_test"
         private const val NOTIFICATION_ID = 1001
         private const val REQ_POST_NOTIFICATIONS = 1
-        private const val DEFAULT_TEXT = "レッスン終わったら出発だよ。千葉のホテル、待ってるからね"
+        private const val DEFAULT_TEXT = "レッスン終わったら出発だよ。気をつけてね"
     }
 
     private val handler = Handler(Looper.getMainLooper())
