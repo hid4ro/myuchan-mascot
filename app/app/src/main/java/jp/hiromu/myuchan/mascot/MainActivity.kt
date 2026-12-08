@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.AppOpsManager
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -57,6 +58,13 @@ class MainActivity : Activity() {
     private val motionDownloader by lazy { MotionPackDownloader.get(this) }
     private lateinit var motionStatus: TextView
     private lateinit var motionDownloadButton: Button
+    private lateinit var cornerReleaseDiagnostic: TextView
+    private lateinit var peekLayoutDiagnostic: TextView
+    private val diagnosticListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == Prefs.KEY_CORNER_RELEASE_DIAGNOSTIC || key == Prefs.KEY_PEEK_LAYOUT_DIAGNOSTIC) {
+            refreshEdgePeekDiagnostics()
+        }
+    }
 
     private val updateStatus = object : Runnable {
         override fun run() {
@@ -77,6 +85,7 @@ class MainActivity : Activity() {
         root.addView(notificationCard())
         root.addView(advancedCard())
         root.addView(gestureCard())
+        root.addView(edgePeekDiagnosticsCard())
         settingsScroll = ScrollView(this).apply {
             setBackgroundColor(PAGE)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) isForceDarkAllowed = false
@@ -374,6 +383,20 @@ class MainActivity : Activity() {
         ).forEach { content.addView(label(it, 13f, MUTED), fullWidth(8)) }
     }
 
+    private fun edgePeekDiagnosticsCard() = settingsCard("端に隠す：診断").apply {
+        cornerReleaseDiagnostic = label("", 12f, MUTED)
+        peekLayoutDiagnostic = label("", 12f, MUTED)
+        addView(cornerReleaseDiagnostic, fullWidth(8))
+        addView(peekLayoutDiagnostic, fullWidth(4))
+    }
+
+    private fun refreshEdgePeekDiagnostics() {
+        cornerReleaseDiagnostic.text = Prefs.edgePeekDiagnostic(this, Prefs.KEY_CORNER_RELEASE_DIAGNOSTIC)
+            ?: "指を離したときの記録：まだありません"
+        peekLayoutDiagnostic.text = Prefs.edgePeekDiagnostic(this, Prefs.KEY_PEEK_LAYOUT_DIAGNOSTIC)
+            ?: "ひょっこり：まだ記録がありません"
+    }
+
     private fun gestureTile(gesture: Gesture) = column().apply {
         setPadding(dp(10), dp(10), dp(10), dp(10))
         background = rounded(SOFT, 16)
@@ -387,6 +410,8 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         intercomSettings.start()
+        Prefs.registerDiagnosticListener(this, diagnosticListener)
+        refreshEdgePeekDiagnostics()
     }
 
     override fun onResume() {
@@ -411,6 +436,7 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
+        Prefs.unregisterDiagnosticListener(this, diagnosticListener)
         intercomSettings.stop()
         super.onStop()
     }

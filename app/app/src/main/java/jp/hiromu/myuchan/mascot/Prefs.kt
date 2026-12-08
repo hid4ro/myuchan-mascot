@@ -1,6 +1,7 @@
 package jp.hiromu.myuchan.mascot
 
 import android.content.Context
+import android.content.SharedPreferences
 
 /**
  * 設定の永続化（SharedPreferences）。
@@ -30,6 +31,24 @@ object Prefs {
     // v3.9.63 (sub 2206): 端に隠れた隅と吹き出しの操作方式を保存する。
     private const val KEY_EDGE_PEEK_CORNER = "edge_peek_corner"
     private const val KEY_BUBBLE_TOUCH_MODE = "bubble_touch_mode"
+
+    internal const val KEY_CORNER_RELEASE_DIAGNOSTIC = "corner_release_diagnostic"
+    internal const val KEY_PEEK_LAYOUT_DIAGNOSTIC = "peek_layout_diagnostic"
+
+    internal fun edgePeekDiagnostic(context: Context, key: String): String? =
+        prefs(context).getString(key, null)
+
+    internal fun setEdgePeekDiagnostic(context: Context, key: String, value: String) {
+        prefs(context).edit().putString(key, value).apply()
+    }
+
+    internal fun registerDiagnosticListener(
+        context: Context, listener: SharedPreferences.OnSharedPreferenceChangeListener
+    ) = prefs(context).registerOnSharedPreferenceChangeListener(listener)
+
+    internal fun unregisterDiagnosticListener(
+        context: Context, listener: SharedPreferences.OnSharedPreferenceChangeListener
+    ) = prefs(context).unregisterOnSharedPreferenceChangeListener(listener)
 
     enum class BubbleTouchMode { C, A, B }
 

@@ -1,6 +1,6 @@
 package jp.hiromu.myuchan.mascot
 
-import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -31,16 +31,42 @@ class MascotArtworkGeometryTest {
         }
     }
 
-    @Test fun shortPeekFlickRequiresFastOutwardMotionEndingAtTheEdge() {
-        assertTrue(isShortOutwardPeekFlick(8f, 2f, 1f, 17))
-        assertFalse(isShortOutwardPeekFlick(8f, 2f, 1f, 40))
-        assertTrue(isShortOutwardPeekFlick(30f, 4f, 2f, 90))
-        assertFalse(isShortOutwardPeekFlick(30f, 4f, 2f, 200))
-        assertFalse(isShortOutwardPeekFlick(8f, 5f, 1f, 17))
-        assertFalse(isShortOutwardPeekFlick(-8f, 2f, 1f, 17))
-        assertFalse(isShortOutwardPeekFlick(8f, 2f, 9f, 17))
-        assertFalse(isShortOutwardPeekFlick(3f, 0f, 1f, 5))
-        assertFalse(isShortOutwardPeekFlick(60f, 0f, 1f, 40))
+    @Test fun fastFlickCanEndThirtyDpFromTheEdge() {
+        val downDistanceDp = 37f
+        val upDistanceDp = 30f
+        assertNull(shortOutwardPeekFlickFailure(
+            true, true, downDistanceDp - upDistanceDp, 1f, 520f, 30f, 220L
+        ))
+    }
+
+    @Test fun shortPeekRejectsTapSlowDragDiagonalAndInwardMotion() {
+        assertEquals(EdgePeekFlickFailure.OUTWARD_DISTANCE,
+            shortOutwardPeekFlickFailure(true, true, 0f, 0f, 0f, 0f, 40L))
+        assertEquals(EdgePeekFlickFailure.OUTWARD_SPEED,
+            shortOutwardPeekFlickFailure(true, true, 23f, 3f, 410f, 0f, 140L))
+        assertEquals(EdgePeekFlickFailure.DISPLACEMENT_AXIS,
+            shortOutwardPeekFlickFailure(true, true, 8f, 5f, 600f, 50f, 40L))
+        assertEquals(EdgePeekFlickFailure.OUTWARD_DISTANCE,
+            shortOutwardPeekFlickFailure(true, true, -8f, 1f, -600f, 0f, 40L))
+        assertEquals(EdgePeekFlickFailure.OUTWARD_SPEED,
+            shortOutwardPeekFlickFailure(true, true, 8f, 1f, -600f, 0f, 40L))
+        assertEquals(EdgePeekFlickFailure.VELOCITY_AXIS,
+            shortOutwardPeekFlickFailure(true, true, 8f, 1f, 600f, -310f, 40L))
+    }
+
+    @Test fun longSlowDragToEdgeDoesNotHide() {
+        assertEquals(EdgePeekFlickFailure.OUTWARD_SPEED,
+            shortOutwardPeekFlickFailure(true, true, 70f, 0f, 110f, 0f, 650L))
+        assertEquals(EdgePeekFlickFailure.TOUCH_DURATION,
+            shortOutwardPeekFlickFailure(true, true, 70f, 0f, 500f, 0f, 401L))
+    }
+
+    @Test fun shortPeekRequiresASettledStartAndTheSameNearestCorner() {
+        assertEquals(EdgePeekFlickFailure.START_NOT_SETTLED,
+            shortOutwardPeekFlickFailure(false, false, 0f, 0f, 0f, 0f, 0L))
+        assertEquals(EdgePeekFlickFailure.CORNER_CHANGED,
+            shortOutwardPeekFlickFailure(true, false, 8f, 0f, 500f, 0f, 50L))
+        assertNull(shortOutwardPeekFlickFailure(true, true, 4f, -2f, 450f, -225f, 400L))
     }
 
     @Test fun expandedCanvasKeepsNormalArtworkAtBothBottomCorners() {

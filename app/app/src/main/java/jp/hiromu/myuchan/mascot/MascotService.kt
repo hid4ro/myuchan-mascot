@@ -737,6 +737,9 @@ class MascotService : Service() {
     private var edgePeekCorner = -1
     private var dragStartedAtPeekCorner = -1
     private val isEdgePeeking: Boolean get() = edgePeekCorner >= 0
+    private var lastCornerReleaseDiagnostic: String? = null
+    private var lastPeekLayoutDiagnostic: String? = null
+    private val appliedPeekWindow = Rect()
 
     private var logicalX = -1
     private var logicalY = -1
@@ -4464,6 +4467,7 @@ class MascotService : Service() {
         layerViews = arrayOf(null, null)
         currentAssetRes = 0
         overlayParams = null
+        appliedPeekWindow.setEmpty()
         touchView = null
     }
 
@@ -6558,13 +6562,19 @@ class MascotService : Service() {
         // v3.6.6: 先に本体窓を確定させる（§50。順序の意図は冒頭の
         // コメント参照）。失敗したら小窓側は触らずに打ち切る
         val view = rootView ?: return
+        val wm = windowManager ?: return
         try {
-            windowManager?.updateViewLayout(view, params)
+            wm.updateViewLayout(view, params)
         } catch (e: Exception) {
             // v3.5.5: 例外を握りつぶすと「動かない」不具合の切り分けができない
             // ため、少なくともログへ残す（サービス継続のため throw はしない）
             Log.w("MascotService", "updateViewLayout failed in applyWindowGeometry", e)
             return
+        }
+        if (isEdgePeeking) {
+            appliedPeekWindow.set(params.x, params.y, params.x + params.width, params.y + params.height)
+        } else {
+            appliedPeekWindow.setEmpty()
         }
         layoutGestureView()
         // subtask 1458: 窓の移動・リサイズに除外範囲を追従させる。
@@ -9974,6 +9984,7 @@ class MascotService : Service() {
             val clipRight = if (peekLeft) w else peekVisibleWidth
             val clip = Rect(clipLeft, top, clipRight, top + newHeight)
             animWrap?.let { if (it.clipBounds != clip) it.clipBounds = clip }
+            recordPeekLayout(clip)
             left to (extraTopPx() + top)
         } else if (releaseExpandedActive) {
             val frameW = releaseExpandedFrameW
@@ -10581,19 +10592,62 @@ class MascotService : Service() {
     }
 
     private fun tryShortEdgePeek(
-        downX: Float, upX: Float, dy: Float, elapsedMs: Long, wasDragging: Boolean
+        corner: Int,
+        dx: Float,
+        dy: Float,
+        elapsedMs: Long,
+        flickVelocity: Pair<Float, Float>,
+        longDragVelocity: Pair<Float, Float>?
     ): Boolean {
-        val corner = if (wasDragging) dragStartedAtPeekCorner else settledPeekCorner(downX)
-        if (!isPeekCorner(corner) || nearestTravelCorner() != corner) return false
-        val left = cornerIsLeft(corner)
-        val outward = if (left) downX - upX else upX - downX
-        val edgeDistance = if (left) upX else screenWidthPx() - upX
+        val nearest = nearestTravelCorner()
+        val startedSettled = isPeekCorner(corner)
+        val outwardSign = if (cornerIsLeft(if (startedSettled) corner else nearest)) -1 else 1
         val density = resources.displayMetrics.density
-        if (!isShortOutwardPeekFlick(outward / density, dy / density, edgeDistance / density, elapsedMs)) {
-            return false
+        val outward = dx * outwardSign / density
+        val vertical = kotlin.math.abs(dy) / density
+        val speed = flickVelocity.first * outwardSign / density
+        val failure = shortOutwardPeekFlickFailure(
+            startedSettled, nearest == corner, outward, vertical,
+            speed, flickVelocity.second / density, elapsedMs
+        )
+        val hidden = failure == null || shouldHideAfterLongDrag(dragStartedAtPeekCorner, longDragVelocity)
+        val result = if (hidden) "隠れた" else "不発（${checkNotNull(failure).label}）"
+        val settled = if (startedSettled) "はい" else "いいえ"
+        val diagnostic = "外向き ${outward.roundToInt()}dp・${elapsedMs}ms・速さ ${speed.roundToInt()}dp/s・" +
+            "縦 ${vertical.roundToInt()}dp・開始 隅に静止=$settled → $result"
+        if (diagnostic != lastCornerReleaseDiagnostic) {
+            lastCornerReleaseDiagnostic = diagnostic
+            Prefs.setEdgePeekDiagnostic(this, Prefs.KEY_CORNER_RELEASE_DIAGNOSTIC, diagnostic)
         }
+        if (failure != null) return false
         enterEdgePeek(corner)
         return true
+    }
+
+    private fun shouldHideAfterLongDrag(corner: Int, velocity: Pair<Float, Float>?): Boolean {
+        if (!isPeekCorner(corner) || velocity == null || nearestTravelCorner() != corner) return false
+        val (vx, vy) = velocity
+        val outward = if (cornerIsLeft(corner)) -vx else vx
+        return outward >= dp(EDGE_PEEK_SPEED_DP_PER_SEC) &&
+            outward >= kotlin.math.abs(vy) * EDGE_PEEK_HIDE_AXIS_RATIO
+    }
+
+    private fun recordPeekLayout(clip: Rect) {
+        if (appliedPeekWindow.isEmpty) return
+        val screenWidth = screenWidthPx()
+        val sizeDp = touchView?.currentSizeDp ?: Prefs.effectiveSizeDp(this)
+        val mirrored = if (artworkMirrored) "はい" else "いいえ"
+        val clipOriginX = appliedPeekWindow.left + extraLeftPx()
+        val visibleWidth = (minOf(appliedPeekWindow.right, screenWidth, clipOriginX + clip.right) -
+            maxOf(appliedPeekWindow.left, 0, clipOriginX + clip.left)).coerceAtLeast(0)
+        val diagnostic = "ひょっこり：窓 x=${appliedPeekWindow.left}〜${appliedPeekWindow.right}px／画面幅 ${screenWidth}px、" +
+            "見える幅 ${visibleWidth}px、窓の高さ ${appliedPeekWindow.height()}px、" +
+            "切り取り [${clip.left},${clip.top},${clip.right},${clip.bottom}]、" +
+            "表示サイズ ${sizeDp}dp、反転 $mirrored"
+        if (diagnostic != lastPeekLayoutDiagnostic) {
+            lastPeekLayoutDiagnostic = diagnostic
+            Prefs.setEdgePeekDiagnostic(this, Prefs.KEY_PEEK_LAYOUT_DIAGNOSTIC, diagnostic)
+        }
     }
 
     private fun edgePeekBodyX(): Int {
@@ -10672,16 +10726,9 @@ class MascotService : Service() {
         // v3.9.63 (sub 2206): 外向きフリックを既存の隅フリックより先に判定する。
         val peekCandidate = dragStartedAtPeekCorner
         dragStartedAtPeekCorner = -1
-        if (wasDragging && isPeekCorner(peekCandidate) && releaseVelocity != null) {
-            val (vx, vy) = releaseVelocity
-            val outward = if (cornerIsLeft(peekCandidate)) -vx else vx
-            if (nearestTravelCorner() == peekCandidate &&
-                outward >= dp(EDGE_PEEK_SPEED_DP_PER_SEC) &&
-                outward >= kotlin.math.abs(vy) * EDGE_PEEK_HIDE_AXIS_RATIO
-            ) {
-                enterEdgePeek(peekCandidate)
-                return
-            }
+        if (wasDragging && shouldHideAfterLongDrag(peekCandidate, releaseVelocity)) {
+            enterEdgePeek(peekCandidate)
+            return
         }
         pendingPoolKey = null
         pendingPool = emptyList()
@@ -14032,6 +14079,18 @@ class MascotService : Service() {
         /** 現在の表示サイズdp。ピンチの拡縮基準としてサービスが保持する。 */
         var currentSizeDp: Int = Prefs.DEFAULT_SIZE_DP
 
+        private var flickTracker: VelocityTracker? = null
+        private var downPeekCorner = -1
+
+        private fun trackFlickMovement(event: MotionEvent) {
+            val tracker = flickTracker ?: return
+            // The view moves during a drag, so track positions in screen coordinates.
+            val sample = MotionEvent.obtain(event)
+            sample.offsetLocation(event.rawX - event.x, event.rawY - event.y)
+            tracker.addMovement(sample)
+            sample.recycle()
+        }
+
         private var downRawX = 0f
         private var downRawY = 0f
         private var lastRawX = 0f
@@ -14207,6 +14266,9 @@ class MascotService : Service() {
             dragRemX = 0f
             dragRemY = 0f
             clearVelocitySamples()
+            flickTracker?.recycle()
+            flickTracker = null
+            downPeekCorner = -1
         }
 
         /**
@@ -14270,6 +14332,11 @@ class MascotService : Service() {
                         else -> Unit
                     }
                     resetGesture()
+                    if (!isEdgePeeking) {
+                        downPeekCorner = settledPeekCorner(event.rawX)
+                        flickTracker = VelocityTracker.obtain()
+                        trackFlickMovement(event)
+                    }
                     downRawX = event.rawX
                     downRawY = event.rawY
                     lastRawX = event.rawX
@@ -14291,11 +14358,16 @@ class MascotService : Service() {
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     // 2本目が触れたら長押し判定は取り消す（ピンチへ移行するため）
                     singlePointer = false
+                    flickTracker?.recycle()
+                    flickTracker = null
                     // ピンチ開始ゲートの基準スパン（転送済みのため現在値が取れる）
                     spanAtSecondDown = scaleDetector.currentSpan
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (state == GestureState.TOUCHING || state == GestureState.DRAGGING) {
+                        trackFlickMovement(event)
+                    }
                     // v3.5.9: リリース速度の算出用サンプル（ドラッグ確定前後で記録）
                     if (state == GestureState.TOUCHING || state == GestureState.RESIZE_ARMED ||
                         state == GestureState.DRAGGING
@@ -14411,16 +14483,20 @@ class MascotService : Service() {
                     } else {
                         null
                     }
-                    val startX = downRawX
+                    val checkPeek = !isEdgePeeking && singlePointerBeforeUp &&
+                        (finishedState == GestureState.TOUCHING || finishedState == GestureState.DRAGGING)
+                    val flickVelocity = if (checkPeek) flickTracker?.let { tracker ->
+                        trackFlickMovement(event)
+                        tracker.computeCurrentVelocity(1000)
+                        tracker.xVelocity to tracker.yVelocity
+                    } else null
+                    val peekCorner = downPeekCorner
                     resetGesture()
                     if (finishedState == GestureState.IDLE) return false
                     onPressUp?.invoke()
-                    // A short outward stroke may reach the edge before MOVE starts a drag.
-                    if (!isEdgePeeking && singlePointerBeforeUp &&
-                        (finishedState == GestureState.TOUCHING || finishedState == GestureState.DRAGGING) &&
-                        tryShortEdgePeek(
-                            startX, event.rawX, dy, event.eventTime - event.downTime,
-                            wasDragging = finishedState == GestureState.DRAGGING
+                    if (checkPeek && tryShortEdgePeek(
+                            peekCorner, dx, dy, event.eventTime - event.downTime,
+                            flickVelocity ?: (0f to 0f), releaseVelocity
                         )
                     ) return true
                     when (finishedState) {

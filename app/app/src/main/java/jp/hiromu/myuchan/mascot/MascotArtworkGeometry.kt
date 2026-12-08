@@ -29,14 +29,36 @@ internal fun edgePeekGeometry(bodyWidth: Int, bodyHeight: Int, leftEdge: Boolean
     return EdgePeekGeometry(visibleWidth, stripCenter - drawnCenter)
 }
 
-internal fun isShortOutwardPeekFlick(
-    outwardDp: Float, verticalDp: Float, releaseEdgeDistanceDp: Float, elapsedMs: Long
-): Boolean =
-    outwardDp in 6f..48f &&
-        outwardDp >= 2f * kotlin.math.abs(verticalDp) &&
-        releaseEdgeDistanceDp in 0f..8f &&
-        elapsedMs in 1L..180L &&
-        outwardDp * 1000f >= 300f * elapsedMs
+internal const val EDGE_PEEK_FLICK_MIN_DP_PER_SEC = 450f
+
+internal enum class EdgePeekFlickFailure(val label: String) {
+    START_NOT_SETTLED("開始時に隅に静止していない"),
+    CORNER_CHANGED("開始した隅から離れた"),
+    OUTWARD_DISTANCE("外向きの移動が4dp未満"),
+    DISPLACEMENT_AXIS("縦に動きすぎた"),
+    OUTWARD_SPEED("外向きの速さが450dp/s未満"),
+    VELOCITY_AXIS("離すときの縦方向の速さが大きい"),
+    TOUCH_DURATION("指を置いた時間が400msを超えた")
+}
+
+internal fun shortOutwardPeekFlickFailure(
+    startedAtSettledCorner: Boolean,
+    nearestCornerUnchanged: Boolean,
+    outwardDp: Float,
+    verticalDp: Float,
+    outwardDpPerSec: Float,
+    verticalDpPerSec: Float,
+    elapsedMs: Long
+): EdgePeekFlickFailure? = when {
+    !startedAtSettledCorner -> EdgePeekFlickFailure.START_NOT_SETTLED
+    !nearestCornerUnchanged -> EdgePeekFlickFailure.CORNER_CHANGED
+    outwardDp < 4f -> EdgePeekFlickFailure.OUTWARD_DISTANCE
+    outwardDp < 2f * kotlin.math.abs(verticalDp) -> EdgePeekFlickFailure.DISPLACEMENT_AXIS
+    outwardDpPerSec < EDGE_PEEK_FLICK_MIN_DP_PER_SEC -> EdgePeekFlickFailure.OUTWARD_SPEED
+    outwardDpPerSec < 2f * kotlin.math.abs(verticalDpPerSec) -> EdgePeekFlickFailure.VELOCITY_AXIS
+    elapsedMs > 400L -> EdgePeekFlickFailure.TOUCH_DURATION
+    else -> null
+}
 
 internal data class ReleaseAxis(val origin: Int, val size: Int, val canvas: Float)
 
