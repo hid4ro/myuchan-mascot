@@ -54,9 +54,14 @@ class MainActivity : Activity() {
     private var syncingSwitches = false
     private var resumed = false
     private var gesturesOpen = true
+    private val motionDownloader by lazy { MotionPackDownloader.get(this) }
+    private lateinit var motionStatus: TextView
+    private lateinit var motionDownloadButton: Button
+
     private val updateStatus = object : Runnable {
         override fun run() {
             refreshMascotStatus()
+            refreshMotionStatus()
             settingsScroll.postDelayed(this, 500)
         }
     }
@@ -68,6 +73,7 @@ class MainActivity : Activity() {
         root.addView(statusCard())
         root.addView(permissionCard())
         root.addView(appearanceCard())
+        if (motionDownloader.pack.downloadManifest() != null) root.addView(motionPackCard())
         root.addView(notificationCard())
         root.addView(advancedCard())
         root.addView(gestureCard())
@@ -77,9 +83,36 @@ class MainActivity : Activity() {
             addView(root)
         }
         setContentView(settingsScroll)
+        motionDownloader.start()
+        refreshMotionStatus()
         openIntercomIfRequested(intent)
         requestNotificationPermissionIfNeeded()
         refreshStatus()
+    }
+
+    private fun motionPackCard() = settingsCard().apply {
+        motionStatus = label("", 13f, MUTED)
+        addView(motionStatus)
+        motionDownloadButton = actionButton("今すぐ取得（モバイル通信でも）") {
+            val progress = motionDownloader.pack.progress()
+            if (progress.available < progress.total) {
+                val remainingMb = "%.1f".format(progress.remainingBytes / 1_000_000.0)
+                AlertDialog.Builder(this@MainActivity)
+                    .setMessage("残り約 ${remainingMb} MB を取得します。モバイル通信を使用する場合があります。")
+                    .setNegativeButton("キャンセル", null)
+                    .setPositiveButton("取得する") { _, _ -> motionDownloader.start(ignoreMetered = true) }
+                    .show()
+            }
+        }
+        addView(motionDownloadButton, fullWidth(8))
+    }
+
+    private fun refreshMotionStatus() {
+        if (!::motionStatus.isInitialized) return
+        val progress = motionDownloader.pack.progress()
+        motionStatus.text =
+            "追加モーション: ${progress.total}件中 ${progress.available}件 取得済み（Wi-Fi接続時に自動で取得）"
+        motionDownloadButton.isEnabled = progress.available < progress.total
     }
 
     private fun header() = row().apply {
@@ -359,6 +392,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshStatus()
+        refreshMotionStatus()
         intercomSettings.resume()
         resumed = true
         updateGesturePlayback()

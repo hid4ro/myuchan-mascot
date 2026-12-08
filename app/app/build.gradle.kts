@@ -52,4 +52,6 @@ android {
 dependencies {
     // 実行時はフレームワークAPIのみ。
     testImplementation("junit:junit:4.13.2")
+    // Android provides org.json at runtime. Local JVM tests need an implementation.
+    testImplementation("org.json:json:20240303")
 }

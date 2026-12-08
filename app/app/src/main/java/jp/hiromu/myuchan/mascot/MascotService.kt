@@ -533,6 +533,24 @@ class MascotService : Service() {
     private var artworkOffsetY = 0f
     /** 現在の表示レイヤーのインデックス（0/1）。切替のコミット時点で反転する。 */
     private var currentLayerIdx: Int = 0
+    private val motionPack by lazy { MotionPackDownloader.get(this).pack }
+    private val motionNames = java.util.concurrent.ConcurrentHashMap<Int, String>()
+
+    private fun motionName(resId: Int): String =
+        motionNames.computeIfAbsent(resId) { resources.getResourceEntryName(it) }
+
+    private fun motionAvailable(resId: Int): Boolean {
+        val name = motionName(resId)
+        return !motionPack.isPackName(name) || motionPack.isAvailable(name)
+    }
+
+    private fun playableMotions(pool: List<Int>): List<Int> =
+        availableMotions(pool, R.drawable.anim_idle_main, ::motionAvailable)
+
+    // Keep an already selected idle fallback valid if a download finishes during decode.
+    private fun matchesMotionPool(resId: Int, key: String, pool: List<Int>): Boolean =
+        resId in pool || (resId == R.drawable.anim_idle_main && key == animPoolKey)
+
     /** 現在表示中の素材（drawable リソースID。0=未表示）。 */
     private var currentAssetRes: Int = 0
     /** v3.5.7: 重ねクロスフェードの最中に下へ敷かれている旧素材
@@ -2442,6 +2460,7 @@ class MascotService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        MotionPackDownloader.get(this).start()
         isRunning = true
         try {
             val filter = IntentFilter(Intent.ACTION_SCREEN_ON).apply {
@@ -5543,8 +5562,12 @@ class MascotService : Service() {
         dragAxis = null
         pinchOrResizeActive = false
         animGen++
-        val firstRes = initPool.random()
-        val firstDrawable = decodeAnimatedDrawable(firstRes) ?: decodeStaticDrawable(firstRes)
+        var firstRes = playableMotions(initPool).random()
+        var firstDrawable = decodeAnimatedDrawable(firstRes) ?: decodeStaticDrawable(firstRes)
+        if (firstDrawable == null && firstRes != R.drawable.anim_idle_main) {
+            firstRes = R.drawable.anim_idle_main
+            firstDrawable = decodeAnimatedDrawable(firstRes) ?: decodeStaticDrawable(firstRes)
+        }
         if (firstDrawable != null) {
             // v3.1: 初回経路もメインスレッド上で同じ初期設定（repeatCount=0＋
             // 終了コールバック登録）を通す。表示は crossfadeToDrawable の
@@ -7049,14 +7072,15 @@ class MascotService : Service() {
      * リリース素材が通常枠から張り出す場合は小窓の定位置を優先する。
      */
     private inline fun forEachAuxVisualAsset(include: (Int) -> Unit) {
-        for (resId in auxAnimPool) include(resId)
+        val playable = playableMotions(auxAnimPool)
+        for (resId in playable) include(resId)
         if (currentAssetRes != 0 && currentAssetRes !in DRAG_RELEASE_POOL &&
-            currentAssetRes !in auxAnimPool
+            currentAssetRes !in playable
         ) {
             include(currentAssetRes)
         }
         if (stateFadeInProgress && fadingOutAssetRes != 0 &&
-            fadingOutAssetRes !in DRAG_RELEASE_POOL && fadingOutAssetRes !in auxAnimPool
+            fadingOutAssetRes !in DRAG_RELEASE_POOL && fadingOutAssetRes !in playable
         ) {
             include(fadingOutAssetRes)
         }
@@ -8419,7 +8443,7 @@ class MascotService : Service() {
         layoutGestureView()
         if (animWrap != null) startBreathing()
         if (rootView == null) return
-        showAsset(pool.random(), animate = true, fadeMs = fadeMs)
+        showAsset(playableMotions(pool).random(), animate = true, fadeMs = fadeMs)
     }
 
     /**
@@ -8484,7 +8508,7 @@ class MascotService : Service() {
             // 素材を再生し直して終了処理を再び回すことで、その時点の
             // 保留（最新の行き先）を onAnimFinished に消費させる。
             val (latestKey, latestPool) = resolveAnimPool()
-            if (resId !in latestPool) {
+            if (!matchesMotionPool(resId, latestKey, latestPool)) {
                 (drawable as? AnimatedImageDrawable)?.stop()
                 Log.d(
                     "AnimState",
@@ -8520,6 +8544,10 @@ class MascotService : Service() {
                 return@requestDecode
             }
             crossfadeToDrawable(drawable, resId, animate, fadeMs)
+        }, onFailure = {
+            if (gen == animGen && resId != R.drawable.anim_idle_main) {
+                showAsset(R.drawable.anim_idle_main, animate, fadeMs)
+            }
         })
     }
 
@@ -8544,8 +8572,8 @@ class MascotService : Service() {
         // dragPhase によらず抑止する。復帰時は completeReleaseToStatePool
         // がプールを切り替えてから表示するため、その先読みは従来どおり。
         if (animPoolKey == POOL_KEY_DRAG_RELEASE) return
-        val pool = animPool
-        if (pool.size <= 1 || pendingDrawable != null) return
+        val pool = playableMotions(animPool)
+        if (pendingDrawable != null) return
         val candidates = pool.filter { it != currentAssetRes }
         if (candidates.isEmpty()) return
         val next = candidates.random()
@@ -8669,7 +8697,13 @@ class MascotService : Service() {
     private fun decodeAnimatedDrawable(resId: Int): android.graphics.drawable.Drawable? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         return try {
-            val source = android.graphics.ImageDecoder.createSource(resources, resId)
+            val name = motionName(resId)
+            val source = if (motionPack.isPackName(name)) {
+                if (!motionPack.isAvailable(name)) return null
+                android.graphics.ImageDecoder.createSource(checkNotNull(motionPack.fileFor(name)))
+            } else {
+                android.graphics.ImageDecoder.createSource(resources, resId)
+            }
             android.graphics.ImageDecoder.decodeDrawable(source)
         } catch (_: Exception) {
             null
@@ -8683,7 +8717,13 @@ class MascotService : Service() {
      */
     private fun decodeStaticDrawable(resId: Int): android.graphics.drawable.Drawable? {
         return try {
-            val bitmap = BitmapFactory.decodeResource(resources, resId) ?: return null
+            val name = motionName(resId)
+            val bitmap = if (motionPack.isPackName(name)) {
+                if (!motionPack.isAvailable(name)) return null
+                BitmapFactory.decodeFile(checkNotNull(motionPack.fileFor(name)).path)
+            } else {
+                BitmapFactory.decodeResource(resources, resId)
+            } ?: return null
             BitmapDrawable(resources, bitmap)
         } catch (_: Exception) {
             null
@@ -9044,8 +9084,8 @@ class MascotService : Service() {
         ) {
             return false
         }
-        val pool = animPool
-        if (pool.isEmpty()) return false
+        if (animPool.isEmpty()) return false
+        val pool = playableMotions(animPool)
         // 先読み済みの候補があればそれを使う（ランダム性は先読み時点で
         // 確保済み。即時に切り替えられ、デコード待ちで最終フレームに
         // 止まる時間を作らない）
@@ -9055,7 +9095,7 @@ class MascotService : Service() {
             return false
         }
         val next = pool.random()
-        if (pool.size <= 1 || next == currentAssetRes) {
+        if (next == currentAssetRes) {
             (drawable as? AnimatedImageDrawable)?.start()
             // v3.5.1: 明示的な再生し直しなので最終フレーム保持の対象から外す
             finishedDrawable = null
@@ -11103,7 +11143,7 @@ class MascotService : Service() {
                 // どおり世代判定のみで上の分岐へ回す（この else if には
                 // 入らない）。
                 val (latestKey, latestPool) = resolveAnimPool()
-                if (dc.resId !in latestPool) {
+                if (!matchesMotionPool(dc.resId, latestKey, latestPool)) {
                     (dc.drawable as? AnimatedImageDrawable)?.stop()
                     Log.d(
                         "ArrivalRelease",

@@ -65,6 +65,51 @@ jobs:
           echo "files in drawable-nodpi: $count"
           test "$count" -eq 72
 
+      - name: Keep core drawables and replace motion pack resources
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import base64
+          import json
+          from pathlib import Path
+
+          src = Path("app/app/src/main")
+          directory = src / "res/drawable-nodpi"
+          manifest = json.loads((src / "assets/motion_pack.json").read_text())
+          dummy = base64.b64decode(
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+          )
+          core = {
+              "mascot_still.png", "anim_idle_main.webp", "anim_drag_grab.webp",
+              "anim_drag_move.webp", "anim_drag_release.webp",
+              "anim_drag_release_tuck2_pre.webp", "anim_drag_release_tail7_pre.webp",
+              "anim_drag_release_tuck2.webp", "anim_drag_release_tail7.webp",
+              "anim_drag_release_flail6.webp", "anim_drag_release_take5_pre.webp",
+              "anim_drag_release_jump4_pre.webp",
+          }
+          pack = {entry["file"] for entry in manifest["files"]}
+          assert len(pack) == len(manifest["files"]) == 60 and not core & pack
+          assert {file.name for file in directory.iterdir()} == core | pack
+          for name in core:
+              with (directory / name).open("rb") as source:
+                  header = source.read(24)
+              if name.endswith(".webp"):
+                  assert header[:4] == b"RIFF" and header[8:12] == b"WEBP", name
+              else:
+                  assert header[:8] == b"\x89PNG\r\n\x1a\n", name
+                  assert all(int.from_bytes(header[i:i+4], "big") > 1 for i in (16, 20)), name
+          for entry in manifest["files"]:
+              name = entry["name"]
+              assert entry["file"] == name + ".webp"
+              original = directory / entry["file"]
+              assert original.stat().st_size == entry["size"], name
+              original.unlink()
+              (directory / (name + ".png")).write_bytes(dummy)
+          assert len(list(directory.iterdir())) == 72
+          print(f"Pack placeholders: {len(pack)}, bundled core bytes: "
+                f"{sum((directory / name).stat().st_size for name in core):,}")
+          PYTHON
+
       - name: Restore permanent debug keystore
         shell: bash
         env:
@@ -158,7 +203,7 @@ jobs:
         run: |
           set -euo pipefail
           APK="$(ls app/app/build/outputs/apk/debug/*.apk | head -n 1)"
-          echo "APK: $APK ($(stat -c '%s bytes' "$APK"))"
+          echo "Final APK: $APK ($(stat -c '%s bytes' "$APK"))"
           APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)"
           "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/certs.txt
           EXPECTED_SHA256="152ff838d5f3548f74e6ce42e793a012bee715db9fc3a20af198b0547c5eaffc"

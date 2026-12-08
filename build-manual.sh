@@ -794,6 +794,7 @@ echo "素材ファイル一覧照合 OK（マニフェストと完全一致）"
 rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/rclasses"
 
+# v3.9.68: 手動ビルドは全素材を同梱するフルサイズ版。motion_pack.json は同梱しない。
 # 1. リソース compile + link（R.java生成、未署名APK）
 # v2.4: res.zip を -R（オーバーレイ）ではなく通常入力として渡す。
 # オーバーレイ扱いだと values の文字列リソースが「既存リソースの上書きでない」と
