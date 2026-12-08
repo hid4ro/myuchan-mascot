@@ -89,21 +89,22 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Download real drawable assets (release "assets-ci")
+      - name: Download real drawable assets (release "motion-assets-600")
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/ci-assets
-          gh release download assets-ci \
+          # v3.9.69: 600x599 assets made by the publish-600-assets job.
+          gh release download motion-assets-600 \
             --repo "$GITHUB_REPOSITORY" \
-            --pattern "drawable-nodpi-assets.zip" \
+            --pattern "motion-assets-600.zip" \
             --dir /tmp/ci-assets
-          echo "495c3a6e74c4044cda41fd8d39453cfc1348ea77de84e8859df2910f67b2de72  /tmp/ci-assets/drawable-nodpi-assets.zip" | sha256sum --check -
+          echo "d4e140fa38b40c6ce7bc4c3c07e9194a9f31a6201ea96d98037ea8a89cbd7a9c  /tmp/ci-assets/motion-assets-600.zip" | sha256sum --check -
           DIR="app/app/src/main/res/drawable-nodpi"
           mkdir -p "$DIR"
-          unzip -o /tmp/ci-assets/drawable-nodpi-assets.zip -d "$DIR"
+          unzip -o /tmp/ci-assets/motion-assets-600.zip -d "$DIR"
           count="$(ls "$DIR" | wc -l)"
           echo "files in drawable-nodpi: $count"
           test "$count" -eq 72
