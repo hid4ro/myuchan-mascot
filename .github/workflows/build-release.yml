@@ -27,9 +27,52 @@ name: build-release
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_600_assets:
+        description: "600pxの素材を作って公開する（APKは作らない）"
+        type: boolean
+        default: false
 
 jobs:
+  # v3.9.69: one-time job, started by a person from the Actions page.
+  # Downscales the 72 assets of "assets-ci" to 600x599 and publishes them
+  # as one stored zip in a new pre-release "motion-assets-600".
+  publish-600-assets:
+    if: ${{ inputs.publish_600_assets }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Make and publish the 600px assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view motion-assets-600 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "ERROR: release motion-assets-600 already exists." >&2
+            exit 1
+          fi
+          mkdir -p /tmp/src /tmp/in /tmp/out
+          gh release download assets-ci --repo "$GITHUB_REPOSITORY" \
+            --pattern "drawable-nodpi-assets.zip" --dir /tmp/src
+          echo "495c3a6e74c4044cda41fd8d39453cfc1348ea77de84e8859df2910f67b2de72  /tmp/src/drawable-nodpi-assets.zip" | sha256sum --check -
+          unzip -q /tmp/src/drawable-nodpi-assets.zip -d /tmp/in
+          python3 -m pip install --quiet "pillow==13.0.0"
+          python3 tools/resize_motion_assets.py /tmp/in /tmp/out
+          (cd /tmp/out && zip -0 -X -q /tmp/motion-assets-600.zip *)
+          ls -l /tmp/motion-assets-600.zip
+          sha256sum /tmp/motion-assets-600.zip
+          gh release create motion-assets-600 /tmp/motion-assets-600.zip \
+            --repo "$GITHUB_REPOSITORY" --target main --prerelease --latest=false \
+            --title "motion-assets-600（600px素材）" \
+            --notes "常駐マスコットの素材72本を600x599へ縮小した無圧縮zip。アプリの追加モーションとリリースビルドの素材の取得元。"
+
   build-release:
+    if: ${{ !inputs.publish_600_assets }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
