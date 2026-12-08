@@ -6512,8 +6512,12 @@ class MascotService : Service() {
         params.height = windowH
         params.x = x
         params.y = y
-        // v3.9.63 (sub 2206): 素材を本体の幅で切り、親レイアウトのグローには余白を残す。
         if (!isEdgePeeking) animWrap?.clipBounds = null
+        val peekLeft = cornerIsLeft(edgePeekCorner)
+        glowView?.setPeekEdge(if (isEdgePeeking) {
+            val visible = edgePeekGeometry(frameW, frameH, peekLeft).visibleWidth
+            extraLeft + if (peekLeft) frameW - visible else visible
+        } else null, peekLeft)
         // マスコット（wrap）を窓内の正しい位置へ置く（オフセット＝グロー余白）
         animWrap?.let { wrap ->
             val current = wrap.layoutParams as? FrameLayout.LayoutParams
@@ -6980,10 +6984,8 @@ class MascotService : Service() {
         )
         val w = overlayWidthPx()
         val h = overlayHeightPx()
-        // The face anchor is at the reflection pivot. Center it in the visible strip on either edge.
         val x = if (isEdgePeeking) {
-            val offset = (w - edgePeekVisibleWidth()) / 2f
-            if (cornerIsLeft(corner)) offset else -offset
+            edgePeekGeometry(w, h, cornerIsLeft(corner)).artworkOffsetX
         } else {
             artworkEdgeOffset(bounds.left, bounds.right, w, cornerIsLeft(corner), 1f + w * 0.035f)
         }
@@ -9904,9 +9906,10 @@ class MascotService : Service() {
         val frameLeftPx = (extraLeftPx() + (hitLeft * w + artworkOffsetX)).toInt()
         // Tailgaze extends the left edge in the original pose and the right edge when mirrored.
         // v3.9.63 (sub 2206): 画面に残った幅全体を触れる。高さは戻る除外の上限内。
-        val peekVisibleWidth = edgePeekVisibleWidth()
+        val peekLeft = cornerIsLeft(edgePeekCorner)
+        val peekVisibleWidth = if (isEdgePeeking) edgePeekGeometry(w, h, peekLeft).visibleWidth else 0
         val newWidth = if (isEdgePeeking) {
-            peekVisibleWidth + if (cornerIsLeft(edgePeekCorner)) extraRightPx() else extraLeftPx()
+            peekVisibleWidth + if (peekLeft) extraRightPx() else extraLeftPx()
         } else if (tailgazeWidened) {
             if (artworkMirrored) {
                 val frameRightPx = (extraLeftPx() + ((1f - rect[0]) * w + artworkOffsetX)).toInt()
@@ -9924,10 +9927,12 @@ class MascotService : Service() {
         // どおりクランプした矩形を、拡大窓の座標へ平行移動する。
         // 描画行列と同じ窓原点を使い、画面端の配置補正にも追従する。
         val (newLeft, newTop) = if (isEdgePeeking) {
-            val left = if (cornerIsLeft(edgePeekCorner)) extraLeftPx() + w - peekVisibleWidth else 0
+            val left = if (peekLeft) extraLeftPx() + w - peekVisibleWidth else 0
             val centerY = extraTopPx() + ((rect[1] + rect[3]) * h / 2 + artworkOffsetY).toInt()
             val top = (centerY - extraTopPx() - newHeight / 2).coerceIn(0, h - newHeight)
-            val clip = Rect(0, top, w, top + newHeight)
+            val clipLeft = if (peekLeft) w - peekVisibleWidth else 0
+            val clipRight = if (peekLeft) w else peekVisibleWidth
+            val clip = Rect(clipLeft, top, clipRight, top + newHeight)
             animWrap?.let { if (it.clipBounds != clip) it.clipBounds = clip }
             left to (extraTopPx() + top)
         } else if (releaseExpandedActive) {
@@ -10387,16 +10392,7 @@ class MascotService : Service() {
      */
     private fun onDragStarted(downX: Float, fromBubble: Boolean = false) {
         val view = mascotStack ?: return
-        // Only a drag initiated inside the screen at a settled corner can hide the mascot.
-        val corner = currentCorner()
-        val (cornerX, cornerY) = cornerPoint(corner)
-        val insetFromEdge = dp(1)
-        dragStartedAtPeekCorner = if (isPeekCorner(corner) && cornerSlideAnimator == null &&
-            (!fromBubble || cornerIsTop(corner)) &&
-            downX >= insetFromEdge && downX < screenWidthPx() - insetFromEdge &&
-            kotlin.math.abs(logicalX - cornerX) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
-            kotlin.math.abs(logicalY - cornerY) <= ARRIVAL_SETTLE_TOLERANCE_PX
-        ) corner else -1
+        dragStartedAtPeekCorner = settledPeekCorner(downX, fromBubble)
         view.animate().cancel()
         view.animate().scaleX(1.06f).scaleY(1.06f).setDuration(150L).start()
         dragPhase = DragPhase.DRAGGING
@@ -10531,13 +10527,40 @@ class MascotService : Service() {
     private fun isPeekCorner(corner: Int): Boolean =
         corner in Prefs.CORNER_BOTTOM_RIGHT..Prefs.CORNER_TOP_LEFT
 
-    private fun edgePeekVisibleWidth(): Int = (overlayWidthPx() * EDGE_PEEK_VISIBLE_RATIO)
-        .toInt().coerceAtLeast(1)
+    private fun settledPeekCorner(downX: Float, fromBubble: Boolean = false): Int {
+        // Only a drag initiated inside the screen at a settled corner can hide the mascot.
+        val corner = currentCorner()
+        val (cornerX, cornerY) = cornerPoint(corner)
+        val insetFromEdge = dp(1)
+        return if (isPeekCorner(corner) && cornerSlideAnimator == null &&
+            (!fromBubble || cornerIsTop(corner)) &&
+            downX >= insetFromEdge && downX < screenWidthPx() - insetFromEdge &&
+            kotlin.math.abs(logicalX - cornerX) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
+            kotlin.math.abs(logicalY - cornerY) <= ARRIVAL_SETTLE_TOLERANCE_PX
+        ) corner else -1
+    }
+
+    private fun tryShortEdgePeek(
+        downX: Float, upX: Float, dy: Float, elapsedMs: Long, wasDragging: Boolean
+    ): Boolean {
+        val corner = if (wasDragging) dragStartedAtPeekCorner else settledPeekCorner(downX)
+        if (!isPeekCorner(corner) || nearestTravelCorner() != corner) return false
+        val left = cornerIsLeft(corner)
+        val outward = if (left) downX - upX else upX - downX
+        val edgeDistance = if (left) upX else screenWidthPx() - upX
+        val density = resources.displayMetrics.density
+        if (!isShortOutwardPeekFlick(outward / density, dy / density, edgeDistance / density, elapsedMs)) {
+            return false
+        }
+        enterEdgePeek(corner)
+        return true
+    }
 
     private fun edgePeekBodyX(): Int {
         if (!isEdgePeeking) return logicalX
-        val visible = edgePeekVisibleWidth()
-        return if (cornerIsLeft(edgePeekCorner)) visible - overlayWidthPx() else screenWidthPx() - visible
+        val left = cornerIsLeft(edgePeekCorner)
+        val width = overlayWidthPx()
+        return edgePeekGeometry(width, overlayHeightPx(), left).bodyX(screenWidthPx(), width, left)
     }
 
     private fun edgePeekBodyY(): Int {
@@ -10578,6 +10601,24 @@ class MascotService : Service() {
         updateTopFade()
     }
 
+    private fun enterEdgePeek(corner: Int) {
+        dragStartedAtPeekCorner = -1
+        dragAxis = null
+        pendingPoolKey = null
+        pendingPool = emptyList()
+        stopDragTiltLoop()
+        mascotStack?.let {
+            it.animate().cancel()
+            it.scaleX = 1f
+            it.scaleY = 1f
+        }
+        exitReleaseExpanded()
+        dragPhase = DragPhase.NONE
+        setEdgePeek(corner)
+        refreshAnimState()
+        updateImeFade()
+    }
+
     private fun onDragFinished() {
         val wasDragging = dragPhase == DragPhase.DRAGGING
         // v3.5.9: リリース速度はここで消費する（残すと次の通常終了へ混ざる）
@@ -10598,15 +10639,7 @@ class MascotService : Service() {
                 outward >= dp(EDGE_PEEK_SPEED_DP_PER_SEC) &&
                 outward >= kotlin.math.abs(vy) * EDGE_PEEK_HIDE_AXIS_RATIO
             ) {
-                dragAxis = null
-                pendingPoolKey = null
-                pendingPool = emptyList()
-                stopDragTiltLoop()
-                exitReleaseExpanded()
-                dragPhase = DragPhase.NONE
-                setEdgePeek(peekCandidate)
-                refreshAnimState()
-                updateImeFade()
+                enterEdgePeek(peekCandidate)
                 return
             }
         }
@@ -14338,9 +14371,18 @@ class MascotService : Service() {
                     } else {
                         null
                     }
+                    val startX = downRawX
                     resetGesture()
                     if (finishedState == GestureState.IDLE) return false
                     onPressUp?.invoke()
+                    // A short outward stroke may reach the edge before MOVE starts a drag.
+                    if (!isEdgePeeking && singlePointerBeforeUp &&
+                        (finishedState == GestureState.TOUCHING || finishedState == GestureState.DRAGGING) &&
+                        tryShortEdgePeek(
+                            startX, event.rawX, dy, event.eventTime - event.downTime,
+                            wasDragging = finishedState == GestureState.DRAGGING
+                        )
+                    ) return true
                     when (finishedState) {
                         GestureState.PINCHING, GestureState.SETTLING -> return true
                         GestureState.DRAGGING -> {
@@ -14486,7 +14528,6 @@ class MascotService : Service() {
         private const val BUBBLE_FORWARD_TIMEOUT_MS = 300L // 仮置き(sub 2206)
         private const val ACTION_REFRESH_BUBBLE_TOUCH = "jp.hiromu.myuchan.mascot.REFRESH_BUBBLE_TOUCH"
 
-        private const val EDGE_PEEK_VISIBLE_RATIO = 0.28f // 仮置き(sub 2206)
         private const val EDGE_PEEK_SPEED_DP_PER_SEC = 1200 // 仮置き(sub 2206)
         private const val EDGE_PEEK_HIDE_AXIS_RATIO = 2f // 仮置き(sub 2206)
         private const val EDGE_PEEK_RESTORE_DISTANCE_DP = 24 // 仮置き(sub 2206)
