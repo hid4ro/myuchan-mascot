@@ -525,6 +525,7 @@ class MascotService : Service() {
      *  どちらのレイヤーにも任意の素材を載せられる。layerViews[currentLayerIdx] が
      *  現在の表示レイヤー。 */
     private var layerViews: Array<ImageView?> = arrayOf(null, null)
+    private val layerAssetIds = IntArray(2)
     private var artworkMirrored = false
     // Set before release playback and held across all segments of the destination slide.
     private var releaseFacingCorner: Int? = null
@@ -716,7 +717,7 @@ class MascotService : Service() {
      */
     // v3.9.63 (sub 2206): 論理座標は元の隅に保持し、窓だけを画面外へずらす。
     private var edgePeekCorner = -1
-    private var dragStartedAtTopCorner = -1
+    private var dragStartedAtPeekCorner = -1
     private val isEdgePeeking: Boolean get() = edgePeekCorner >= 0
 
     private var logicalX = -1
@@ -984,6 +985,7 @@ class MascotService : Service() {
     private var imeTopPx: Int? = null
     private data class SafeAreas(val body: Rect, val auxiliary: Rect)
     private var lastInsetSafeAreas: SafeAreas? = null
+    private var bottomGestureInsetPx = 0
     // 他アプリのIME開閉は本体窓に通知されない場合がある。画面全体の
     // インセットを独立した周期で読み、本体窓の移動による通知には依存しない。
     private val placementInsetsPoll = object : Runnable {
@@ -2943,6 +2945,7 @@ class MascotService : Service() {
         if (rootView == null) return
         cancelCornerSlide()
         lastInsetSafeAreas = null
+        bottomGestureInsetPx = 0
         readPlacementInsets()
         val displayCorner = currentCorner()
         // subtask 1751: 回転直後は論理座標が旧画面の範囲のまま残って
@@ -5356,11 +5359,12 @@ class MascotService : Service() {
         baseWidthPx = dp(Prefs.effectiveSizeDp(this))
         baseHeightPx = mascotHeightPx(baseWidthPx)
         lastInsetSafeAreas = null
+        bottomGestureInsetPx = 0
         readPlacementInsets()
         cornerId = Prefs.cornerId(this)
-        // v3.9.63 (sub 2206): 保存された上隅でひょっこり表示を復元する。
+        // v3.9.63 (sub 2206): 保存された隅でひょっこり表示を復元する。
         val savedPeek = Prefs.edgePeekCorner(this)
-        edgePeekCorner = if (isTopPeekCorner(savedPeek)) savedPeek else -1
+        edgePeekCorner = if (isPeekCorner(savedPeek)) savedPeek else -1
         if (isEdgePeeking) cornerId = edgePeekCorner
         if (cornerId < 0) {
             val oldX = Prefs.posX(this)
@@ -5420,6 +5424,8 @@ class MascotService : Service() {
         stack.addView(layerA)
         stack.addView(layerB)
         layerViews = arrayOf(layerA, layerB)
+        layerAssetIds.fill(0)
+        releaseFacingCorner = null
         currentLayerIdx = 0
         settledLayerIdx = 0
         currentAssetRes = 0
@@ -5502,6 +5508,18 @@ class MascotService : Service() {
         // （startGestureInsetsRedispatchPolling）も併せて開始する。
         if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
             container.setOnApplyWindowInsetsListener { _, insets ->
+                val previousY = edgePeekBodyY()
+                // API 29 delivers window-relative gesture insets. Use the screen overlap
+                // to recover the bottom band when the window intersects it.
+                @Suppress("DEPRECATION")
+                val overlap = insets.mandatorySystemGestureInsets.bottom
+                if (overlap > 0) {
+                    bottomGestureInsetPx = overlap +
+                        (screenHeightPx() - params.y - params.height).coerceAtLeast(0)
+                }
+                if (isEdgePeeking && previousY != edgePeekBodyY()) {
+                    container.post { if (rootView === container) applyWindowGeometry() }
+                }
                 requestGestureExclusionUpdate(insets)
                 insets
             }
@@ -5587,7 +5605,7 @@ class MascotService : Service() {
 
     private fun mascotScreenY(): Int =
         if (releaseExpandedActive) releaseExpandedOriginY
-        else if (positionInitialized) logicalY else (overlayParams?.y ?: 0)
+        else if (positionInitialized) edgePeekBodyY() else (overlayParams?.y ?: 0)
 
     // ---------- subtask 1581 工程3: リリース①方式の拡大ジオメトリ ----------
     //
@@ -5654,23 +5672,23 @@ class MascotService : Service() {
         val s = fitCenterScale()
         val (offX, offY) = fitCenterOffsets()
         val margin = releaseExpandMarginPx()
-        val screen = realScreenSize()
-        val screenW = screen.x.coerceAtLeast(1)
-        val screenH = screen.y.coerceAtLeast(1)
-        val virtualLeft = if (artworkMirrored) 780f - RELEASE_VIRTUAL_RIGHT else RELEASE_VIRTUAL_LEFT
-        val frameW = kotlin.math.ceil(
-            (RELEASE_VIRTUAL_RIGHT - RELEASE_VIRTUAL_LEFT) * s + 2 * margin
-        ).toInt().coerceIn(1, screenW)
-        val frameH = kotlin.math.ceil(
-            (RELEASE_VIRTUAL_BOTTOM - RELEASE_VIRTUAL_TOP) * s + 2 * margin
-        ).toInt().coerceIn(1, screenH)
-        val originX = (logicalX + offX - margin + virtualLeft * s)
-            .roundToInt().coerceIn(0, screenW - frameW)
-        val originY = (logicalY + offY - margin + RELEASE_VIRTUAL_TOP * s)
-            .roundToInt().coerceIn(0, screenH - frameH)
+        val display = bodyWindowDisplayBounds()
+        val reference = auxLayoutFrameOnScreen()
+        val virtualLeft = if (artworkMirrored) reflectArtworkX(RELEASE_VIRTUAL_RIGHT)
+            else RELEASE_VIRTUAL_LEFT
+        val virtualRight = if (artworkMirrored) reflectArtworkX(RELEASE_VIRTUAL_LEFT)
+            else RELEASE_VIRTUAL_RIGHT
+        val horizontal = releaseAxis(
+            reference.left, offX, artworkOffsetX, s, virtualLeft, virtualRight,
+            margin, display.left, display.right
+        )
+        val vertical = releaseAxis(
+            reference.top, offY, artworkOffsetY, s, RELEASE_VIRTUAL_TOP, RELEASE_VIRTUAL_BOTTOM,
+            margin, display.top, display.bottom
+        )
         return ReleaseWindowGeometry(
-            frameW, frameH, originX, originY,
-            (logicalX - originX) + offX, (logicalY - originY) + offY
+            horizontal.size, vertical.size, horizontal.origin, vertical.origin,
+            horizontal.canvas, vertical.canvas
         )
     }
 
@@ -5731,44 +5749,26 @@ class MascotService : Service() {
     /** subtask 1621 fix3 (P2): 回復（再生成）ラウンドの実施回数。 */
     private var resizeMaskRecoveryRounds = 0
 
-    /**
-     * レイヤーへ描画行列を適用する（拡大モード中だけ。crossfadeToDrawable
-     * が Drawable の設定と同時に呼ぶ唯一の経路）。
-     * 通常モードでは何もしない（FIT_CENTER のまま。imageMatrix は
-     * scaleType が FIT_CENTER のとき無視されるが、拡大から戻るときに
-     * 単位行列へ戻してあるため残留はない）。
-     */
+    /** Both layers use the same canvas mapping, including during a crossfade. */
     private fun applyLayerMatrix(layer: ImageView?, resId: Int) {
-        if (layer == null || !releaseExpandedActive) return
+        val drawable = layer?.drawable ?: return
         val s = fitCenterScale()
-        val ox = releaseCanvasOriginX
-        val oy = releaseCanvasOriginY
-        val m = android.graphics.Matrix()
-        val spec = RELEASE_UNIFORM_SCALE[resId]
-        if (spec != null) {
-            // リリース素材: 仮想キャンバスへの一律拡大
-            val ks = spec.scale * s
-            m.setScale(ks, ks)
-            m.postTranslate(
-                ox + RELEASE_BASE_FOOT_X * s - ks * spec.anchorX,
-                oy + RELEASE_BASE_FOOT_Y * s - ks * spec.anchorY
-            )
-        } else {
-            // 非リリース素材: 仮想キャンバスへの等倍写像
-            // v3.9.44 (subtask 2024、案3) で平行移動を FIT_CENTER と
-            // 同じ整数丸めに揃えたが、v3.9.45 で撤回した。AI Studio
-            // レビュー（2026-11-30）の指摘どおり、リリース素材側は
-            // アンカー計算の都合で Float のままのため、非リリース側
-            // だけ丸めると素材切替の境界で最大 0.5px の段差が新たに
-            // 出る。「丸めないことに統一」へ戻し、平行移動は Float
-            // のまま渡す。原点（ox/oy）の端数は窓原点の丸め誤差の
-            // 吸収分（releaseExpandedGeometry の canvasX/Y）で、
-            // 計算側（fitCenterOffsets・原点算出）に丸めは無い。
-            m.setScale(s, s)
-            m.postTranslate(ox, oy)
-        }
+        val (ox, oy) = if (releaseExpandedActive) releaseCanvasOriginX to releaseCanvasOriginY
+            else fitCenterOffsets()
+        val spec = if (releaseExpandedActive) RELEASE_UNIFORM_SCALE[resId] else null
+        val ks = (spec?.scale ?: 1f) * s
+        val tx = if (spec == null) ox else ox + RELEASE_BASE_FOOT_X * s - ks * spec.anchorX
+        val ty = if (spec == null) oy else oy + RELEASE_BASE_FOOT_Y * s - ks * spec.anchorY
+        // Drawable intrinsic dimensions can be density-adjusted. Asset coordinates are 780×779.
+        val matrix = android.graphics.Matrix()
+        matrix.setScale(
+            ks * ARTWORK_CANVAS_WIDTH / drawable.intrinsicWidth.coerceAtLeast(1),
+            ks * ARTWORK_CANVAS_HEIGHT / drawable.intrinsicHeight.coerceAtLeast(1)
+        )
+        matrix.postTranslate(tx, ty)
+        if (artworkMirrored) matrix.postScale(-1f, 1f, ox + ARTWORK_CANVAS_WIDTH * s / 2f, 0f)
         layer.scaleType = ImageView.ScaleType.MATRIX
-        layer.imageMatrix = m
+        layer.imageMatrix = matrix
     }
 
     /**
@@ -5820,11 +5820,12 @@ class MascotService : Service() {
             applyWindowGeometry(keepAuxFrameReady)
             mascotStack?.layoutParams =
                 FrameLayout.LayoutParams(releaseExpandedFrameW, releaseExpandedFrameH)
-            refreshReleaseMatrices()
+            refreshArtworkMatrices()
         } else {
             mascotStack?.layoutParams =
                 FrameLayout.LayoutParams(overlayWidthPx(), overlayHeightPx())
             applyWindowGeometry(keepAuxFrameReady)
+            refreshArtworkMatrices()
         }
     }
 
@@ -6319,7 +6320,7 @@ class MascotService : Service() {
         // 残りへの対策。詳細は beginResizeAlphaMask のコメント参照）。
         beginResizeAlphaMask()
         // 旧レイヤー（確定表示中）の行列も拡大写像へ切り替える
-        // （sync 内の refreshReleaseMatrices 経由）。入ってくる側は
+        // （sync 内の refreshArtworkMatrices 経由）。入ってくる側は
         // crossfadeToDrawable が Drawable と同時に適用する。
         syncReleaseExpandedLayout(keepAuxFrameReady = true)
     }
@@ -6328,7 +6329,7 @@ class MascotService : Service() {
      * 拡大モードから抜ける。抜けるのはフェード完了後（completeStateFade）
      * か、フェードなしの即時固定（crossfadeToDrawable の animate=false
      * 経路／pinCurrentAnimLayer）で、表示素材が非リリースに確定した後。
-     * 両レイヤーを通常の FIT_CENTER へ戻し、窓を通常サイズへ戻す。
+     * 両レイヤーを通常の描画行列へ戻し、窓を通常サイズへ戻す。
      * 通常枠での FIT_CENTER は、拡大枠での行列描画と画面上の位置・
      * 大きさが一致するよう設計してあるため、切り替えで跳ねない。
      * P1-3 の同期ブロックの考え方は入る時と同じ。
@@ -6336,12 +6337,6 @@ class MascotService : Service() {
     private fun exitReleaseExpanded() {
         if (!releaseExpandedActive) return
         releaseExpandedActive = false
-        for (layer in layerViews) {
-            layer?.let {
-                it.scaleType = ImageView.ScaleType.FIT_CENTER
-                it.imageMatrix = android.graphics.Matrix()
-            }
-        }
         releaseExpandedOriginX = 0
         releaseExpandedOriginY = 0
         releaseExpandedFrameW = 0
@@ -6368,21 +6363,9 @@ class MascotService : Service() {
         exitReleaseExpanded()
     }
 
-    /**
-     * 拡大モード中に表示枠の寸法（FIT_CENTER 倍率 s）が変わったとき、
-     * 両レイヤーの行列を新しい s で描き直す（layoutMascot 経由の
-     * サイズ変更用。crossfadeToDrawable 経由では設定時に適用済み）。
-     * フェード中は旧レイヤーが旧素材（fadingOutAssetRes）、新レイヤーが
-     * 新素材（currentAssetRes）なので、それぞれの素材で適用する。
-     */
-    private fun refreshReleaseMatrices() {
-        if (!releaseExpandedActive) return
-        val otherIdx = 1 - settledLayerIdx
-        if (stateFadeInProgress && fadingOutAssetRes != 0) {
-            layerViews[settledLayerIdx]?.let { applyLayerMatrix(it, fadingOutAssetRes) }
-            layerViews[otherIdx]?.let { applyLayerMatrix(it, currentAssetRes) }
-        } else {
-            layerViews[settledLayerIdx]?.let { applyLayerMatrix(it, currentAssetRes) }
+    private fun refreshArtworkMatrices() {
+        for (index in layerViews.indices) {
+            applyLayerMatrix(layerViews[index], layerAssetIds[index])
         }
     }
 
@@ -6471,7 +6454,7 @@ class MascotService : Service() {
      */
     private fun applyWindowGeometry(keepAuxFrameReady: Boolean = false) {
         val params = overlayParams ?: return
-        updateArtworkFacing()
+        val facingChanged = updateArtworkFacing()
         // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、拡大枠の
         // 原点・寸法をその時点で最新の logicalX/Y から算出し直す。
         // ドラッグや四隅へのスライドは logicalX/Y を更新するが、保存済みの
@@ -6482,22 +6465,17 @@ class MascotService : Service() {
         if (releaseExpandedActive) {
             val geometry = releaseExpandedGeometry()
             val matrixChanged = geometry.canvasX != releaseCanvasOriginX ||
-                geometry.canvasY != releaseCanvasOriginY
+                geometry.canvasY != releaseCanvasOriginY ||
+                geometry.width != releaseExpandedFrameW || geometry.height != releaseExpandedFrameH
             releaseExpandedFrameW = geometry.width
             releaseExpandedFrameH = geometry.height
             releaseExpandedOriginX = geometry.x
             releaseExpandedOriginY = geometry.y
             releaseCanvasOriginX = geometry.canvasX
             releaseCanvasOriginY = geometry.canvasY
-            if (matrixChanged) refreshReleaseMatrices()
-        }
-        // The layers have their own facing transform inside the animated wrappers.
-        val pivotX = if (releaseExpandedActive) releaseCanvasOriginX + 390f * fitCenterScale()
-            else overlayWidthPx() / 2f
-        for (layer in layerViews) {
-            layer ?: continue
-            layer.pivotX = pivotX
-            layer.scaleX = if (artworkMirrored) -1f else 1f
+            if (matrixChanged || facingChanged) refreshArtworkMatrices()
+        } else if (facingChanged) {
+            refreshArtworkMatrices()
         }
         // subtask 1581 工程3: 拡大モード中は拡大枠の寸法・原点を使う。
         val frameW = if (releaseExpandedActive) releaseExpandedFrameW else overlayWidthPx()
@@ -6515,7 +6493,7 @@ class MascotService : Service() {
             if (releaseExpandedActive) releaseExpandedOriginX - extraLeft else edgePeekBodyX() - extraLeft
         } else params.x
         val y = if (positionInitialized) {
-            if (releaseExpandedActive) releaseExpandedOriginY - extraTop else logicalY - extraTop
+            if (releaseExpandedActive) releaseExpandedOriginY - extraTop else edgePeekBodyY() - extraTop
         } else params.y
         if (!keepAuxFrameReady && (params.width != windowW || params.height != windowH ||
             params.x != x || params.y != y)
@@ -6535,8 +6513,7 @@ class MascotService : Service() {
         params.x = x
         params.y = y
         // v3.9.63 (sub 2206): 素材を本体の幅で切り、親レイアウトのグローには余白を残す。
-        val artClip = if (isEdgePeeking) Rect(0, 0, frameW, frameH) else null
-        animWrap?.let { if (it.clipBounds != artClip) it.clipBounds = artClip }
+        if (!isEdgePeeking) animWrap?.clipBounds = null
         // マスコット（wrap）を窓内の正しい位置へ置く（オフセット＝グロー余白）
         animWrap?.let { wrap ->
             val current = wrap.layoutParams as? FrameLayout.LayoutParams
@@ -6648,11 +6625,8 @@ class MascotService : Service() {
         val rects = ArrayList<Rect>()
         // v3.9.63 (sub 2206): ひょっこり中は画面上に残る窓を戻るガードに使う。
         if (isEdgePeeking) {
-            val visibleWindow = Rect(0, 0, winW, winH)
-            if (visibleWindow.intersect(-params.x, -params.y, screen.x - params.x, screen.y - params.y)) {
-                visibleWindow.top = maxOf(visibleWindow.top, hit.top)
-                visibleWindow.bottom = minOf(visibleWindow.bottom, hit.bottom)
-                if (!visibleWindow.isEmpty) rects.add(visibleWindow)
+            if (hit.intersect(-params.x, -params.y, screen.x - params.x, screen.y - params.y)) {
+                rects.add(hit)
             }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             // 画面座標のジェスチャー帯（measureSafeAreas と同じ取得元で
@@ -6939,7 +6913,7 @@ class MascotService : Service() {
     private fun isLeftHalf(frameX: Int): Boolean =
         frameX + overlayWidthPx() / 2f < screenWidthPx() / 2f
 
-    private fun updateArtworkFacing() {
+    private fun updateArtworkFacing(): Boolean {
         val destination = releaseFacingCorner
         val mirrored = when {
             isEdgePeeking -> cornerIsLeft(edgePeekCorner)
@@ -6947,9 +6921,10 @@ class MascotService : Service() {
             dragPhase == DragPhase.DRAGGING -> artworkMirrored
             else -> isLeftHalf(logicalX)
         }
-        if (mirrored == artworkMirrored) return
+        if (mirrored == artworkMirrored) return false
         artworkMirrored = mirrored
         updateArtworkEnvelope()
+        return true
     }
 
     private fun updateArtworkEnvelope() {
@@ -6991,9 +6966,9 @@ class MascotService : Service() {
             floatArrayOf(b[0] * 780f, b[1] * 779f, b[2] * 780f, b[3] * 779f)
         }
         return RectF(
-            releaseCanvasOriginX + (if (artworkMirrored) 780f - right else left) * s,
+            releaseCanvasOriginX + (if (artworkMirrored) reflectArtworkX(right) else left) * s,
             releaseCanvasOriginY + top * s,
-            releaseCanvasOriginX + (if (artworkMirrored) 780f - left else right) * s,
+            releaseCanvasOriginX + (if (artworkMirrored) reflectArtworkX(left) else right) * s,
             releaseCanvasOriginY + bottom * s
         )
     }
@@ -7039,11 +7014,22 @@ class MascotService : Service() {
 
     /** 通常窓を置いた場合の表示枠。グロー余白込みで画面に収めてから余白を戻す。 */
     private fun auxLayoutFrameOnScreen(): Rect {
+        if (isEdgePeeking) {
+            val x = edgePeekBodyX()
+            val y = edgePeekBodyY()
+            return Rect(x, y, x + overlayWidthPx(), y + overlayHeightPx())
+        }
         val margin = normalGlowMarginPx()
         val frame = Rect(
             logicalX - margin, logicalY - margin,
             logicalX + overlayWidthPx() + margin, logicalY + overlayHeightPx() + margin
         )
+        Gravity.applyDisplay(Gravity.TOP or Gravity.LEFT, bodyWindowDisplayBounds(), frame)
+        frame.inset(margin, margin)
+        return frame
+    }
+
+    private fun bodyWindowDisplayBounds(): Rect {
         val screen = realScreenSize()
         val display = Rect(0, 0, screen.x, screen.y)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -7053,9 +7039,7 @@ class MascotService : Service() {
             display.right = safe.right
             display.bottom = safe.bottom
         }
-        Gravity.applyDisplay(Gravity.TOP or Gravity.LEFT, display, frame)
-        frame.inset(margin, margin)
-        return frame
+        return display
     }
 
     /**
@@ -7084,8 +7068,7 @@ class MascotService : Service() {
             bounds.union(artworkBoundsInFrame(visual))
         }
         if (bounds.isEmpty) bounds.set(artworkBoundsInFrame(CANVAS_FULL_BOUNDS))
-        val frameX = if (isEdgePeeking) edgePeekBodyX() else frame.left
-        bounds.offset(frameX + artworkOffsetX, frame.top + artworkOffsetY)
+        bounds.offset(frame.left + artworkOffsetX, frame.top + artworkOffsetY)
         if (isEdgePeeking) {
             val screenWidth = screenWidthPx().toFloat()
             bounds.left = bounds.left.coerceIn(0f, screenWidth)
@@ -7291,7 +7274,12 @@ class MascotService : Service() {
                 if (metrics != null) {
                     val insets = metrics.windowInsets
                     val areas = measureSafeAreas(insets)
-                    safeChanged = lastInsetSafeAreas != areas
+                    val bottomGestureInset = insets.getInsetsIgnoringVisibility(
+                        WindowInsets.Type.mandatorySystemGestures() or WindowInsets.Type.navigationBars()
+                    ).bottom
+                    safeChanged = lastInsetSafeAreas != areas ||
+                        (isEdgePeeking && bottomGestureInsetPx != bottomGestureInset)
+                    bottomGestureInsetPx = bottomGestureInset
                     lastInsetSafeAreas = areas
                     val imeType = WindowInsets.Type.ime()
                     val bottom = insets.getInsets(imeType).bottom
@@ -7400,7 +7388,8 @@ class MascotService : Service() {
             slideToCorner(corner, horizontalFirst = false)
             return
         }
-        layoutAuxiliaryWindows("ime-$reason")
+        if (isEdgePeeking) applyWindowGeometry()
+        else layoutAuxiliaryWindows("ime-$reason")
     }
 
     /**
@@ -7431,7 +7420,9 @@ class MascotService : Service() {
         val wantStatus = browserTextView != null &&
         browserTextView?.text?.isNotBlank() == true
         if (!wantBubble && !wantStatus) return
-        val moving = isAuxMoving() || pinchOrResizeActive
+        // Release can expand the body before the corner animator is installed.
+        val moving = isAuxMoving() || pinchOrResizeActive ||
+            releaseFacingCorner?.let { it != currentCorner() } == true
         val referenceFrame = auxLayoutFrameOnScreen()
         val bodyBounds = referenceFrame.takeIf { bodyWindowBounds != null }
         val full = !moving && bodyBounds != null
@@ -7552,7 +7543,7 @@ class MascotService : Service() {
         // 候補生成側のコメントと qc_bubble_reposition_954.md）。
         val canvasRect = artworkBoundsInFrame(CANVAS_FULL_BOUNDS)
         canvasRect.offset(
-            (if (isEdgePeeking) edgePeekBodyX() else referenceFrame.left) + artworkOffsetX,
+            referenceFrame.left + artworkOffsetX,
             referenceFrame.top + artworkOffsetY
         )
         // The face anchor is centered in the artwork, so reflection leaves its local X invariant.
@@ -9480,6 +9471,7 @@ class MascotService : Service() {
         }
         // 3) 新しい素材をもう一方のレイヤーへ載せる（この時点で表示素材として確定）
         incoming.setImageDrawable(drawable)
+        layerAssetIds[incomingIdx] = resId
         // subtask 1581 工程3: Drawable の設定と同時に描画行列を適用する
         // （行列は Drawable と対で決まるため、設定と適用の間に描画が
         // 入ると1フレームだけ FIT_CENTER で表示されてしまう）。
@@ -9790,14 +9782,15 @@ class MascotService : Service() {
     private fun setupGestureView(container: FrameLayout) {
         val gesture = MascotTouchView(this).apply {
             // v3.9.63 (sub 2206): 単タップは押し込みだけ。長押しの確定は指を離した時。
-            contentDescription = "みゅーちゃん。ダブルタップで通知元アプリを開く。長押しして離すと最小化・復帰。ドラッグで移動、隅フリックで隣の隅へ。ダブルタップ後に上下へスライド、またはピンチでサイズ変更。上の隅で外向きに払うと端に隠れ、内向きに払うと戻ります。"
+            contentDescription = "みゅーちゃん。ダブルタップで通知元アプリを開く。長押しして離すと最小化・復帰。ドラッグで移動、隅フリックで隣の隅へ。ダブルタップ後に上下へスライド、またはピンチでサイズ変更。隅で外向きに払うと端に隠れ、内向きに払うと戻ります。"
             currentSizeDp = Prefs.effectiveSizeDp(this@MascotService)
             onDoubleTap = {
+                if (isEdgePeeking) setEdgePeek(-1)
                 clearAllApprovalRequests("body-double-tap-open-chat")
                 openTargetApp()
             }
             onLongPress = { toggleMascotMinimized() }
-            onDragStart = { if (!isEdgePeeking) onDragStarted() }
+            onDragStart = { downX -> if (!isEdgePeeking) onDragStarted(downX) }
             onDrag = { dx, dy -> if (!isEdgePeeking) dragOverlayBy(dx, dy) }
             onDragRelease = { dx, dy, velocity -> finishMascotSwipe(dx, dy, velocity) }
             onDragEnd = { if (!isEdgePeeking) onDragFinished() }
@@ -9925,7 +9918,7 @@ class MascotService : Service() {
             baseWidth
         }
         val normalHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
-        val newHeight = if (isEdgePeeking) minOf(normalHeight, dp(EDGE_PEEK_EXCLUSION_HEIGHT_DP))
+        val newHeight = if (isEdgePeeking) minOf(h, dp(EDGE_PEEK_EXCLUSION_HEIGHT_DP))
             else normalHeight
         // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、通常枠で従来
         // どおりクランプした矩形を、拡大窓の座標へ平行移動する。
@@ -9933,7 +9926,10 @@ class MascotService : Service() {
         val (newLeft, newTop) = if (isEdgePeeking) {
             val left = if (cornerIsLeft(edgePeekCorner)) extraLeftPx() + w - peekVisibleWidth else 0
             val centerY = extraTopPx() + ((rect[1] + rect[3]) * h / 2 + artworkOffsetY).toInt()
-            left to (centerY - newHeight / 2).coerceIn(0, extraTopPx() + h - newHeight)
+            val top = (centerY - extraTopPx() - newHeight / 2).coerceIn(0, h - newHeight)
+            val clip = Rect(0, top, w, top + newHeight)
+            animWrap?.let { if (it.clipBounds != clip) it.clipBounds = clip }
+            left to (extraTopPx() + top)
         } else if (releaseExpandedActive) {
             val frameW = releaseExpandedFrameW
             val frameH = releaseExpandedFrameH
@@ -9942,8 +9938,9 @@ class MascotService : Service() {
                 .coerceIn(0, w - newWidth)
             val baseTop = (rect[1] * h + artworkOffsetY).toInt()
                 .coerceIn(0, h - newHeight)
-            val dx = logicalX - releaseExpandedOriginX
-            val dy = logicalY - releaseExpandedOriginY
+            val reference = auxLayoutFrameOnScreen()
+            val dx = reference.left - releaseExpandedOriginX
+            val dy = reference.top - releaseExpandedOriginY
             Pair(
                 (baseLeft + dx).coerceIn(0, (frameW - newWidth).coerceAtLeast(0)),
                 (baseTop + dy).coerceIn(0, (frameH - newHeight).coerceAtLeast(0))
@@ -10388,12 +10385,15 @@ class MascotService : Service() {
      * ドラッグが割り込んだ時点で保留中の行き先は破棄する（終了時に
      * その時点の状態で解決し直すため、古い保留は意味を持たない）。
      */
-    private fun onDragStarted() {
+    private fun onDragStarted(downX: Float, fromBubble: Boolean = false) {
         val view = mascotStack ?: return
-        // v3.9.63 (sub 2206): 画面上隅から始まったドラッグだけを端隠しの候補にする。
+        // Only a drag initiated inside the screen at a settled corner can hide the mascot.
         val corner = currentCorner()
         val (cornerX, cornerY) = cornerPoint(corner)
-        dragStartedAtTopCorner = if (isTopPeekCorner(corner) && cornerSlideAnimator == null &&
+        val insetFromEdge = dp(1)
+        dragStartedAtPeekCorner = if (isPeekCorner(corner) && cornerSlideAnimator == null &&
+            (!fromBubble || cornerIsTop(corner)) &&
+            downX >= insetFromEdge && downX < screenWidthPx() - insetFromEdge &&
             kotlin.math.abs(logicalX - cornerX) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
             kotlin.math.abs(logicalY - cornerY) <= ARRIVAL_SETTLE_TOLERANCE_PX
         ) corner else -1
@@ -10528,8 +10528,8 @@ class MascotService : Service() {
      * 即時に復帰する。揺れのバネ復帰と位置保存は即時に行う。
      */
     // v3.9.63 (sub 2206): 本体と吹き出しで端隠し・復帰の判定を共用する。
-    private fun isTopPeekCorner(corner: Int): Boolean =
-        corner == Prefs.CORNER_TOP_LEFT || corner == Prefs.CORNER_TOP_RIGHT
+    private fun isPeekCorner(corner: Int): Boolean =
+        corner in Prefs.CORNER_BOTTOM_RIGHT..Prefs.CORNER_TOP_LEFT
 
     private fun edgePeekVisibleWidth(): Int = (overlayWidthPx() * EDGE_PEEK_VISIBLE_RATIO)
         .toInt().coerceAtLeast(1)
@@ -10538,6 +10538,13 @@ class MascotService : Service() {
         if (!isEdgePeeking) return logicalX
         val visible = edgePeekVisibleWidth()
         return if (cornerIsLeft(edgePeekCorner)) visible - overlayWidthPx() else screenWidthPx() - visible
+    }
+
+    private fun edgePeekBodyY(): Int {
+        if (!isEdgePeeking || cornerIsTop(edgePeekCorner)) return logicalY
+        val safeBottom = minOf(safeAreas().body.bottom, screenHeightPx() - bottomGestureInsetPx)
+        return minOf(logicalY, safeBottom - dp(EDGE_PEEK_BOTTOM_MARGIN_DP) - overlayHeightPx())
+            .coerceAtLeast(0)
     }
 
     private fun finishMascotSwipe(dx: Float, dy: Float, velocity: Pair<Float, Float>?) {
@@ -10558,8 +10565,8 @@ class MascotService : Service() {
     }
 
     private fun setEdgePeek(corner: Int) {
-        val anchor = if (isTopPeekCorner(corner)) corner else edgePeekCorner
-        if (!isTopPeekCorner(anchor)) return
+        val anchor = if (isPeekCorner(corner)) corner else edgePeekCorner
+        if (!isPeekCorner(anchor)) return
         cancelCornerSlide()
         edgePeekCorner = corner
         cornerId = anchor
@@ -10582,9 +10589,9 @@ class MascotService : Service() {
         lastDragVelocityValid = false
         onPressedUp()
         // v3.9.63 (sub 2206): 外向きフリックを既存の隅フリックより先に判定する。
-        val peekCandidate = dragStartedAtTopCorner
-        dragStartedAtTopCorner = -1
-        if (wasDragging && isTopPeekCorner(peekCandidate) && releaseVelocity != null) {
+        val peekCandidate = dragStartedAtPeekCorner
+        dragStartedAtPeekCorner = -1
+        if (wasDragging && isPeekCorner(peekCandidate) && releaseVelocity != null) {
             val (vx, vy) = releaseVelocity
             val outward = if (cornerIsLeft(peekCandidate)) -vx else vx
             if (nearestTravelCorner() == peekCandidate &&
@@ -10609,10 +10616,7 @@ class MascotService : Service() {
             resolveCornerFlick(releaseVelocity.first, releaseVelocity.second)
         } else null
         val targetCorner = if (wasDragging) flick?.first ?: nearestTravelCorner() else null
-        if (targetCorner != null) {
-            releaseFacingCorner = targetCorner
-            if (artworkMirrored != isLeftHalf(cornerPoint(targetCorner).first)) applyWindowGeometry()
-        }
+        if (targetCorner != null) releaseFacingCorner = targetCorner
         val playRelease =
             wasDragging && DRAG_RELEASE_POOL.isNotEmpty() && assetsAnimated && rootView != null
         // 古い OS では窓の移動アニメーションを止める公開 API がない。
@@ -10793,9 +10797,6 @@ class MascotService : Service() {
         // Every slide faces its destination from the start, so an automatic move
         // or a changed target never flips the artwork halfway across the screen.
         releaseFacingCorner = targetCorner
-        if (!isEdgePeeking && artworkMirrored != isLeftHalf(cornerPoint(targetCorner).first)) {
-            applyWindowGeometry()
-        }
         // subtask 1751: 到着時の目標変更によるスライド継続は、この
         // スライドの到着で数え直す
         slideArrivalContinuationCount = 0
@@ -10876,6 +10877,9 @@ class MascotService : Service() {
             if (points.isEmpty() || points[points.size - 1] != cp) points.add(cp)
         }
         if (points.size < 2 && !offsetMoves) {
+            if (artworkMirrored != isLeftHalf(cornerPoint(slideFinalCorner).first)) {
+                applyWindowGeometry()
+            }
             // 論理座標も素材の描画補正も同じなら、到着処理だけを行う。
             slidePathPoints = emptyList()
             slidePathCumLengths = FloatArray(0)
@@ -11223,7 +11227,7 @@ class MascotService : Service() {
      */
     private fun tryConsumePendingArrivalRelease(): Boolean {
         val req = pendingArrivalRelease ?: return false
-        if (rootView == null || !isOverlayShown || suppressed ||
+        if (rootView == null || !isOverlayShown || suppressed || isEdgePeeking ||
             Prefs.isHidden(this)
         ) return false
         if (cornerSlideAnimator != null) return false
@@ -11297,7 +11301,7 @@ class MascotService : Service() {
     private fun tryPreemptPriorReleaseForPendingArrival(): Boolean {
         val req = pendingArrivalRelease ?: return false
         if (dragPhase != DragPhase.RELEASE) return false
-        if (rootView == null || !isOverlayShown || suppressed ||
+        if (rootView == null || !isOverlayShown || suppressed || isEdgePeeking ||
             Prefs.isHidden(this)
         ) return false
         if (cornerSlideAnimator != null) return false
@@ -12333,7 +12337,7 @@ class MascotService : Service() {
                     bubbleSwipeActive = true
                     disarmBubbleTimer(capture = true)
                     if (!isEdgePeeking) {
-                        onDragStarted()
+                        onDragStarted(downX, fromBubble = true)
                         dragOverlayBy(dx.toInt(), dy.toInt())
                     }
                     lastX = x
@@ -13937,7 +13941,7 @@ class MascotService : Service() {
     inner class MascotTouchView(context: Context) : View(context) {
         var onDoubleTap: (() -> Unit)? = null
         var onLongPress: (() -> Unit)? = null
-        var onDragStart: (() -> Unit)? = null
+        var onDragStart: ((Float) -> Unit)? = null
         var onDrag: ((dx: Int, dy: Int) -> Unit)? = null
         var onDragEnd: (() -> Unit)? = null
         // v3.9.63 (sub 2206): UP の変位とリリース速度を端操作の判定に渡す。
@@ -14006,7 +14010,7 @@ class MascotService : Service() {
 
         /** v3.5.9: 速度算出に必要な最小の時間幅（ms）。これ未満の区間しか
          *  無い場合はノイズとして速度なしにする。 */
-        private val VELOCITY_MIN_SPAN_MS = 30L
+        private val VELOCITY_MIN_SPAN_MS = 16L
 
         /**
          * v3.5.9: リリース速度の算出用サンプル（リングバッファ）。
@@ -14223,6 +14227,15 @@ class MascotService : Service() {
                     if (state == GestureState.TOUCHING || state == GestureState.RESIZE_ARMED ||
                         state == GestureState.DRAGGING
                     ) {
+                        val offsetX = event.rawX - event.x
+                        val offsetY = event.rawY - event.y
+                        for (i in 0 until event.historySize) {
+                            addVelocitySample(
+                                event.getHistoricalEventTime(i),
+                                event.getHistoricalX(i) + offsetX,
+                                event.getHistoricalY(i) + offsetY
+                            )
+                        }
                         addVelocitySample(event.eventTime, event.rawX, event.rawY)
                     }
                     // v3.9.63 (sub 2206): 端では複数指で復帰を発動しない。
@@ -14239,7 +14252,7 @@ class MascotService : Service() {
                                 kotlin.math.abs(event.rawY - downRawY)
                             if (totalMove > dpTouchSlop()) {
                                 state = GestureState.DRAGGING
-                                onDragStart?.invoke()
+                                onDragStart?.invoke(downRawX)
                                 dragRemX = 0f
                                 dragRemY = 0f
                                 // 開始までの移動量も含めて一括で適用する
@@ -14288,7 +14301,7 @@ class MascotService : Service() {
                                     // 案A: 横優位はドラッグへフォールバックし、
                                     // 溜まった総移動量を初回デルタとして適用する
                                     state = GestureState.DRAGGING
-                                    onDragStart?.invoke()
+                                    onDragStart?.invoke(downRawX)
                                     dragRemX = 0f
                                     dragRemY = 0f
                                     emitDragDelta(totalDxPx, totalDyPx)
@@ -14477,6 +14490,7 @@ class MascotService : Service() {
         private const val EDGE_PEEK_SPEED_DP_PER_SEC = 1200 // 仮置き(sub 2206)
         private const val EDGE_PEEK_HIDE_AXIS_RATIO = 2f // 仮置き(sub 2206)
         private const val EDGE_PEEK_RESTORE_DISTANCE_DP = 24 // 仮置き(sub 2206)
+        private const val EDGE_PEEK_BOTTOM_MARGIN_DP = 8
         private const val EDGE_PEEK_EXCLUSION_HEIGHT_DP = 200 // Android の縦上限
 
         const val ACTION_REFRESH_TOP_FADE = "jp.hiromu.myuchan.mascot.REFRESH_TOP_FADE"
