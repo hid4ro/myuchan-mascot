@@ -45,7 +45,7 @@ internal enum class EdgePeekFlickFailure(val label: String) {
     DISPLACEMENT_AXIS("縦に動きすぎた"),
     OUTWARD_SPEED("外向きの速さが450dp/s未満"),
     VELOCITY_AXIS("離すときの縦方向の速さが大きい"),
-    TOUCH_DURATION("指を置いた時間が400msを超えた")
+    TOUCH_DURATION("指を置いた時間が500msを超えた")
 }
 
 internal fun shortOutwardPeekFlickFailure(
@@ -60,10 +60,10 @@ internal fun shortOutwardPeekFlickFailure(
     !startedAtSettledCorner -> EdgePeekFlickFailure.START_NOT_SETTLED
     !nearestCornerUnchanged -> EdgePeekFlickFailure.CORNER_CHANGED
     outwardDp < 4f -> EdgePeekFlickFailure.OUTWARD_DISTANCE
-    outwardDp < 2f * kotlin.math.abs(verticalDp) -> EdgePeekFlickFailure.DISPLACEMENT_AXIS
+    outwardDp < kotlin.math.abs(verticalDp) -> EdgePeekFlickFailure.DISPLACEMENT_AXIS
     outwardDpPerSec < EDGE_PEEK_FLICK_MIN_DP_PER_SEC -> EdgePeekFlickFailure.OUTWARD_SPEED
-    outwardDpPerSec < 2f * kotlin.math.abs(verticalDpPerSec) -> EdgePeekFlickFailure.VELOCITY_AXIS
-    elapsedMs > 400L -> EdgePeekFlickFailure.TOUCH_DURATION
+    outwardDpPerSec < kotlin.math.abs(verticalDpPerSec) -> EdgePeekFlickFailure.VELOCITY_AXIS
+    elapsedMs > 500L -> EdgePeekFlickFailure.TOUCH_DURATION
     else -> null
 }
 

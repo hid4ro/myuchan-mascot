@@ -10579,15 +10579,21 @@ class MascotService : Service() {
         corner in Prefs.CORNER_BOTTOM_RIGHT..Prefs.CORNER_TOP_LEFT
 
     private fun settledPeekCorner(downX: Float, fromBubble: Boolean = false): Int {
-        // Only a drag initiated inside the screen at a settled corner can hide the mascot.
-        val corner = currentCorner()
+        // Only a drag initiated inside the screen at (or arriving at) a corner can hide the mascot.
+        // v3.9.72: 隅へ滑り込んでいる途中や、数dpずれて止まっているときも隅にいる扱いにする
+        // （豆粒で払い直すと「掴んだだけ」になっていた）。
+        val sliding = cornerSlideAnimator != null
+        val corner = if (sliding && !slideTemporary && isPeekCorner(slideFinalCorner)) {
+            slideFinalCorner
+        } else currentCorner()
         val (cornerX, cornerY) = cornerPoint(corner)
+        val tolerance = dp(if (sliding) EDGE_PEEK_ARRIVING_TOLERANCE_DP else EDGE_PEEK_SETTLED_TOLERANCE_DP)
         val insetFromEdge = dp(1)
-        return if (isPeekCorner(corner) && cornerSlideAnimator == null &&
+        return if (isPeekCorner(corner) &&
             (!fromBubble || cornerIsTop(corner)) &&
             downX >= insetFromEdge && downX < screenWidthPx() - insetFromEdge &&
-            kotlin.math.abs(logicalX - cornerX) <= ARRIVAL_SETTLE_TOLERANCE_PX &&
-            kotlin.math.abs(logicalY - cornerY) <= ARRIVAL_SETTLE_TOLERANCE_PX
+            kotlin.math.abs(logicalX - cornerX) <= tolerance &&
+            kotlin.math.abs(logicalY - cornerY) <= tolerance
         ) corner else -1
     }
 
@@ -10611,7 +10617,7 @@ class MascotService : Service() {
             speed, flickVelocity.second / density, elapsedMs
         )
         val hidden = failure == null || shouldHideAfterLongDrag(dragStartedAtPeekCorner, longDragVelocity)
-        val result = if (hidden) "隠れた" else "不発（${checkNotNull(failure).label}）"
+        val result = if (hidden) "隠す処理を実行" else "不発（${checkNotNull(failure).label}）"
         val settled = if (startedSettled) "はい" else "いいえ"
         val diagnostic = "外向き ${outward.roundToInt()}dp・${elapsedMs}ms・速さ ${speed.roundToInt()}dp/s・" +
             "縦 ${vertical.roundToInt()}dp・開始 隅に静止=$settled → $result"
@@ -14365,7 +14371,9 @@ class MascotService : Service() {
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (state == GestureState.TOUCHING || state == GestureState.DRAGGING) {
+                    if (state == GestureState.TOUCHING || state == GestureState.DRAGGING ||
+                        state == GestureState.RESIZE_ARMED
+                    ) {
                         trackFlickMovement(event)
                     }
                     // v3.5.9: リリース速度の算出用サンプル（ドラッグ確定前後で記録）
@@ -14483,8 +14491,10 @@ class MascotService : Service() {
                     } else {
                         null
                     }
+                    // v3.9.72: タップ直後の払い（ダブルタップの構え中）も端隠しを先に試す。
                     val checkPeek = !isEdgePeeking && singlePointerBeforeUp &&
-                        (finishedState == GestureState.TOUCHING || finishedState == GestureState.DRAGGING)
+                        (finishedState == GestureState.TOUCHING || finishedState == GestureState.DRAGGING ||
+                            (finishedState == GestureState.RESIZE_ARMED && movedBeyondTapSlop))
                     val flickVelocity = if (checkPeek) flickTracker?.let { tracker ->
                         trackFlickMovement(event)
                         tracker.computeCurrentVelocity(1000)
@@ -14645,7 +14655,9 @@ class MascotService : Service() {
         private const val ACTION_REFRESH_BUBBLE_TOUCH = "jp.hiromu.myuchan.mascot.REFRESH_BUBBLE_TOUCH"
 
         private const val EDGE_PEEK_SPEED_DP_PER_SEC = 1200 // 仮置き(sub 2206)
-        private const val EDGE_PEEK_HIDE_AXIS_RATIO = 2f // 仮置き(sub 2206)
+        private const val EDGE_PEEK_HIDE_AXIS_RATIO = 1f // v3.9.72: 45度まで外向きとみなす
+        private const val EDGE_PEEK_SETTLED_TOLERANCE_DP = 12
+        private const val EDGE_PEEK_ARRIVING_TOLERANCE_DP = 48
         private const val EDGE_PEEK_RESTORE_DISTANCE_DP = 24 // 仮置き(sub 2206)
         private const val EDGE_PEEK_BOTTOM_MARGIN_DP = 8
         private const val EDGE_PEEK_EXCLUSION_HEIGHT_DP = 200 // Android の縦上限

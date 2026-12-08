@@ -50,20 +50,20 @@ class MascotArtworkGeometryTest {
         assertEquals(EdgePeekFlickFailure.OUTWARD_SPEED,
             shortOutwardPeekFlickFailure(true, true, 23f, 3f, 410f, 0f, 140L))
         assertEquals(EdgePeekFlickFailure.DISPLACEMENT_AXIS,
-            shortOutwardPeekFlickFailure(true, true, 8f, 5f, 600f, 50f, 40L))
+            shortOutwardPeekFlickFailure(true, true, 8f, 9f, 600f, 50f, 40L))
         assertEquals(EdgePeekFlickFailure.OUTWARD_DISTANCE,
             shortOutwardPeekFlickFailure(true, true, -8f, 1f, -600f, 0f, 40L))
         assertEquals(EdgePeekFlickFailure.OUTWARD_SPEED,
             shortOutwardPeekFlickFailure(true, true, 8f, 1f, -600f, 0f, 40L))
         assertEquals(EdgePeekFlickFailure.VELOCITY_AXIS,
-            shortOutwardPeekFlickFailure(true, true, 8f, 1f, 600f, -310f, 40L))
+            shortOutwardPeekFlickFailure(true, true, 8f, 1f, 600f, -650f, 40L))
     }
 
     @Test fun longSlowDragToEdgeDoesNotHide() {
         assertEquals(EdgePeekFlickFailure.OUTWARD_SPEED,
             shortOutwardPeekFlickFailure(true, true, 70f, 0f, 110f, 0f, 650L))
         assertEquals(EdgePeekFlickFailure.TOUCH_DURATION,
-            shortOutwardPeekFlickFailure(true, true, 70f, 0f, 500f, 0f, 401L))
+            shortOutwardPeekFlickFailure(true, true, 70f, 0f, 500f, 0f, 501L))
     }
 
     @Test fun shortPeekRequiresASettledStartAndTheSameNearestCorner() {
@@ -72,6 +72,8 @@ class MascotArtworkGeometryTest {
         assertEquals(EdgePeekFlickFailure.CORNER_CHANGED,
             shortOutwardPeekFlickFailure(true, false, 8f, 0f, 500f, 0f, 50L))
         assertNull(shortOutwardPeekFlickFailure(true, true, 4f, -2f, 450f, -225f, 400L))
+        // v3.9.72: 斜め45度までの払い（豆粒で親指が弧を描く）も隠す
+        assertNull(shortOutwardPeekFlickFailure(true, true, 20f, 18f, 700f, -650f, 480L))
     }
 
     @Test fun expandedCanvasKeepsNormalArtworkAtBothBottomCorners() {
