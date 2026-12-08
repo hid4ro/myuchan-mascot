@@ -1010,6 +1010,6 @@ class MainActivity : Activity() {
         const val STOP_FILL = 0xFFFDECF3.toInt()
         const val STOP_INK = 0xFF9C2A5C.toInt()
         const val STOP_ACCENT = 0xFFC2457C.toInt()
-        const val SETTINGS_MAX_SIZE = 180
+        const val SETTINGS_MAX_SIZE = Prefs.MAX_SIZE_DP
     }
 }

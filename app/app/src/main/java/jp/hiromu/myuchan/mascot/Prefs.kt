@@ -105,7 +105,7 @@ object Prefs {
      * 下限64dp のとき実表示は幅約57dp（概ね60dp級）になる。対応表は仕様書 12.3 参照。
      */
     const val MIN_SIZE_DP = 64
-    const val MAX_SIZE_DP = 320
+    const val MAX_SIZE_DP = 180
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)

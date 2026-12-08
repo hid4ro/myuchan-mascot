@@ -14291,7 +14291,7 @@ class MascotService : Service() {
          * v3.5.5: スライドリサイズのサイズ写像。DOWN 地点からの累積 dy のみの
          * 絶対写像で、指を戻せばサイズも戻る（レビュー §5.3）。上へ引く
          * （dy が負）ほど拡大する。範囲は Prefs の MIN/MAX に合わせる
-         * （レビュー文書の式は上限 400dp だが、Prefs.MAX_SIZE_DP = 320 が
+         * （レビュー文書の式は上限 400dp だが、Prefs.MAX_SIZE_DP（v3.9.71 から 180）が
          * アプリ全体の上限として既に運用されているため、そちらへ統一した）。
          */
         private fun sizeDpForDy(dyPx: Float): Int {

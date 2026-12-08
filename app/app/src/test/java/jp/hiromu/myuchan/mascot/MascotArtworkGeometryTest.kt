@@ -7,25 +7,30 @@ import org.junit.Test
 import kotlin.math.roundToInt
 
 class MascotArtworkGeometryTest {
-    @Test fun edgePeekFitsWholeFaceAtBothEdgesForEveryPresetAndMaximum() {
+    @Test fun edgePeekShowsOnlyTheInnerSideOfTheFaceAtBothEdges() {
         val screenWidth = 1080
-        for (density in listOf(1f, 2.625f, 3f)) {
-            for (sizeDp in listOf(64, 96, 128, 203)) {
+        val faceArt = IDLE_FACE_RIGHT - IDLE_FACE_LEFT
+        for (density in listOf(1f, 2.222f, 2.625f, 3f)) {
+            for (sizeDp in listOf(64, 96, 128, 180)) {
                 val width = (sizeDp * density).roundToInt()
                 val height = (width * ARTWORK_CANVAS_HEIGHT / ARTWORK_CANVAS_WIDTH).toInt()
                 val scale = minOf(width / ARTWORK_CANVAS_WIDTH, height / ARTWORK_CANVAS_HEIGHT)
                 val fitX = (width - ARTWORK_CANVAS_WIDTH * scale) / 2f
                 for (left in listOf(true, false)) {
                     val peek = edgePeekGeometry(width, height, left)
-                    assertTrue(peek.visibleWidth in 1 until width)
+                    assertTrue(peek.visibleWidth in 1 until width / 2)
                     val x = peek.bodyX(screenWidth, width, left) + peek.artworkOffsetX + fitX
-                    val faceLeft = x + (if (left) reflectArtworkX(IDLE_FACE_RIGHT) else IDLE_FACE_LEFT) * scale
-                    val faceRight = x + (if (left) reflectArtworkX(IDLE_FACE_LEFT) else IDLE_FACE_RIGHT) * scale
-                    val stripLeft = if (left) 0 else screenWidth - peek.visibleWidth
-                    val stripRight = if (left) peek.visibleWidth else screenWidth
-                    val margin = (faceRight - faceLeft) * 0.06f
-                    assertTrue(faceLeft - stripLeft >= margin - 0.001f)
-                    assertTrue(stripRight - faceRight >= margin - 0.001f)
+                    fun drawn(artX: Float) = x + (if (left) reflectArtworkX(artX) else artX) * scale
+                    val stripLeft = if (left) 0f else (screenWidth - peek.visibleWidth).toFloat()
+                    val stripRight = if (left) peek.visibleWidth.toFloat() else screenWidth.toFloat()
+                    val innerFaceEdge = drawn(IDLE_FACE_LEFT)
+                    val faceMiddle = drawn(IDLE_FACE_LEFT + faceArt / 2f)
+                    // 顔の内側の端は帯の中に少し余白を持って入り、顔の外側は画面の外へ出る
+                    assertTrue(innerFaceEdge > stripLeft && innerFaceEdge < stripRight)
+                    assertTrue(faceMiddle > stripLeft && faceMiddle < stripRight)
+                    val outerFaceEdge = drawn(IDLE_FACE_RIGHT)
+                    assertTrue(outerFaceEdge < 0f || outerFaceEdge > screenWidth)
+                    assertTrue(if (left) innerFaceEdge > faceMiddle else innerFaceEdge < faceMiddle)
                 }
             }
         }

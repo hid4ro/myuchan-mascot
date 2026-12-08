@@ -11,7 +11,11 @@ internal fun reflectArtworkX(x: Float): Float = ARTWORK_CANVAS_WIDTH - x
 // Horizontal face envelope of anim_idle_main on the 780 x 779 canvas.
 internal const val IDLE_FACE_LEFT = 185f
 internal const val IDLE_FACE_RIGHT = 575f
-private const val EDGE_PEEK_FACE_MARGIN_RATIO = 0.06f
+// v3.9.71: 端に隠れたときは顔の内側（画面の中央寄り）だけを見せる。
+// 顔の幅に対する割合で、顔の内側の端より少し外から、顔の 55% までを見せる。
+// 残り（顔の外側半分と胴体の大半）は画面の外へ出す。
+internal const val EDGE_PEEK_SHOW_BEFORE_FACE = 0.08f
+internal const val EDGE_PEEK_SHOW_FACE_RATIO = 0.55f
 
 internal data class EdgePeekGeometry(val visibleWidth: Int, val artworkOffsetX: Float) {
     fun bodyX(screenWidth: Int, bodyWidth: Int, leftEdge: Boolean): Int =
@@ -21,10 +25,13 @@ internal data class EdgePeekGeometry(val visibleWidth: Int, val artworkOffsetX: 
 internal fun edgePeekGeometry(bodyWidth: Int, bodyHeight: Int, leftEdge: Boolean): EdgePeekGeometry {
     val scale = minOf(bodyWidth / ARTWORK_CANVAS_WIDTH, bodyHeight / ARTWORK_CANVAS_HEIGHT)
     val fitX = (bodyWidth - ARTWORK_CANVAS_WIDTH * scale) / 2f
-    val faceWidth = (IDLE_FACE_RIGHT - IDLE_FACE_LEFT) * scale
-    val visibleWidth = ceil(faceWidth * (1f + 2f * EDGE_PEEK_FACE_MARGIN_RATIO)).toInt()
-    val faceCenter = (IDLE_FACE_LEFT + IDLE_FACE_RIGHT) / 2f
-    val drawnCenter = fitX + (if (leftEdge) reflectArtworkX(faceCenter) else faceCenter) * scale
+    val faceArtWidth = IDLE_FACE_RIGHT - IDLE_FACE_LEFT
+    // 元の向きの素材での見せる範囲（左端では反転して描くので、同じ範囲が内側に来る）
+    val shownLeft = IDLE_FACE_LEFT - faceArtWidth * EDGE_PEEK_SHOW_BEFORE_FACE
+    val shownRight = IDLE_FACE_LEFT + faceArtWidth * EDGE_PEEK_SHOW_FACE_RATIO
+    val visibleWidth = ceil((shownRight - shownLeft) * scale).toInt().coerceAtLeast(1)
+    val shownCenter = (shownLeft + shownRight) / 2f
+    val drawnCenter = fitX + (if (leftEdge) reflectArtworkX(shownCenter) else shownCenter) * scale
     val stripCenter = if (leftEdge) bodyWidth - visibleWidth / 2f else visibleWidth / 2f
     return EdgePeekGeometry(visibleWidth, stripCenter - drawnCenter)
 }
