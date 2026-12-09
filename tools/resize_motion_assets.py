@@ -6,12 +6,16 @@ Frame count and every frame duration are kept, so the duration tables in
 MascotService.kt stay valid. The app scales by the drawable's intrinsic
 size (applyLayerMatrix), so no geometry changes are needed.
 
-usage: python3 resize_motion_assets.py <in_dir> <out_dir>
+usage: python3 -m tools.resize_motion_assets <in_dir> <out_dir>
 """
+import json
 import os
+from pathlib import Path
 import sys
 
 from PIL import Image
+
+from tools.motion_pack import MANIFEST, expected_filenames, fix_typing
 
 WIDTH, HEIGHT = 600, 599
 QUALITY = 80
@@ -30,7 +34,9 @@ def frames_of(path):
 def main(src, dst):
     os.makedirs(dst, exist_ok=True)
     names = sorted(os.listdir(src))
-    assert len(names) == 72, len(names)
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    if set(names) != expected_filenames(manifest):
+        raise ValueError("master archive must contain the 72 canonical filenames only")
     before = after = 0
     for name in names:
         path = os.path.join(src, name)
@@ -51,6 +57,7 @@ def main(src, dst):
         print(f"{name}: {len(frames)} frames, {sum(durations)} ms, "
               f"{os.path.getsize(path):,} -> {os.path.getsize(out):,}")
     print(f"total {before:,} -> {after:,} bytes")
+    fix_typing(Path(dst))
 
 
 if __name__ == "__main__":

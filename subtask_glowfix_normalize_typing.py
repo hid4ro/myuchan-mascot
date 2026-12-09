@@ -72,15 +72,31 @@ def read_durations(path: str) -> list:
 
 
 def transform(frame: Image.Image) -> Image.Image:
-    arr = np.asarray(frame).astype(np.float32)  # HxWx4 RGBA
+    def resize(channel: Image.Image) -> Image.Image:
+        if frame.size == (CANVAS_W, CANVAS_H):
+            scaled = channel.resize((NEW_W, NEW_H), Image.Resampling.LANCZOS)
+            placed = Image.new("F", frame.size)
+            placed.paste(scaled, (DX, DY))
+            return placed
+
+        # Fractional offsets in the 600×599 pack, in the same reference canvas.
+        width, height = frame.size
+        dx, dy = DX * width / CANVAS_W, DY * height / CANVAS_H
+        pad = 80
+        padded = Image.new("F", (width + 2 * pad, height + 2 * pad))
+        padded.paste(channel, (pad, pad))
+        box = (
+            pad - dx / SCALE, pad - dy / SCALE,
+            pad + (width - dx) / SCALE, pad + (height - dy) / SCALE,
+        )
+        return padded.resize(frame.size, Image.Resampling.LANCZOS, box=box)
+
+    arr = np.asarray(frame, dtype=np.float32)  # HxWx4 RGBA
     alpha = arr[:, :, 3:4]
     pm = np.concatenate([arr[:, :, :3] * (alpha / 255.0), alpha], axis=2)
     chans = []
     for c in range(4):
-        ch = Image.fromarray(pm[:, :, c], mode="F").resize(
-            (NEW_W, NEW_H), Image.LANCZOS
-        )
-        chans.append(np.asarray(ch))
+        chans.append(np.asarray(resize(Image.fromarray(pm[:, :, c]))))
     pm2 = np.stack(chans, axis=2)
     a2 = pm2[:, :, 3]
     out = np.zeros_like(pm2)
@@ -89,19 +105,33 @@ def transform(frame: Image.Image) -> Image.Image:
     rgb[mask] = np.clip(pm2[:, :, :3][mask] * (255.0 / a2[mask, None]), 0, 255)
     out[:, :, :3] = rgb
     out[:, :, 3] = np.clip(a2, 0, 255)
-    scaled = Image.fromarray(out.round().astype(np.uint8), mode="RGBA")
-    canvas = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
-    canvas.alpha_composite(scaled, (DX, DY))
-    return canvas
+    return Image.fromarray(out.round().astype(np.uint8))
 
 
-def main() -> None:
-    src_path = sys.argv[1] if len(sys.argv) > 1 else SRC
-    dst_path = sys.argv[2] if len(sys.argv) > 2 else DST
+def normalize_typing(src_path, dst_path) -> None:
     durs = read_durations(src_path)
-    src = Image.open(src_path)
+    with Image.open(src_path) as src:
+        width, height = src.size
+        if src.size not in {(CANVAS_W, CANVAS_H), (600, 599)}:
+            raise ValueError(f"unexpected typing canvas: {src.size}")
+        anmf_chunks = encode_frames(src, durs)
+
+    vp8x_payload = (
+        bytes([0x12]) + b"\x00\x00\x00" +
+        (width - 1).to_bytes(3, "little") +
+        (height - 1).to_bytes(3, "little")
+    )
+    anim_payload = b"\x00\x00\x00\x00" + struct.pack("<H", 0)  # bg=0, loop=0
+    body = b"WEBP" + chunk(b"VP8X", vp8x_payload) + chunk(b"ANIM", anim_payload) + b"".join(anmf_chunks)
+    out = b"RIFF" + struct.pack("<I", len(body)) + body
+    with open(dst_path, "wb") as f:
+        f.write(out)
+    print(f"wrote {dst_path}: {len(out)} bytes")
+
+
+def encode_frames(src: Image.Image, durs: list[int]) -> list[bytes]:
     n = src.n_frames
-    assert src.size == (CANVAS_W, CANVAS_H), src.size
+    width, height = src.size
     assert len(durs) == n, (len(durs), n)
     print(f"source: {src.size}, {n} frames, durations total={sum(durs)}ms")
 
@@ -118,8 +148,8 @@ def main() -> None:
         header = (
             (0).to_bytes(3, "little") +
             (0).to_bytes(3, "little") +
-            (CANVAS_W - 1).to_bytes(3, "little") +
-            (CANVAS_H - 1).to_bytes(3, "little") +
+            (width - 1).to_bytes(3, "little") +
+            (height - 1).to_bytes(3, "little") +
             durs[i].to_bytes(3, "little") +
             bytes([0x02])  # dispose=0, blend bit=1 (上書き)
         )
@@ -127,18 +157,13 @@ def main() -> None:
         if i % 60 == 0:
             print(f"  frame {i} done")
 
-    vp8x_payload = (
-        bytes([0x12]) + b"\x00\x00\x00" +
-        (CANVAS_W - 1).to_bytes(3, "little") +
-        (CANVAS_H - 1).to_bytes(3, "little")
-    )
-    anim_payload = b"\x00\x00\x00\x00" + struct.pack("<H", 0)  # bg=0, loop=0
-    body = (b"WEBP" + chunk(b"VP8X", vp8x_payload) +
-            chunk(b"ANIM", anim_payload) + b"".join(anmf_chunks))
-    out = b"RIFF" + struct.pack("<I", len(body)) + body
-    with open(dst_path, "wb") as f:
-        f.write(out)
-    print(f"wrote {dst_path}: {len(out)} bytes")
+    return anmf_chunks
+
+
+def main() -> None:
+    src_path = sys.argv[1] if len(sys.argv) > 1 else SRC
+    dst_path = sys.argv[2] if len(sys.argv) > 2 else DST
+    normalize_typing(src_path, dst_path)
 
 
 if __name__ == "__main__":
