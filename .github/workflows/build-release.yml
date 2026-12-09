@@ -32,6 +32,14 @@ on:
         description: "600pxの素材を作って公開する（APKは作らない）"
         type: boolean
         default: false
+      repack_from_commit:
+        description: "既存600pxパックのマニフェストを持つコミットSHA（指定時はそのパックを補正）"
+        type: string
+        required: false
+      publish_apk:
+        description: "署名の一致を確認したAPKをアプリのリリースに公開する"
+        type: boolean
+        default: false
 
 jobs:
   # Downscale the assets-ci masters and publish a verified stored ZIP
@@ -49,23 +57,42 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          REPACK_FROM_COMMIT: ${{ inputs.repack_from_commit }}
         run: |
           set -euo pipefail
-          tag="motion-assets-600-run-${GITHUB_RUN_ID}"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "ERROR: release $tag already exists." >&2
-            exit 1
-          fi
           mkdir -p /tmp/src /tmp/in /tmp/out
-          gh release download assets-ci --repo "$GITHUB_REPOSITORY" \
-            --pattern "drawable-nodpi-assets.zip" --dir /tmp/src
-          echo "495c3a6e74c4044cda41fd8d39453cfc1348ea77de84e8859df2910f67b2de72  /tmp/src/drawable-nodpi-assets.zip" | sha256sum --check -
-          unzip -q /tmp/src/drawable-nodpi-assets.zip -d /tmp/in
+          prefix="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download"
+          manifest="app/app/src/main/assets/motion_pack.json"
+          tag="motion-assets-600-run-${GITHUB_RUN_ID}"
           python3 -m pip install --quiet "pillow==13.0.0" "numpy==2.3.5"
           python3 -m unittest tools.test_motion_pack
-          python3 -m tools.resize_motion_assets /tmp/in /tmp/out
-          python3 -m tools.motion_pack build /tmp/out /tmp/motion-assets-600.zip /tmp/motion_pack.json \
-            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/motion-assets-600.zip"
+          if [[ -n "$REPACK_FROM_COMMIT" ]]; then
+            [[ "$REPACK_FROM_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+            git fetch --no-tags --depth=1 origin "$REPACK_FROM_COMMIT"
+            git show "FETCH_HEAD:$manifest" > /tmp/source-manifest.json
+            old_url="$(jq -er '.url' /tmp/source-manifest.json)"
+            output_url="$(jq -er '.url' "$manifest")"
+            pattern='^([[:alnum:]._-]+)/motion-assets-600\.zip$'
+            [[ "$old_url" == "$prefix/"* && "${old_url#"$prefix/"}" =~ $pattern ]]
+            old_tag="${BASH_REMATCH[1]}"
+            [[ "$output_url" == "$prefix/"* && "${output_url#"$prefix/"}" =~ $pattern ]]
+            tag="${BASH_REMATCH[1]}"
+            [[ "$old_tag" != "$tag" ]]
+            gh release download "$old_tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern "motion-assets-600.zip" --dir /tmp/src
+            python3 -m tools.motion_pack repack /tmp/src/motion-assets-600.zip \
+              /tmp/motion-assets-600.zip /tmp/motion_pack.json "$output_url" \
+              --manifest /tmp/source-manifest.json
+            cmp "$manifest" /tmp/motion_pack.json
+          else
+            gh release download assets-ci --repo "$GITHUB_REPOSITORY" \
+              --pattern "drawable-nodpi-assets.zip" --dir /tmp/src
+            echo "495c3a6e74c4044cda41fd8d39453cfc1348ea77de84e8859df2910f67b2de72  /tmp/src/drawable-nodpi-assets.zip" | sha256sum --check -
+            unzip -q /tmp/src/drawable-nodpi-assets.zip -d /tmp/in
+            python3 -m tools.resize_motion_assets /tmp/in /tmp/out
+            python3 -m tools.motion_pack build /tmp/out /tmp/motion-assets-600.zip /tmp/motion_pack.json \
+              "$prefix/$tag/motion-assets-600.zip"
+          fi
           gh release create "$tag" /tmp/motion-assets-600.zip /tmp/motion_pack.json \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "$tag（600px素材）" \
@@ -291,3 +318,43 @@ jobs:
           name: myuchan-mascot-signed
           path: app/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+
+  publish-apk:
+    if: ${{ inputs.publish_apk && !inputs.publish_600_assets }}
+    needs: build-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: myuchan-mascot-signed
+          path: /tmp/signed
+
+      - name: Publish the signed APK
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^versionName=//p' version.properties)"
+          version_code="$(sed -n 's/^versionCode=//p' version.properties)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$version_code" =~ ^[0-9]+$ ]]
+          tag="v$version"
+          flat="${version//./}"
+          apks=(/tmp/signed/*.apk)
+          [[ ${#apks[@]} -eq 1 && -f "${apks[0]}" ]]
+          aapt="$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -n 1)"
+          metadata="$("$aapt" dump badging "${apks[0]}")"
+          [[ "$metadata" == *"versionCode='$version_code' versionName='$version'"* ]]
+          apk="/tmp/myuchan_mascot_v$flat.apk"
+          cp "${apks[0]}" "$apk"
+          notes=(--generate-notes)
+          if [[ -f "docs/delivery_v$flat.md" ]]; then
+            notes=(--notes-file "docs/delivery_v$flat.md")
+          fi
+          gh release create "$tag" "$apk" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$tag" "${notes[@]}"
