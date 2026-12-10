@@ -6,8 +6,19 @@ Frame count and every frame duration are kept, so the duration tables in
 MascotService.kt stay valid. The app scales by the drawable's intrinsic
 size (applyLayerMatrix), so no geometry changes are needed.
 
+v3.9.73: v3.9.69 の 600 パックは assets-ci の drawable-nodpi-assets.zip
+（2026-11-29 公開）を入力にしたが、その中の anim_browser_typing は
+v3.9.34 の正規化（subtask_glowfix_normalize_typing.py、2026-12-05）より
+前の素材だった。そのため 600 パックのタイピングだけ約13%大きく、足元が
+落ちていた。正規化前の素材を入力に渡したら止める（STALE_INPUTS）。
+入力には正規化後の 780 素材（sha256 713607a8…、assets-manifest.sha256 の値）を
+使うか、600 パックのタイピングだけを tools/normalize_typing_600.py で直す。
+作ったら tools/check_motion_bounds.py --dir <out_dir> で VISUAL_BOUNDS と
+突き合わせる。
+
 usage: python3 resize_motion_assets.py <in_dir> <out_dir>
 """
+import hashlib
 import os
 import sys
 
@@ -15,6 +26,11 @@ from PIL import Image
 
 WIDTH, HEIGHT = 600, 599
 QUALITY = 80
+# 入力に使ってはいけない素材（正規化前の版）の sha256
+STALE_INPUTS = {
+    "anim_browser_typing.webp":
+        "79f0a678fc04c794c37638d025fda484795ac8f4272380d7f9b875f75beb4a6f",
+}
 
 
 def frames_of(path):
@@ -31,6 +47,13 @@ def main(src, dst):
     os.makedirs(dst, exist_ok=True)
     names = sorted(os.listdir(src))
     assert len(names) == 72, len(names)
+    for name, stale in STALE_INPUTS.items():
+        path = os.path.join(src, name)
+        if os.path.exists(path) and \
+                hashlib.sha256(open(path, "rb").read()).hexdigest() == stale:
+            raise SystemExit(
+                f"{name} は正規化前の素材（sha256 {stale[:8]}…）。"
+                "正規化後の素材に差し替えてから流すこと")
     before = after = 0
     for name in names:
         path = os.path.join(src, name)
