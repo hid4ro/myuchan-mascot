@@ -8535,8 +8535,13 @@ class MascotService : Service() {
                 // 止まる（例: リリース終了直後、takeA のデコード完了
                 // 前に対応待ちが解けたケース）。この経路では再始動せず、
                 // 最新の状態プールへの切替を進める。
-                if (current === completedReleaseDrawable ||
-                    (current != null && abortedReleaseDrawables.contains(current))
+                // v3.9.73: 隠す直前にリリース素材をレイヤーから外した
+                // 場合（hideReleaseFramesForPeek）は、レイヤーが空のまま
+                // ここへ来る。再生し直す素材が無く、終了通知も来ないため、
+                // 何もしないと空のまま止まる。同じく最新の状態プールへ
+                // 切り替える。
+                if (current == null || current === completedReleaseDrawable ||
+                    abortedReleaseDrawables.contains(current)
                 ) {
                     Log.d(
                         "AnimState",
@@ -9216,6 +9221,25 @@ class MascotService : Service() {
      *   いたが、受理経路と後始末を揃えるためこちらへ移した）
      */
     private fun completeReleaseToStatePool() {
+        closeReleasePlayback()
+        // v3.9.22 (subtask 1050): 保留中の到着リリースがあれば、状態
+        // プールへの切り替えより先にそちらを再生する（切り替えは次の
+        // リリースの終了まで待つ。到着処理中は到着側の末尾に任せる）。
+        if (!arrivalFinishInProgress && tryConsumePendingArrivalRelease()) {
+            return
+        }
+        val (key, pool) = resolveAnimPool()
+        pendingPoolKey = null
+        pendingPool = emptyList()
+        switchAnimPool(key, pool)
+    }
+
+    /**
+     * v3.9.73: リリース再生の後始末（completeReleaseToStatePool から
+     * 切り出し、隠す直前の打ち切り finishReleaseForPeek と共用する）。
+     * 状態プールへの切り替えと到着リリースの扱いは呼び出し側が決める。
+     */
+    private fun closeReleasePlayback() {
         // v3.9.20 (subtask 948): 復帰が確定した時点で、到着まで保留した
         // 復帰判定の印は役目を終える
         releaseRecoveryDeferred = false
@@ -9231,16 +9255,6 @@ class MascotService : Service() {
         currentReleaseArrivalId = 0L
         // v3.6.1: 離しモーションが終わったらアイドル扱いに戻る
         updateTopFade()
-        // v3.9.22 (subtask 1050): 保留中の到着リリースがあれば、状態
-        // プールへの切り替えより先にそちらを再生する（切り替えは次の
-        // リリースの終了まで待つ。到着処理中は到着側の末尾に任せる）。
-        if (!arrivalFinishInProgress && tryConsumePendingArrivalRelease()) {
-            return
-        }
-        val (key, pool) = resolveAnimPool()
-        pendingPoolKey = null
-        pendingPool = emptyList()
-        switchAnimPool(key, pool)
     }
 
     /**
@@ -10712,11 +10726,126 @@ class MascotService : Service() {
             it.scaleX = 1f
             it.scaleY = 1f
         }
+        // v3.9.73: リリース中に隠すと、隠れたあともリリース素材が通常の窓で
+        // 最後まで流れ、縮んで見えていた（refreshAnimState は行き先を
+        // 「保留」に入れるだけで、リリース素材の終わりまで切り替わらず、
+        // completeReleaseToStatePool の後始末も通らなかった）。
+        // 順番は「リリースを終わらせて状態プールへ切り替える → 窓を通常へ
+        // 戻す → 隠す」。リリース素材は拡大枠の行列でしか正しい大きさに
+        // ならないため、窓を戻す前に画面から外す。
+        // 再び掴んでから払った場合（DRAGGING のままプールがリリース）も
+        // 同じ扱いにする。
+        if (dragPhase == DragPhase.RELEASE || animPoolKey == POOL_KEY_DRAG_RELEASE) {
+            finishReleaseForPeek()
+        } else {
+            // リリースは終わっているが、状態素材へのフェードの下にまだ
+            // リリース素材が残っている場合の分（リリース中でなければ何もしない）
+            hideReleaseFramesForPeek()
+        }
         exitReleaseExpanded()
         dragPhase = DragPhase.NONE
         setEdgePeek(corner)
         refreshAnimState()
         updateImeFade()
+    }
+
+    /**
+     * v3.9.73: 隠す直前に、進行中のリリースをその場で終わらせる。
+     * 後始末は completeReleaseToStatePool と同じ（closeReleasePlayback）:
+     * 見張りの解除、終了済みリリースとしての記録（completedReleaseDrawable）、
+     * 再生中の記録（releasePlayDrawable）と到着識別子の解除、dragPhase の解除。
+     * そのうえで状態プールへ短いフェード（RELEASE_FADE_MS）で即時に切り替える。
+     *
+     * 遅れて届くものの棄却:
+     * - 旧リリースの終了通知・見張り: 素材はレイヤーから外す
+     *   （hideReleaseFramesForPeek）ため、onAnimFinished と見張りの
+     *   「現行レイヤーの素材と同一か」の判定で棄却される。加えて
+     *   completedReleaseDrawable に入れてあるので、RELEASE でない間は
+     *   onAnimFinished の冒頭ガードでも棄却される。見張りは
+     *   disarmAnimWatchdogFor で無効化し、離し素材の見張りは世代
+     *   （releasePlayGeneration）照合も持つ。
+     * - デコード待ち（ケース2・先読み待ち）の結果とタイムアウト:
+     *   switchAnimPool が animGen を進め、dragPhase も RELEASE でなくなる
+     *   ため、applyCase2Drawable と各タイムアウトの世代照合で棄却される
+     *   （届いた素材は止めて捨てる）。
+     *
+     * 保留中の到着リリース（pendingArrivalRelease）は流さず、捨てる。
+     * - 隠れている間に到着モーションが始まると、同じ「縮んだリリース」が
+     *   また起きる（tryConsumePendingArrivalRelease も isEdgePeeking の
+     *   間は流さない）。
+     * - 隠れるのをやめたときまで残すと、到着した瞬間から時間が経った
+     *   無関係な場面で到着モーションが流れる（subtask 1079 で避けた
+     *   「後の無関係な操作で再生される」と同じ形）。到着の合図としての
+     *   意味はもう無い。掴み直したときに保留を捨てる（onDragStarted）
+     *   のと同じ考え方。
+     */
+    private fun finishReleaseForPeek() {
+        Log.d(
+            "ReleasePlay",
+            "finish for edge peek gen=$releasePlayGeneration phase=$dragPhase" +
+                " pool=$animPoolKey at=${SystemClock.uptimeMillis()}"
+        )
+        closeReleasePlayback()
+        if (pendingArrivalRelease != null) {
+            Log.d(
+                "ArrivalRelease",
+                "drop queued arrival release: edge peek" +
+                    " id=${pendingArrivalRelease?.arrivalId}"
+            )
+            pendingArrivalRelease = null
+        }
+        // 縮んだリリースを1フレームも出さないため、切替の前に画面から外す
+        hideReleaseFramesForPeek()
+        val (key, pool) = resolveAnimPool()
+        pendingPoolKey = null
+        pendingPool = emptyList()
+        switchAnimPool(key, pool, RELEASE_FADE_MS)
+    }
+
+    /**
+     * v3.9.73: 窓を通常の大きさへ戻す前に、画面に見えているリリース素材を
+     * 外す。リリース素材は拡大枠の行列（RELEASE_UNIFORM_SCALE）で描く前提で、
+     * 通常枠の行列で描くと縮んで見える。
+     * - フェード中で、どちらかのレイヤーにリリース素材が見えているなら、
+     *   フェードをその場で畳む（completeStateFade が入ってくる側だけを
+     *   残し、もう一方を GONE＋stop する）。リリースの終わりで状態素材へ
+     *   フェードしている最中なら、これで状態素材だけが残る。
+     * - 残ったレイヤー自体がリリース素材なら、レイヤーから外して止める。
+     *   次の素材（switchAnimPool の非同期デコード）が届くまで本体は空に
+     *   なり、届いたら短いフェードで出る。縮んだリリースを見せるより、
+     *   デコードの間だけ空になるほうを選ぶ。
+     * リリース素材が見えていなければ何もしない（これまでと同じ動き）。
+     */
+    private fun hideReleaseFramesForPeek() {
+        val releaseVisible = layerViews.indices.any { idx ->
+            layerViews[idx]?.visibility == View.VISIBLE &&
+                layerAssetIds[idx] in DRAG_RELEASE_POOL
+        }
+        if (!releaseVisible) return
+        if (stateFadeInProgress) {
+            // cancel で completeStateFade が同期的に走る（世代照合つき）。
+            // 届かなかった場合の保険として直接も畳む。
+            stateFadeAnimator?.cancel()
+            if (stateFadeInProgress) completeStateFade(stateFadeGen)
+        }
+        val idx = currentLayerIdx
+        val layer = layerViews[idx] ?: return
+        if (layerAssetIds[idx] !in DRAG_RELEASE_POOL) return
+        val drawable = layer.drawable
+        // 先にレイヤーから外してから止める。stop() 由来の終了通知が
+        // 同期・非同期のどちらで届いても、onAnimFinished の「現行
+        // レイヤーの素材と同一か」の判定で棄却される。
+        layer.setImageDrawable(null)
+        layerAssetIds[idx] = 0
+        currentAssetRes = 0
+        if (drawable != null) {
+            disarmAnimWatchdogFor(drawable)
+            if (finishedDrawable === drawable) finishedDrawable = null
+            abortedReleaseDrawables.remove(drawable)
+            (drawable as? AnimatedImageDrawable)?.stop()
+        }
+        // 判定枠をリリース素材の分から戻す
+        layoutGestureView()
     }
 
     private fun onDragFinished() {
