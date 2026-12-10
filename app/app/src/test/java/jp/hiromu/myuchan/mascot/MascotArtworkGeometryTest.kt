@@ -19,7 +19,7 @@ class MascotArtworkGeometryTest {
                 for (left in listOf(true, false)) {
                     val peek = edgePeekGeometry(width, height, left)
                     assertTrue(peek.visibleWidth in 1 until width / 2)
-                    val x = peek.bodyX(screenWidth, width, left) + peek.artworkOffsetX + fitX
+                    val x = peek.bodyX(screenWidth) + peek.artworkOffsetX + fitX
                     fun drawn(artX: Float) = x + (if (left) reflectArtworkX(artX) else artX) * scale
                     val stripLeft = if (left) 0f else (screenWidth - peek.visibleWidth).toFloat()
                     val stripRight = if (left) peek.visibleWidth.toFloat() else screenWidth.toFloat()
@@ -32,6 +32,45 @@ class MascotArtworkGeometryTest {
                     assertTrue(outerFaceEdge < 0f || outerFaceEdge > screenWidth)
                     assertTrue(if (left) innerFaceEdge > faceMiddle else innerFaceEdge < faceMiddle)
                 }
+            }
+        }
+    }
+
+    @Test fun edgePeekCoversReachingArtworkAndKeepsTheTouchStrip() {
+        val screenWidth = 1080
+        // anim_work_main, anim_cat_delivery, anim_cat_trivia, anim_work_tailgaze
+        val motionLeftEdges = listOf(0.0013f, 0.0026f, 0.0397f, 0.05f)
+        val motionLeft = motionLeftEdges.min()
+        for (width in listOf(31, 64, 179, 180, 472, 540)) {
+            val height = (width * ARTWORK_CANVAS_HEIGHT / ARTWORK_CANVAS_WIDTH).toInt()
+            val glow = kotlin.math.ceil(width * 12.0 / 180.0).toInt()
+            val scale = height / ARTWORK_CANVAS_HEIGHT
+            val fitX = (width - ARTWORK_CANVAS_WIDTH * scale) / 2f
+            val left = edgePeekGeometry(width, height, true)
+            val right = edgePeekGeometry(width, height, false)
+            val overhang = right.innerOverhang(motionLeft)
+            assertTrue(overhang > 0)
+            assertEquals(overhang, left.innerOverhang(motionLeft))
+            assertEquals(0, right.innerOverhang(0.25f))
+            assertEquals(0, left.innerOverhang(0.25f))
+            for ((leftEdge, peek) in listOf(true to left, false to right)) {
+                val bodyX = peek.bodyX(screenWidth)
+                assertEquals(if (leftEdge) 0 else screenWidth, bodyX + peek.screenCutX)
+                val hitLeft = bodyX + peek.touchBandLeft(glow)
+                val hitWidth = peek.visibleWidth + glow
+                assertEquals(if (leftEdge) 0 else screenWidth - hitWidth, hitLeft)
+                val drawingInner = bodyX + if (leftEdge) width + overhang + glow else -overhang - glow
+                for (normalized in motionLeftEdges) {
+                    val artX = normalized * ARTWORK_CANVAS_WIDTH
+                    val drawn = bodyX + peek.artworkOffsetX + fitX +
+                        (if (leftEdge) reflectArtworkX(artX) else artX) * scale
+                    assertTrue(if (leftEdge) drawingInner >= drawn + glow else drawingInner <= drawn - glow)
+                    if (normalized == motionLeft) {
+                        val covered = if (leftEdge) drawingInner - drawn else drawn - drawingInner
+                        assertTrue(covered < glow + 1.001f)
+                    }
+                }
+                assertTrue(if (leftEdge) drawingInner > hitLeft + hitWidth else drawingInner < hitLeft)
             }
         }
     }

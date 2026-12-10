@@ -17,9 +17,25 @@ internal const val IDLE_FACE_RIGHT = 575f
 internal const val EDGE_PEEK_SHOW_BEFORE_FACE = 0.08f
 internal const val EDGE_PEEK_SHOW_FACE_RATIO = 0.55f
 
-internal data class EdgePeekGeometry(val visibleWidth: Int, val artworkOffsetX: Float) {
-    fun bodyX(screenWidth: Int, bodyWidth: Int, leftEdge: Boolean): Int =
+internal data class EdgePeekGeometry(
+    val visibleWidth: Int,
+    val artworkOffsetX: Float,
+    private val artworkScale: Float,
+    private val shownCenter: Float,
+    private val bodyWidth: Int,
+    private val leftEdge: Boolean
+) {
+    val screenCutX: Int get() = if (leftEdge) bodyWidth - visibleWidth else visibleWidth
+
+    fun bodyX(screenWidth: Int): Int =
         if (leftEdge) visibleWidth - bodyWidth else screenWidth - visibleWidth
+
+    fun touchBandLeft(glowMargin: Int): Int = if (leftEdge) screenCutX else -glowMargin
+
+    // Each edge shows the same side of the unmirrored artwork.
+    fun innerOverhang(motionLeft: Float): Int =
+        ceil((shownCenter - motionLeft * ARTWORK_CANVAS_WIDTH) * artworkScale - visibleWidth / 2f)
+            .toInt().coerceAtLeast(0)
 }
 
 internal fun edgePeekGeometry(bodyWidth: Int, bodyHeight: Int, leftEdge: Boolean): EdgePeekGeometry {
@@ -33,7 +49,7 @@ internal fun edgePeekGeometry(bodyWidth: Int, bodyHeight: Int, leftEdge: Boolean
     val shownCenter = (shownLeft + shownRight) / 2f
     val drawnCenter = fitX + (if (leftEdge) reflectArtworkX(shownCenter) else shownCenter) * scale
     val stripCenter = if (leftEdge) bodyWidth - visibleWidth / 2f else visibleWidth / 2f
-    return EdgePeekGeometry(visibleWidth, stripCenter - drawnCenter)
+    return EdgePeekGeometry(visibleWidth, stripCenter - drawnCenter, scale, shownCenter, bodyWidth, leftEdge)
 }
 
 internal const val EDGE_PEEK_FLICK_MIN_DP_PER_SEC = 450f

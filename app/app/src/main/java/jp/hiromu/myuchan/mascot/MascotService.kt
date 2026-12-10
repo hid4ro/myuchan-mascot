@@ -30,6 +30,7 @@ import android.graphics.drawable.Animatable2
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
+import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -49,6 +50,7 @@ import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
 import android.view.ViewConfiguration
 import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -720,6 +722,8 @@ class MascotService : Service() {
 
     // --- v2.6: 判定ビュー（表示窓の中の子ビュー。当たり矩形の範囲だけを占める） ---
     private var touchView: MascotTouchView? = null
+    private var peekTouchWindow: FrameLayout? = null
+    private var bodyTouchBlockedByIme = false
 
     // --- 単一窓の形状管理（v2.6 で導入、v2.6.2 で本体窓＝表示枠のみに変更） ---
     /**
@@ -4436,6 +4440,8 @@ class MascotService : Service() {
         releaseExpandedFrameH = 0
         // subtask 1621: リサイズマスクの復帰予約も一緒に取り消す
         cancelResizeAlphaMask()
+        removePeekTouchWindow()
+        bodyTouchBlockedByIme = false
         rootView?.let {
             it.animate().cancel()
             try {
@@ -4471,8 +4477,6 @@ class MascotService : Service() {
         touchView = null
     }
 
-    // （v2.6: 判定ビューは表示窓の子ビューのため、専用ウィンドウの片付けは不要になった）
-
     /**
      * v2.3: 消滅トランジション付きでオーバーレイを片付ける（退避・抑制入り用）。
      * コンテナ（rootView）自体へフェードアウト＋わずかなスケールダウン（160ms）を掛け、
@@ -4507,6 +4511,7 @@ class MascotService : Service() {
         if (bubbleView != null) hideSpeechBubble(FADE_OUT_MS) else removeBubbleView()
         hideBrowserTextWindowAnimated(FADE_OUT_MS)
         touchView?.isEnabled = false
+        updatePeekTouchVisibility()
         view.animate().cancel()
         // 開始値は animator 起動前に設定する
         view.alpha = 1f
@@ -4578,6 +4583,7 @@ class MascotService : Service() {
         startBreathing()
         // v2.6: 判定ビューはコンテナの子として残っているため、無効化を解除するだけ
         touchView?.isEnabled = true
+        updatePeekTouchVisibility()
         // 呼び戻し側が続けてスライドを始めた場合は、その到着時に再評価する。
         postImeLayoutReevaluation("fade-restore")
     }
@@ -5368,7 +5374,7 @@ class MascotService : Service() {
         if (rootView != null) return
         if (suppressed) return // 抑制中は View を作らない（前面が変われば unsuppress 側で作る）
 
-        // v2.6: オーバーレイ窓は1つだけにする（単一窓アーキテクチャ）。
+        // 通常時は v2.6 の単一窓。ひょっこり中だけ描画窓と入力帯を分ける。
         // v2.5 までは「表示窓（FLAG_NOT_TOUCHABLE）＋判定専用窓＋吹き出し窓」の
         // 複数窓構成だったが、その構成が実機で本体を半透明化させる（幽霊化）原因で
         // あることが v2.5.5 の診断トグルD で確定したため、恒常対策として移行した。
@@ -5475,8 +5481,10 @@ class MascotService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             useScreenCoordinates()
-            // v2.5.2: ウィンドウ自体の不透明度を明示する（alpha 衛生。デフォルト1f を固定する）
-            alpha = 1f
+            alpha = bodyWindowAlpha()
+            if (isEdgePeeking) {
+                flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            }
             windowAnimations = 0
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 // 位置変更をラップする OS 側のアニメーションも止める。
@@ -6140,7 +6148,7 @@ class MascotService : Service() {
             }
             resizeMaskDrawListener = null
         }
-        params.alpha = 1f
+        params.alpha = bodyWindowAlpha()
         try {
             windowManager?.updateViewLayout(view, params)
             resizeMaskRestoredGen = gen
@@ -6216,7 +6224,7 @@ class MascotService : Service() {
         )
         val freshParams = WindowManager.LayoutParams().apply {
             copyFrom(params)
-            alpha = 1f
+            alpha = bodyWindowAlpha()
         }
         try {
             windowManager?.updateViewLayout(view, freshParams)
@@ -6454,10 +6462,23 @@ class MascotService : Service() {
      * 判定ビューの配置・ピンチ焦点の換算・出現/消滅トランジションの基準点は
      * このオフセット経由で計算しているため、関数自体は残してある。
      */
-    private fun extraLeftPx(): Int = glowMarginPx()
+    private fun extraLeftPx(): Int =
+        glowMarginPx() + if (isEdgePeeking && !cornerIsLeft(edgePeekCorner)) peekInnerOverhangPx() else 0
 
-    /** 窓内でのマスコット表示枠の右オフセット（左と同じグロー余白）。 */
-    private fun extraRightPx(): Int = glowMarginPx()
+    /** グロー余白と、左端に隠れたときに画面内へ伸びる絵の分。 */
+    private fun extraRightPx(): Int =
+        glowMarginPx() + if (isEdgePeeking && cornerIsLeft(edgePeekCorner)) peekInnerOverhangPx() else 0
+
+    private fun peekInnerOverhangPx(): Int =
+        if (releaseExpandedActive) 0 else edgePeekGeometry(
+            overlayWidthPx(), overlayHeightPx(), cornerIsLeft(edgePeekCorner)
+        ).innerOverhang(ARTWORK_MOTION_BOUNDS[0])
+
+    private fun bodyWindowAlpha(): Float {
+        if (!isEdgePeeking || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return 1f
+        // Android 12+ は FLAG_NOT_TOUCHABLE だけでは背面への入力を許可しない。
+        return getSystemService(InputManager::class.java)?.maximumObscuringOpacityForTouch ?: 0.8f
+    }
 
     /** 窓内でのマスコット表示枠の上オフセット（グロー余白）。 */
     private fun extraTopPx(): Int = glowMarginPx()
@@ -6515,7 +6536,14 @@ class MascotService : Service() {
         val windowH = frameH + extraTop + extraBottomPx()
         // v3.9.63 (sub 2206): 端に隠れている間だけ窓の画面外配置を許可する。
         val noLimits = WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        val notTouchable = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         params.flags = if (isEdgePeeking) params.flags or noLimits else params.flags and noLimits.inv()
+        params.flags = if (isEdgePeeking || bodyTouchBlockedByIme) {
+            params.flags or notTouchable
+        } else {
+            params.flags and notTouchable.inv()
+        }
+        if (!releaseExpandedActive) params.alpha = bodyWindowAlpha()
         val x = if (positionInitialized) {
             if (releaseExpandedActive) releaseExpandedOriginX - extraLeft else edgePeekBodyX() - extraLeft
         } else params.x
@@ -6541,10 +6569,10 @@ class MascotService : Service() {
         params.y = y
         if (!isEdgePeeking) animWrap?.clipBounds = null
         val peekLeft = cornerIsLeft(edgePeekCorner)
-        glowView?.setPeekEdge(if (isEdgePeeking) {
-            val visible = edgePeekGeometry(frameW, frameH, peekLeft).visibleWidth
-            extraLeft + if (peekLeft) frameW - visible else visible
-        } else null, peekLeft)
+        val glowCut = if (isEdgePeeking) {
+            extraLeft + edgePeekGeometry(frameW, frameH, peekLeft).screenCutX
+        } else null
+        glowView?.setPeekEdge(glowCut, peekLeft)
         // マスコット（wrap）を窓内の正しい位置へ置く（オフセット＝グロー余白）
         animWrap?.let { wrap ->
             val current = wrap.layoutParams as? FrameLayout.LayoutParams
@@ -6652,6 +6680,14 @@ class MascotService : Service() {
     private fun updateSystemGestureExclusion(deliveredInsets: WindowInsets? = null) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val view = rootView ?: return
+        // ひょっこり中の除外は、画面端の入力窓にだけ設定する。
+        if (isEdgePeeking) {
+            if (lastGestureExclusionRects != null) {
+                view.systemGestureExclusionRects = emptyList()
+                lastGestureExclusionRects = null
+            }
+            return
+        }
         val params = overlayParams ?: return
         val winW = params.width
         val winH = params.height
@@ -6660,12 +6696,7 @@ class MascotService : Service() {
         if (screen.x <= 0 || screen.y <= 0) return
         val hit = touchHitRectInWindow(winW, winH)
         val rects = ArrayList<Rect>()
-        // v3.9.63 (sub 2206): ひょっこり中は画面上に残る窓を戻るガードに使う。
-        if (isEdgePeeking) {
-            if (hit.intersect(-params.x, -params.y, screen.x - params.x, screen.y - params.y)) {
-                rects.add(hit)
-            }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             // 画面座標のジェスチャー帯（measureSafeAreas と同じ取得元で
             // 窓位置に依存しない）を窓座標へ写してから当たり範囲と交差させる
             val bands = systemGestureBands(screen) ?: return
@@ -9902,6 +9933,73 @@ class MascotService : Service() {
         layoutGestureView()
     }
 
+    private fun updatePeekTouchVisibility() {
+        peekTouchWindow?.visibility =
+            if (bodyTouchBlockedByIme || overlayFadingOut) View.INVISIBLE else View.VISIBLE
+    }
+
+    private fun removePeekTouchWindow(restoreGesture: Boolean = false) {
+        val host = peekTouchWindow ?: return
+        peekTouchWindow = null
+        host.removeAllViews()
+        try {
+            windowManager?.removeViewImmediate(host)
+        } catch (e: IllegalArgumentException) {
+            Log.w("MascotService", "removeView failed for edge-peek input", e)
+        }
+        if (restoreGesture) touchView?.let { (rootView as? FrameLayout)?.addView(it) }
+    }
+
+    /** 画面内へ広がった描画窓には入力を登録せず、従来の帯だけに窓を置く。 */
+    private fun layoutPeekTouchWindow(hit: Rect) {
+        val body = rootView as? FrameLayout ?: return
+        val gesture = touchView ?: return
+        val wm = windowManager ?: return
+        val existing = peekTouchWindow
+        val previous = existing?.layoutParams as? WindowManager.LayoutParams
+        if (previous?.x == hit.left && previous.y == hit.top &&
+            previous.width == hit.width() && previous.height == hit.height()
+        ) return
+        val params = WindowManager.LayoutParams(
+            hit.width(), hit.height(),
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            useScreenCoordinates()
+            x = hit.left
+            y = hit.top
+            windowAnimations = 0
+            title = "Mascot edge-peek input"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                setCanPlayMoveAnimation(false)
+            }
+        }
+        val host = existing ?: FrameLayout(this).apply {
+            if (bodyTouchBlockedByIme || overlayFadingOut) visibility = View.INVISIBLE
+        }
+        try {
+            if (existing == null) {
+                wm.addView(host, params)
+            } else {
+                wm.updateViewLayout(host, params)
+            }
+        } catch (e: Exception) {
+            Log.w("MascotService", "layout failed for edge-peek input", e)
+            return
+        }
+        if (existing == null) {
+            peekTouchWindow = host
+            body.removeView(gesture)
+            host.addView(gesture, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            host.systemGestureExclusionRects = listOf(Rect(0, 0, hit.width(), hit.height()))
+        }
+    }
+
     /**
      * 判定ビューを表示枠・現在の状態に合わせて窓内に配置する。
      * 窓内座標で計算するため、本体の画面位置には依存しない（サイズ変更・状態切替の
@@ -9963,6 +10061,38 @@ class MascotService : Service() {
         }
         val w = overlayWidthPx()
         val h = overlayHeightPx()
+        if (isEdgePeeking) {
+            val peekLeft = cornerIsLeft(edgePeekCorner)
+            val peek = edgePeekGeometry(w, h, peekLeft)
+            val hitHeight = minOf(h, dp(EDGE_PEEK_EXCLUSION_HEIGHT_DP))
+            val centerY = ((rect[1] + rect[3]) * h / 2 + artworkOffsetY).toInt()
+            val top = (centerY - hitHeight / 2).coerceIn(0, h - hitHeight)
+            val overhang = peek.innerOverhang(ARTWORK_MOTION_BOUNDS[0])
+            // 外側の切り口は画面の端に固定し、内側は全モーションの輪郭まで描く。
+            val clip = if (peekLeft) {
+                Rect(peek.screenCutX, top, w + overhang, top + hitHeight)
+            } else {
+                Rect(-overhang, top, peek.screenCutX, top + hitHeight)
+            }
+            animWrap?.let { if (it.clipBounds != clip) it.clipBounds = clip }
+            recordPeekLayout(clip)
+            if (!appliedPeekWindow.isEmpty) {
+                val origin = appliedPeekWindow.left + extraLeftPx()
+                val hitLeft = origin + peek.touchBandLeft(glowMarginPx())
+                val hitTop = appliedPeekWindow.top + extraTopPx() + top
+                val hit = Rect(
+                    hitLeft, hitTop, hitLeft + peek.visibleWidth + glowMarginPx(), hitTop + hitHeight
+                )
+                val screen = realScreenSize()
+                if (hit.intersect(0, 0, screen.x, screen.y)) {
+                    layoutPeekTouchWindow(hit)
+                } else {
+                    removePeekTouchWindow(restoreGesture = true)
+                }
+            }
+            return
+        }
+        removePeekTouchWindow(restoreGesture = true)
         // Reflect the bounds before adding the display offset, just like the artwork layers.
         val hitLeft = if (artworkMirrored) 1f - rect[2] else rect[0]
         val baseHitLeft = if (artworkMirrored) 1f - baseRectRight else baseRectLeft
@@ -9972,12 +10102,7 @@ class MascotService : Service() {
         val baseRightPx = baseLeftPx.coerceIn(0, extraLeftPx() + w - baseWidth) + baseWidth
         val frameLeftPx = (extraLeftPx() + (hitLeft * w + artworkOffsetX)).toInt()
         // Tailgaze extends the left edge in the original pose and the right edge when mirrored.
-        // v3.9.63 (sub 2206): 画面に残った幅全体を触れる。高さは戻る除外の上限内。
-        val peekLeft = cornerIsLeft(edgePeekCorner)
-        val peekVisibleWidth = if (isEdgePeeking) edgePeekGeometry(w, h, peekLeft).visibleWidth else 0
-        val newWidth = if (isEdgePeeking) {
-            peekVisibleWidth + if (peekLeft) extraRightPx() else extraLeftPx()
-        } else if (tailgazeWidened) {
+        val newWidth = if (tailgazeWidened) {
             if (artworkMirrored) {
                 val frameRightPx = (extraLeftPx() + ((1f - rect[0]) * w + artworkOffsetX)).toInt()
                 (frameRightPx - (baseRightPx - baseWidth)).coerceIn(1, w)
@@ -9987,23 +10112,11 @@ class MascotService : Service() {
         } else {
             baseWidth
         }
-        val normalHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
-        val newHeight = if (isEdgePeeking) minOf(h, dp(EDGE_PEEK_EXCLUSION_HEIGHT_DP))
-            else normalHeight
+        val newHeight = ((rect[3] - rect[1]) * h).toInt().coerceAtLeast(1)
         // subtask 1581 工程3修正1 (P1-1): 拡大モード中は、通常枠で従来
         // どおりクランプした矩形を、拡大窓の座標へ平行移動する。
         // 描画行列と同じ窓原点を使い、画面端の配置補正にも追従する。
-        val (newLeft, newTop) = if (isEdgePeeking) {
-            val left = if (peekLeft) extraLeftPx() + w - peekVisibleWidth else 0
-            val centerY = extraTopPx() + ((rect[1] + rect[3]) * h / 2 + artworkOffsetY).toInt()
-            val top = (centerY - extraTopPx() - newHeight / 2).coerceIn(0, h - newHeight)
-            val clipLeft = if (peekLeft) w - peekVisibleWidth else 0
-            val clipRight = if (peekLeft) w else peekVisibleWidth
-            val clip = Rect(clipLeft, top, clipRight, top + newHeight)
-            animWrap?.let { if (it.clipBounds != clip) it.clipBounds = clip }
-            recordPeekLayout(clip)
-            left to (extraTopPx() + top)
-        } else if (releaseExpandedActive) {
+        val (newLeft, newTop) = if (releaseExpandedActive) {
             val frameW = releaseExpandedFrameW
             val frameH = releaseExpandedFrameH
             // 通常枠での判定矩形（従来どおりのクランプ）
@@ -10677,7 +10790,7 @@ class MascotService : Service() {
         if (!isEdgePeeking) return logicalX
         val left = cornerIsLeft(edgePeekCorner)
         val width = overlayWidthPx()
-        return edgePeekGeometry(width, overlayHeightPx(), left).bodyX(screenWidthPx(), width, left)
+        return edgePeekGeometry(width, overlayHeightPx(), left).bodyX(screenWidthPx())
     }
 
     private fun edgePeekBodyY(): Int {
@@ -11911,7 +12024,9 @@ class MascotService : Service() {
         if (enabled || (dragPhase != DragPhase.DRAGGING && cornerSlideAnimator == null &&
                 !pinchOrResizeActive)
         ) {
-            setWindowTouchBlocked(overlayParams, rootView, blocked)
+            bodyTouchBlockedByIme = blocked
+            setWindowTouchBlocked(overlayParams, rootView, blocked || isEdgePeeking)
+            updatePeekTouchVisibility()
         }
         // 小窓：吹き出し窓・ブラウザ文小窓も同じく透過させる。小窓に
         // ジェスチャーは無いので即時切り替える。
