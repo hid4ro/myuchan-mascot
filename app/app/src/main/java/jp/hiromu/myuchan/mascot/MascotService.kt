@@ -10617,7 +10617,8 @@ class MascotService : Service() {
         dy: Float,
         elapsedMs: Long,
         flickVelocity: Pair<Float, Float>,
-        longDragVelocity: Pair<Float, Float>?
+        longDragVelocity: Pair<Float, Float>?,
+        commit: Boolean = true
     ): Boolean {
         val nearest = nearestTravelCorner()
         val startedSettled = isPeekCorner(corner)
@@ -10631,7 +10632,8 @@ class MascotService : Service() {
             speed, flickVelocity.second / density, elapsedMs
         )
         val hidden = failure == null || shouldHideAfterLongDrag(dragStartedAtPeekCorner, longDragVelocity)
-        val result = if (hidden) "隠す処理を実行" else "不発（${checkNotNull(failure).label}）"
+        val result = if (hidden && !commit) "隠す処理を予約（ダブルタップ待ち）"
+            else if (hidden) "隠す処理を実行" else "不発（${checkNotNull(failure).label}）"
         val settled = if (startedSettled) "はい" else "いいえ"
         val diagnostic = "外向き ${outward.roundToInt()}dp・${elapsedMs}ms・速さ ${speed.roundToInt()}dp/s・" +
             "縦 ${vertical.roundToInt()}dp・開始 隅に静止=$settled → $result"
@@ -10640,8 +10642,13 @@ class MascotService : Service() {
             Prefs.setEdgePeekDiagnostic(this, Prefs.KEY_CORNER_RELEASE_DIAGNOSTIC, diagnostic)
         }
         if (failure != null) return false
-        enterEdgePeek(corner)
+        if (commit) enterEdgePeek(corner)
         return true
+    }
+
+    /** v3.9.75: ダブルタップ待ちで予約した端隠しを実行する（2回目の DOWN が来なかった）。 */
+    private fun commitDeferredEdgePeek(corner: Int) {
+        if (!isEdgePeeking) enterEdgePeek(corner)
     }
 
     private fun shouldHideAfterLongDrag(corner: Int, velocity: Pair<Float, Float>?): Boolean {
@@ -14253,6 +14260,14 @@ class MascotService : Service() {
         private var movedBeyondTapSlop = false
         private var lastTapUpTime = 0L
 
+        /** v3.9.75: タップ大の払いで予約した端隠し。2回目の DOWN で取り消す。 */
+        private var pendingPeek: Runnable? = null
+
+        private fun cancelPendingPeek() {
+            pendingPeek?.let { removeCallbacks(it) }
+            pendingPeek = null
+        }
+
         private var pinchSizeDp = 0f
 
         /** v3.5.5: 2本目の DOWN 直後の基準スパンpx（ピンチ開始ゲート用）。 */
@@ -14445,6 +14460,7 @@ class MascotService : Service() {
         override fun onDetachedFromWindow() {
             // v3.9.63 (sub 2206): 再表示をまたぐダブルタップ履歴を破棄する。
             lastTapUpTime = 0L
+            cancelPendingPeek()
             resetGesture()
             super.onDetachedFromWindow()
         }
@@ -14466,6 +14482,8 @@ class MascotService : Service() {
                         }
                         else -> Unit
                     }
+                    // v3.9.75: ダブルタップの2回目なら、1回目で予約した端隠しは取り消す。
+                    cancelPendingPeek()
                     resetGesture()
                     if (!isEdgePeeking) {
                         downPeekCorner = settledPeekCorner(event.rawX)
@@ -14633,7 +14651,27 @@ class MascotService : Service() {
                     resetGesture()
                     if (finishedState == GestureState.IDLE) return false
                     onPressUp?.invoke()
-                    if (checkPeek && tryShortEdgePeek(
+                    // v3.9.75: タップ大の払いはダブルタップの1回目かもしれない。隠すのは
+                    // DOUBLE_TAP_MS 待って2回目の DOWN が来なかったときだけにする。
+                    // 指が slop を越えて動いた払いは従来どおりすぐ隠す。
+                    if (checkPeek && finishedState == GestureState.TOUCHING && stationary && !held) {
+                        if (tryShortEdgePeek(
+                                peekCorner, dx, dy, event.eventTime - event.downTime,
+                                flickVelocity ?: (0f to 0f), releaseVelocity, commit = false
+                            )
+                        ) {
+                            lastTapUpTime = event.eventTime
+                            val deferred = Runnable {
+                                pendingPeek = null
+                                if (isAttachedToWindow && state == GestureState.IDLE) {
+                                    commitDeferredEdgePeek(peekCorner)
+                                }
+                            }
+                            pendingPeek = deferred
+                            postDelayed(deferred, DOUBLE_TAP_MS)
+                            return true
+                        }
+                    } else if (checkPeek && tryShortEdgePeek(
                             peekCorner, dx, dy, event.eventTime - event.downTime,
                             flickVelocity ?: (0f to 0f), releaseVelocity
                         )
