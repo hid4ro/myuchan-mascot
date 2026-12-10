@@ -9851,7 +9851,10 @@ class MascotService : Service() {
             contentDescription = "みゅーちゃん。ダブルタップで通知元アプリを開く。長押しして離すと最小化・復帰。ドラッグで移動、隅フリックで隣の隅へ。ダブルタップ後に上下へスライド、またはピンチでサイズ変更。隅で外向きに払うと端に隠れ、内向きに払うと戻ります。"
             currentSizeDp = Prefs.effectiveSizeDp(this@MascotService)
             onDoubleTap = {
-                if (isEdgePeeking) setEdgePeek(-1)
+                // v3.9.75: 隠れたままアプリを開く。v3.9.66 ではここで端から
+                // 出していたため、アプリを閉じて戻ると隠れていた所から出て
+                // きていた。隠れ状態は Prefs に残っているので、抑制から戻る
+                // とき（showOverlay の位置復元）にそのまま隠れた姿で戻る。
                 clearAllApprovalRequests("body-double-tap-open-chat")
                 openTargetApp()
             }
